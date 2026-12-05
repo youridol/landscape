@@ -13,7 +13,9 @@ use crate::flow_rule::entity::{Column as FlowConfigColumn, FlowConfigEntity};
 use crate::writer::{StoreWriter, UpsertErr, txn_retry_loop};
 use crate::{
     DBId,
-    dns_rule::entity::{DNSRuleConfigActiveModel, DNSRuleConfigEntity, DNSRuleConfigModel},
+    dns_rule::entity::{
+        DNSRuleConfigActiveModel, DNSRuleConfigColumn, DNSRuleConfigEntity, DNSRuleConfigModel,
+    },
 };
 
 #[derive(Clone)]
@@ -44,6 +46,7 @@ impl DNSRuleRepository {
         let (writer, config) = (&writer, &config);
         txn_retry_loop!(self, |txn| async move {
             Self::ensure_flow_exists(txn, config.flow_id).await?;
+            Self::ensure_index_unique(txn, config).await?;
             writer.upsert_inner(txn, config.clone(), true).await
         })
     }
@@ -60,6 +63,7 @@ impl DNSRuleRepository {
         txn_retry_loop!(self, |txn| async move {
             for config in configs.iter() {
                 Self::ensure_flow_exists(txn, config.flow_id).await?;
+                Self::ensure_index_unique(txn, config).await?;
             }
             writer.upsert_many_inner(txn, configs, true).await
         })
@@ -101,6 +105,33 @@ impl DNSRuleRepository {
                     reason: format!("flow {flow_id} does not exist"),
                 },
             )));
+        }
+        Ok(())
+    }
+
+    /// 同一 Flow 内 `(flow_id, index)` 不允许重复：不同 `id` 撞同一 `index` 直接拒绝。
+    ///
+    /// 为什么必须有（2026-12-06 真机故障）：
+    ///   DNS 规则表主键是 UUID，本来**没有** `(flow_id, index)` 唯一约束；而数据面引擎
+    ///   `landscape-dns::server::builder::build_flow` 用 `BTreeMap<index>` 存规则，
+    ///   同一个 index 的两条会被后者**静默顶掉**。用户手工"加一条直连域名"若 index
+    ///   与兜底规则(index=10000, source=[]) 相同，兜底被顶掉 → 该 Flow 失去唯一
+    ///   match-all → 未命中其他规则的域名 `find_match()` 返回 None → 整条 Flow
+    ///   解析失败、必须停用 Flow 才恢复。在写入口拒绝重复，从根上杜绝这种静默丢失。
+    ///
+    /// 同 `id` 的原地更新（改内容/改名）不受影响——它排除自身。
+    async fn ensure_index_unique(
+        txn: &DatabaseTransaction,
+        config: &DNSRuleConfig,
+    ) -> Result<(), UpsertErr> {
+        let dup = DNSRuleConfigEntity::find()
+            .filter(DNSRuleConfigColumn::FlowId.eq(config.flow_id))
+            .filter(DNSRuleConfigColumn::Index.eq(config.index))
+            .filter(DNSRuleConfigColumn::Id.ne(config.id))
+            .one(txn)
+            .await?;
+        if dup.is_some() {
+            return Err(UpsertErr::Conflict);
         }
         Ok(())
     }
@@ -232,5 +263,45 @@ mod flow_existence_tests {
 
         assert!(matches!(result, Err(DbError::Validation(_))));
         assert!(provider.dns_rule_store().find_by_id(good.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn duplicate_index_in_same_flow_is_rejected() {
+        let provider = LandscapeDBServiceProvider::mem_test_db().await;
+        provider.flow_rule_store().upsert(flow(7)).await.unwrap();
+
+        let mut a = dns_rule(7);
+        a.index = 10000;
+        provider.dns_rule_store().checked_upsert_flow_rule(a.clone()).await.unwrap();
+
+        // 不同 id、同 flow + 同 index → 必须冲突，且不落库
+        let mut b = dns_rule(7);
+        b.index = 10000;
+        let result = provider.dns_rule_store().checked_upsert_flow_rule(b.clone()).await;
+        assert!(
+            matches!(result, Err(DbError::Conflict)),
+            "same flow+index with a different id must be rejected (BTreeMap<index> would shadow it)"
+        );
+        assert!(provider.dns_rule_store().find_by_id(b.id).await.unwrap().is_none());
+        // 原有那条仍在
+        assert!(provider.dns_rule_store().find_by_id(a.id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn same_id_same_index_update_is_allowed() {
+        let provider = LandscapeDBServiceProvider::mem_test_db().await;
+        provider.flow_rule_store().upsert(flow(7)).await.unwrap();
+
+        let mut a = dns_rule(7);
+        a.index = 200;
+        provider.dns_rule_store().checked_upsert_flow_rule(a.clone()).await.unwrap();
+
+        // 同 id、同 index、仅改内容 → 放行（原地更新）。
+        // 必须取回落库后的记录：update_at 已被服务端刷新，用旧的 0.0 会撞乐观锁(Conflict)。
+        let mut a2 = provider.dns_rule_store().find_by_id(a.id).await.unwrap().unwrap();
+        a2.name = "renamed".to_string();
+        provider.dns_rule_store().checked_upsert_flow_rule(a2.clone()).await.unwrap();
+        let stored = provider.dns_rule_store().find_by_id(a.id).await.unwrap().unwrap();
+        assert_eq!(stored.name, "renamed");
     }
 }
