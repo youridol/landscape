@@ -9,6 +9,7 @@ rust-version = "1.98"
 [workspace]
 members = [
     "landscape",
+    "landscape-behavior",
     "landscape-common",
     "landscape-core",
     "landscape-database",
@@ -154,6 +155,7 @@ instant-acme = "0.8.5"
 base64 = "0.23.1"
 x509-parser = "0.18.1"
 sha2 = "0.11.0"
+blake3 = "1.8.2"
 hmac = "0.13.0"
 subtle = "2.6.1"
 md-5 = "0.11.0"
