@@ -12,6 +12,14 @@ fn minute_slot(report_time: u64) -> u64 {
     bucket_start(report_time, MS_PER_MINUTE)
 }
 
+/// Whether a connection actually spans two or more buckets at this resolution.
+/// A connection living inside a single bucket produces a row that is a copy of its
+/// summary rather than an aggregate; skip it (create_time_ms == 0 -> treat as crossing).
+fn crosses_bucket(create_time_ms: u64, report_time: u64, bucket_ms: u64) -> bool {
+    create_time_ms == 0
+        || bucket_start(create_time_ms, bucket_ms) != bucket_start(report_time, bucket_ms)
+}
+
 fn hour_refresh_slot(report_time: u64) -> u64 {
     bucket_start(report_time, MS_PER_TEN_MINUTES)
 }
@@ -76,8 +84,12 @@ impl Batch {
     pub(crate) fn record_final(&mut self, metric: &ConnectMetric) {
         let time = metric.report_time;
         self.push_bucket(BucketKind::Minute, metric.clone(), minute_slot(time));
-        self.push_bucket(BucketKind::Hour, metric.clone(), bucket_start(time, MS_PER_HOUR));
-        self.push_bucket(BucketKind::Day, metric.clone(), bucket_start(time, MS_PER_DAY));
+        if crosses_bucket(metric.create_time_ms(), time, MS_PER_HOUR) {
+            self.push_bucket(BucketKind::Hour, metric.clone(), bucket_start(time, MS_PER_HOUR));
+        }
+        if crosses_bucket(metric.create_time_ms(), time, MS_PER_DAY) {
+            self.push_bucket(BucketKind::Day, metric.clone(), bucket_start(time, MS_PER_DAY));
+        }
         self.push_summary(metric.clone());
     }
 
@@ -183,5 +195,29 @@ mod tests {
                 (BucketKind::Day, 0)
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod bucket_span_tests {
+    use super::*;
+
+    #[test]
+    fn same_hour_does_not_cross() {
+        let create = 10 * MS_PER_HOUR + 5_000;
+        let report = 10 * MS_PER_HOUR + 10_000;
+        assert!(!crosses_bucket(create, report, MS_PER_HOUR));
+    }
+
+    #[test]
+    fn spanning_hour_boundary_crosses() {
+        let create = 10 * MS_PER_HOUR + 3_595_000;
+        let report = 11 * MS_PER_HOUR + 5_000;
+        assert!(crosses_bucket(create, report, MS_PER_HOUR));
+    }
+
+    #[test]
+    fn missing_create_time_is_treated_as_crossing() {
+        assert!(crosses_bucket(0, 10 * MS_PER_HOUR, MS_PER_HOUR));
     }
 }

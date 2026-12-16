@@ -578,11 +578,11 @@ mod tests {
         );
 
         assert_eq!(batch.summary_metrics.len(), 1);
-        assert_eq!(batch.bucket_writes.len(), 3);
+        assert_eq!(batch.bucket_writes.len(), 1);
         let kinds: Vec<_> = batch.bucket_writes.iter().map(|w| w.kind).collect();
         assert!(kinds.contains(&BucketKind::Minute));
-        assert!(kinds.contains(&BucketKind::Hour));
-        assert!(kinds.contains(&BucketKind::Day));
+        assert!(!kinds.contains(&BucketKind::Hour));
+        assert!(!kinds.contains(&BucketKind::Day));
         assert_eq!(batch.bucket_writes[0].bucket_report_time, 60_000);
 
         assert!(collect_connect_infos(&flow, 70_000).is_empty());
@@ -658,7 +658,7 @@ mod tests {
         let stats = cleanup_flow_cache(&flow, &iface_realtime, now_ms, WINDOW_MS, Some(&mut batch));
         assert_eq!(stats.finalized_in_run, 1);
         assert_eq!(stats.finalized_flows, 1);
-        assert_eq!(batch.bucket_writes.len(), 3);
+        assert_eq!(batch.bucket_writes.len(), 1);
         assert!(collect_connect_infos(&flow, now_ms).is_empty());
     }
 
@@ -823,7 +823,7 @@ mod tests {
 
         let batch = finalize_all_flows(&flow, &iface_realtime);
         assert_eq!(batch.summary_metrics.len(), 2);
-        assert_eq!(batch.bucket_writes.len(), 6);
+        assert_eq!(batch.bucket_writes.len(), 2);
         assert!(
             batch.summary_metrics.iter().all(|m| m.status_type() == ConnectStatusType::Disabled)
         );

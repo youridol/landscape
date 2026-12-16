@@ -1231,9 +1231,9 @@ mod tests {
         let mut batch = Batch::default();
         for cpu in 0..=ROWS_PER_INSERT as u32 {
             batch.record_final(&test_metric(
-                1_000,
+                86_399_999,
                 cpu,
-                65_000,
+                86_400_000,
                 10,
                 20,
                 ConnectStatusType::Disabled,

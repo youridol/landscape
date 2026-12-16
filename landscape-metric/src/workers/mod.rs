@@ -570,7 +570,7 @@ mod tests {
             CancellationToken::new(),
         ));
 
-        // Disabled 状态每条产出 3 bucket + 1 summary = 4 ops ≥ write_batch_size(2),立即 flush。
+        // Disabled 状态短连接每条产出 1 bucket + 1 summary = 2 ops ≥ write_batch_size(2),立即 flush。
         connect_tx.send(closed_metric(1, 60_000, 100)).await.unwrap();
         connect_tx.send(closed_metric(2, 60_000, 200)).await.unwrap();
         drop(connect_tx);
@@ -581,7 +581,7 @@ mod tests {
             batches.push(batch);
         }
         assert_eq!(batches.len(), 2, "each metric should flush independently at threshold");
-        assert!(batches.iter().all(|batch| batch.op_count() == 4));
+        assert!(batches.iter().all(|batch| batch.op_count() == 2));
     }
 
     #[tokio::test]
@@ -655,6 +655,6 @@ mod tests {
 
         let batches: Vec<_> = std::iter::from_fn(|| writer_rx.try_recv().ok()).collect();
         assert_eq!(batches.len(), 1, "shutdown must flush the pending batch");
-        assert_eq!(batches[0].op_count(), 4);
+        assert_eq!(batches[0].op_count(), 2);
     }
 }
