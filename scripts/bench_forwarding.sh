@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 转发延迟基线门禁 —— 阶段 4 门禁，M1 不阻塞。
+# 转发延迟基线参考记录 —— 阶段 4 参考记录，不阻塞（用户 2026-12-18 选 2A）。
 #
 # 用法：
 #   ./scripts/bench_forwarding.sh --record-baseline  [baseline.json]
@@ -9,7 +9,7 @@
 #                    把每项的 med 值（ns）记成基线 JSON：
 #                    {commit, kernel, cpu, p50_us, p99_us, date}
 # --compare-baseline 再跑一遍并逐项对比 med 值；退化超过 BASELINE_TOLERANCE_PCT
-#                    （默认 20）即非零退出。
+#                    （默认 20）只记 WARN，不再非零退出（2A：不阻塞参考记录）。
 #
 # 口径：这里是 per-lookup 的微基准（min/med ns），不是端到端 P99 转发延迟。
 # 端到端 P99 需要真实转发路径，由阶段 4 门禁（E4.4）补；未采到就不填数字。
@@ -82,9 +82,10 @@ for name, b in base.get("med_ns", {}).items():
         print(f"{name:44} missing in current run"); continue
     pct = (n - b) / b * 100 if b else 0
     bad = pct > tol
-    print(f"{name:44} base={b:<8} now={n:<8} {pct:+.1f}% {'REGRESSED' if bad else 'ok'}")
+    print(f"{name:44} base={b:<8} now={n:<8} {pct:+.1f}% {'WARN' if bad else 'ok'}")
     fail = fail or bad
 if fail:
-    print(f"基线对比失败：退化超过 {tol}%"); sys.exit(1)
-print("baseline compare: ok")
+    print(f"基线对比：退化超过 {tol}%（仅为参考，不阻塞；用户 2026-12-18 选 2A）")
+else:
+    print("baseline compare: ok")
 PY
