@@ -2,6 +2,7 @@
 #define __LD_ROUTE4_CACHE_H__
 #include <vmlinux.h>
 #include <bpf/bpf_helpers.h>
+#include "per_flow_decision.h"
 
 struct route4_cache_key {
     __be32 local_addr;
@@ -21,12 +22,15 @@ struct route4_cache_value {
     __u32 ifindex;
     __u16 link_chain_id;
     u8 _pad_tail[2];
+    struct per_flow_decision_entry decision;
 };
 
 _Static_assert(sizeof(struct route4_cache_key) == 16, "route4_cache_key must be 16 bytes");
-_Static_assert(sizeof(struct route4_cache_value) == 16, "route4_cache_value must be 16 bytes");
+_Static_assert(sizeof(struct route4_cache_value) == 48, "route4_cache_value must be 48 bytes");
 _Static_assert(__builtin_offsetof(struct route4_cache_value, link_chain_id) == 12,
                "route4_cache_value link_chain_id must be at offset 12");
+_Static_assert(__builtin_offsetof(struct route4_cache_value, decision) == 16,
+               "route4_cache_value decision must be at offset 16");
 
 // 缓存
 struct route4_each_cache {

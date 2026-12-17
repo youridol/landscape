@@ -138,6 +138,8 @@ pub(crate) async fn build_app(
         .await
     );
 
+    let acl_l7_rule_store = db_store_provider.acl_l7_rule_store();
+
     let dns_redirect_service = startup_phase!(
         "dns_redirect_service.new",
         DNSRedirectService::new(db_store_provider.clone(), dns_service_tx.clone()).await
@@ -368,6 +370,7 @@ pub(crate) async fn build_app(
             ddns_service,
             flow_rule_service,
             dst_ip_rule_service,
+            acl_l7_rule_store,
             geo_site_service,
             geo_ip_service,
             firewall_blacklist_service,

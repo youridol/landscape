@@ -2977,8 +2977,10 @@ name = "landscape-behavior"
 version = "0.28.3"
 dependencies = [
  "blake3",
+ "regex",
  "serde",
  "serde_json",
+ "utoipa",
 ]
 
 [[package]]
@@ -2999,6 +3001,7 @@ dependencies = [
  "hostname",
  "http",
  "idna",
+ "landscape-behavior",
  "landscape-macro",
  "libc",
  "md-5 0.11.0",

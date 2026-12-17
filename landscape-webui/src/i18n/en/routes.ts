@@ -10,6 +10,7 @@ export default {
   "nat-v4": "IPv4 Static Mapping",
   "nat-v6": "IPv6 Static Mapping",
   flow: "Traffic Policies",
+  "acl-l7": "ACL L7 Rules",
   docker: "Docker Management",
   firewall: "Firewall",
   geo: "Geo Databases",

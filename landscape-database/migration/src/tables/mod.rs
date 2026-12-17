@@ -28,4 +28,7 @@ pub mod gateway;
 pub mod lan_ipv6;
 pub mod lan_ipv6_v2;
 
+pub mod acl_l7_rule;
+pub mod behavior_terminal;
+pub mod learned_feature;
 pub mod wan_link;

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct MatchSet {
     #[serde(default)]
     pub custom: Vec<String>,
@@ -68,6 +69,15 @@ mod tests {
         };
         assert_eq!(canonical_matchset(&first), canonical_matchset(&second));
         assert_eq!(matchset_fingerprint(&first), matchset_fingerprint(&second));
+    }
+
+    #[test]
+    fn canonical_matchset_matches_the_shared_frontend_fixture() {
+        let matchset = MatchSet {
+            custom: vec!["b".into(), "a".into(), "a".into()],
+            object: vec!["y".into(), "x".into()],
+        };
+        assert_eq!(canonical_matchset(&matchset), r#"{"custom":["a","b"],"object":["x","y"]}"#);
     }
 
     #[test]

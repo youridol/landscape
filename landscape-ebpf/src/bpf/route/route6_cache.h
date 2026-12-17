@@ -4,6 +4,7 @@
 #include <bpf/bpf_helpers.h>
 
 #include "base/landscape.h"
+#include "per_flow_decision.h"
 
 struct route6_cache_key {
     struct in6_addr local_addr;
@@ -23,12 +24,15 @@ struct route6_cache_value {
     __u32 ifindex;
     __u16 link_chain_id;
     u8 _pad_tail[2];
+    struct per_flow_decision_entry decision;
 };
 
 _Static_assert(sizeof(struct route6_cache_key) == 40, "route6_cache_key must be 40 bytes");
-_Static_assert(sizeof(struct route6_cache_value) == 16, "route6_cache_value must be 16 bytes");
+_Static_assert(sizeof(struct route6_cache_value) == 48, "route6_cache_value must be 48 bytes");
 _Static_assert(__builtin_offsetof(struct route6_cache_value, link_chain_id) == 12,
                "route6_cache_value link_chain_id must be at offset 12");
+_Static_assert(__builtin_offsetof(struct route6_cache_value, decision) == 16,
+               "route6_cache_value decision must be at offset 16");
 
 // 缓存
 struct route6_each_cache {

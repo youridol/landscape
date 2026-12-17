@@ -1,0 +1,26 @@
+{
+  "commit": "384a49a5",
+  "kernel": "6.18.58.1-microsoft-standard-WSL2",
+  "cpu": "AMD Ryzen 7 7800X3D 8-Core Processor",
+  "date": "2026-12-16T16:38:29Z",
+  "p50_us": null,
+  "p99_us": null,
+  "note": "per-lookup bench med ns; end-to-end P99 not measured",
+  "med_ns": {
+    "reader_baseline": 34.0,
+    "lan_steady": 80.0,
+    "wan_steady": 51.0,
+    "lan_miss": 60.0,
+    "wan_miss": 16.0,
+    "hash_egress": 138.0,
+    "arena_egress": 40.0,
+    "hash_ingress": 66.0,
+    "arena_ingress": 51.0,
+    "hash_create": 1055.0,
+    "arena_create": 72.0,
+    "hash(1x)": 28.0,
+    "binsearch": 29.0,
+    "st_idx": 3.0,
+    "direct": 0.0
+  }
+}

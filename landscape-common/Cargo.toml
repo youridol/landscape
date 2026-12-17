@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 subtle = { workspace = true }
 http = { workspace = true }
+landscape-behavior = { path = "../landscape-behavior", features = ["openapi"] }
 landscape-macro = { path = "../landscape-macro" }
 
 anyhow = { workspace = true }

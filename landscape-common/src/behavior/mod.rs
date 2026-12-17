@@ -1,0 +1,156 @@
+//! 上网行为管理（landscape-behavior）的公共领域类型。
+
+pub use landscape_behavior::conflict::{
+    AclL7Conflict, ConflictCandidate, conflict_ids, detect_acl_l7_conflicts, matchset_overlaps,
+};
+pub use landscape_behavior::decision_compile::{EnforcementPoint, OnUnclassified};
+pub use landscape_behavior::learning::{
+    LearnedFeature, LearnedFeatureStatus, ObservationAggregate, ObservationKey, ObservationWindow,
+    learned_feature_fingerprint,
+};
+pub use landscape_behavior::policy::MatchSet;
+pub use landscape_behavior::protocol_tree::{ProtocolLeaf, ProtocolNode, ProtocolTree};
+pub use landscape_behavior::rate_limit::{BehaviorDimension, RateLimitScope};
+pub use landscape_behavior::reference::{
+    ObjectRefStatus, ObjectRefStatusEntry, ProtocolRefStatus, ProtocolRefStatusEntry,
+    ReferenceCatalog,
+};
+pub use landscape_behavior::schedule::{ScheduleWindow, Weekday};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::utils::id::gen_database_uuid;
+use crate::utils::time::get_f64_timestamp;
+
+/// `acl_l7` 规则的动作。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AclL7Action {
+    #[default]
+    Allow,
+    Block,
+    Mark,
+    RateLimit,
+    Redirect,
+}
+
+fn default_acl_l7_enable() -> bool {
+    true
+}
+
+/// 一条 `acl_l7` 规则。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AclL7Rule {
+    #[serde(default = "gen_database_uuid")]
+    #[cfg_attr(feature = "openapi", schema(required = false))]
+    pub id: Uuid,
+    #[serde(default = "default_acl_l7_enable")]
+    pub enable: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub prio: u32,
+    #[serde(default)]
+    pub action: AclL7Action,
+    #[serde(default)]
+    pub enforcement_point: EnforcementPoint,
+    #[serde(default)]
+    pub on_unclassified: OnUnclassified,
+    #[serde(default)]
+    pub rate_limit_scope: RateLimitScope,
+    #[serde(default)]
+    pub match_set: MatchSet,
+    #[serde(default)]
+    pub protocols: Vec<String>,
+    #[serde(default)]
+    pub protocol_names: Vec<String>,
+    #[serde(default)]
+    pub protocol_ref_status: Vec<ProtocolRefStatusEntry>,
+    #[serde(default)]
+    pub object_ref_status: Vec<ObjectRefStatusEntry>,
+    #[serde(default)]
+    pub reference_warnings: Vec<String>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub destination: String,
+    #[serde(default)]
+    pub schedule: Vec<ScheduleWindow>,
+    #[serde(default)]
+    pub valid_until: Option<f64>,
+    #[serde(default)]
+    pub remark: String,
+    #[serde(default = "get_f64_timestamp")]
+    #[cfg_attr(feature = "openapi", schema(required = false))]
+    pub update_at: f64,
+}
+
+impl crate::database::repository::LandscapeDBStore<Uuid> for AclL7Rule {
+    fn get_id(&self) -> Uuid {
+        self.id
+    }
+
+    fn get_update_at(&self) -> f64 {
+        self.update_at
+    }
+
+    fn set_update_at(&mut self, ts: f64) {
+        self.update_at = ts;
+    }
+}
+
+impl crate::database::validator::ValidatableConfig for AclL7Rule {
+    fn validate(&self) -> Result<(), crate::service::ServiceConfigError> {
+        if self.name.trim().is_empty() {
+            return Err(crate::service::ServiceConfigError::InvalidConfig {
+                reason: "acl_l7 rule name must not be empty".into(),
+            });
+        }
+        if let Err(reason) = landscape_behavior::schedule::validate_schedule(&self.schedule) {
+            return Err(crate::service::ServiceConfigError::InvalidConfig { reason });
+        }
+        Ok(())
+    }
+}
+
+/// `acl_l7` 规则列表的一页。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AclL7RulePage {
+    pub items: Vec<AclL7Rule>,
+    pub total: u64,
+    pub page: u32,
+    pub page_size: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ProtocolTreeGroup {
+    pub id: String,
+    pub name: String,
+    pub children: Vec<ProtocolLeaf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ProtocolTreeResponse {
+    pub version: String,
+    pub groups: Vec<ProtocolTreeGroup>,
+    pub leaves: Vec<ProtocolLeaf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AclL7BatchRequest {
+    pub ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AclL7BatchResult {
+    pub ok: bool,
+    pub changed: u32,
+    pub conflict_ids: Vec<Uuid>,
+}

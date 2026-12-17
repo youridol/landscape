@@ -1,5 +1,12 @@
 mod m20261102_000000_flow_failover;
 mod m20261102_010000_dns_wan_upstreams;
+mod m20261217_000000_acl_l7_rule;
+mod m20261217_010000_acl_l7_rule_protocols;
+mod m20261217_020000_acl_l7_rule_valid_until;
+mod m20261217_030000_learned_feature;
+mod m20261217_040000_acl_l7_rule_enforcement;
+mod m20261217_050000_acl_l7_rule_rate_limit_scope;
+mod m20261217_060000_behavior_terminal;
 pub use sea_orm_migration::prelude::*;
 
 pub mod runner;
@@ -128,6 +135,13 @@ impl MigratorTrait for Migrator {
             Box::new(m20261031_053957_ddns_per_record_limit::Migration),
             Box::new(m20261102_000000_flow_failover::Migration),
             Box::new(m20261102_010000_dns_wan_upstreams::Migration),
+            Box::new(m20261217_000000_acl_l7_rule::Migration),
+            Box::new(m20261217_010000_acl_l7_rule_protocols::Migration),
+            Box::new(m20261217_020000_acl_l7_rule_valid_until::Migration),
+            Box::new(m20261217_030000_learned_feature::Migration),
+            Box::new(m20261217_040000_acl_l7_rule_enforcement::Migration),
+            Box::new(m20261217_050000_acl_l7_rule_rate_limit_scope::Migration),
+            Box::new(m20261217_060000_behavior_terminal::Migration),
         ]
     }
 }

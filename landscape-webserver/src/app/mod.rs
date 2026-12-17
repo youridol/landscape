@@ -104,6 +104,7 @@ pub(crate) struct ManagedServices {
     pub ddns_service: DdnsService,
     pub flow_rule_service: FlowRuleService,
     pub dst_ip_rule_service: DstIpRuleService,
+    pub acl_l7_rule_store: landscape_database::acl_l7_rule::repository::AclL7RuleRepository,
     pub geo_site_service: GeoSiteService,
     pub geo_ip_service: GeoIpService,
     pub firewall_blacklist_service: FirewallBlacklistService,

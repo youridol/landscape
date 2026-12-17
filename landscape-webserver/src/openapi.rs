@@ -5,6 +5,8 @@ use utoipa_axum::router::OpenApiRouter;
 
 use crate::LandscapeApp;
 use crate::auth::get_auth_openapi_router;
+use crate::behavior::acl_l7::get_acl_l7_rule_paths;
+use crate::behavior::protocol_tree::get_protocol_tree_paths;
 use crate::cert::accounts::get_cert_account_paths;
 use crate::cert::certs::get_cert_paths;
 use crate::devices::get_enrolled_device_config_paths;
@@ -91,6 +93,7 @@ impl Modify for SecurityAddon {
         (name = "Firewall Blacklists", description = "Firewall blacklist configuration"),
         (name = "Flow Rules", description = "Flow rule configuration"),
         (name = "Destination IP Rules", description = "Destination IP rule configuration"),
+        (name = "ACL L7 Rules", description = "ACL L7 behavior rule configuration"),
         (name = "Static NAT Mappings", description = "Static NAT mapping configuration"),
         (name = "Geo Sites", description = "Geo site configuration"),
         (name = "Geo IPs", description = "Geo IP configuration"),
@@ -200,6 +203,11 @@ pub fn build_flow_openapi_router() -> OpenApiRouter<LandscapeApp> {
     OpenApiRouter::new().merge(get_flow_rule_config_paths()).merge(get_dst_ip_rule_config_paths())
 }
 
+/// /behavior — 上网行为管理（acl_l7 规则）
+pub fn build_behavior_openapi_router() -> OpenApiRouter<LandscapeApp> {
+    OpenApiRouter::new().merge(get_acl_l7_rule_paths()).merge(get_protocol_tree_paths())
+}
+
 /// /nat — static NAT mappings
 pub fn build_nat_openapi_router() -> OpenApiRouter<LandscapeApp> {
     OpenApiRouter::new()
@@ -300,6 +308,11 @@ pub fn build_full_openapi_spec() -> utoipa::openapi::OpenApi {
     prefix_paths(&mut flow_openapi, "/api/v1/flow");
     spec.merge(flow_openapi);
 
+    // /api/v1/behavior
+    let (_, mut behavior_openapi) = build_behavior_openapi_router().split_for_parts();
+    prefix_paths(&mut behavior_openapi, "/api/v1/behavior");
+    spec.merge(behavior_openapi);
+
     // /api/v1/nat
     let (_, mut nat_openapi) = build_nat_openapi_router().split_for_parts();
     prefix_paths(&mut nat_openapi, "/api/v1/nat");
@@ -392,6 +405,10 @@ pub fn build_full_openapi_spec() -> utoipa::openapi::OpenApi {
                 "Flow Rules",
                 "Destination IP Rules"
             ]
+        },
+        {
+            "name": "Behavior",
+            "tags": ["ACL L7 Rules"]
         },
         {
             "name": "NAT",

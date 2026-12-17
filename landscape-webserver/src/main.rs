@@ -35,6 +35,7 @@ use utoipa_scalar::{Scalar, Servable};
 mod api;
 mod app;
 mod auth;
+mod behavior;
 mod bootstrap;
 mod cert;
 mod devices;
@@ -193,6 +194,7 @@ async fn run_system(
     let (dns_router, _) = openapi::build_dns_openapi_router().split_for_parts();
     let (firewall_router, _) = openapi::build_firewall_openapi_router().split_for_parts();
     let (flow_router, _) = openapi::build_flow_openapi_router().split_for_parts();
+    let (behavior_router, _) = openapi::build_behavior_openapi_router().split_for_parts();
     let (nat_router, _) = openapi::build_nat_openapi_router().split_for_parts();
     let (geo_router, _) = openapi::build_geo_openapi_router().split_for_parts();
     let (devices_router, _) = openapi::build_devices_openapi_router().split_for_parts();
@@ -217,6 +219,7 @@ async fn run_system(
         .nest("/dns", dns_router)
         .nest("/firewall", firewall_router)
         .nest("/flow", flow_router)
+        .nest("/behavior", behavior_router)
         .nest("/nat", nat_router)
         .nest("/geo", geo_router)
         .nest("/devices", devices_router)

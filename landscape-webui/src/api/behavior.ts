@@ -1,0 +1,60 @@
+import {
+  getAclL7Rules,
+  addAclL7Rule,
+  getAclL7Rule,
+  delAclL7Rule,
+  getProtocolTree,
+  getAclL7Conflicts,
+  batchEnableAclL7Rules,
+  batchDisableAclL7Rules,
+  batchDeleteAclL7Rules,
+} from "@landscape-router/types/api/acl-l7-rules/acl-l7-rules";
+import type {
+  AclL7BatchResult,
+  AclL7Conflict,
+  AclL7Rule,
+  GetAclL7RulesParams,
+  GetProtocolTreeParams,
+} from "@landscape-router/types/api/schemas";
+
+export async function get_acl_l7_rules(params?: GetAclL7RulesParams) {
+  return getAclL7Rules(params);
+}
+
+export async function get_acl_l7_rule(id: string): Promise<AclL7Rule> {
+  return getAclL7Rule(id);
+}
+
+export async function push_acl_l7_rule(rule: AclL7Rule): Promise<AclL7Rule> {
+  return addAclL7Rule(rule);
+}
+
+export async function delete_acl_l7_rule(id: string): Promise<void> {
+  return delAclL7Rule(id);
+}
+
+export async function get_protocol_tree(params?: GetProtocolTreeParams) {
+  return getProtocolTree(params);
+}
+
+export async function get_acl_l7_conflicts(): Promise<AclL7Conflict[]> {
+  return getAclL7Conflicts();
+}
+
+export async function batch_enable_acl_l7_rules(
+  ids: string[],
+): Promise<AclL7BatchResult> {
+  return batchEnableAclL7Rules({ ids });
+}
+
+export async function batch_disable_acl_l7_rules(
+  ids: string[],
+): Promise<AclL7BatchResult> {
+  return batchDisableAclL7Rules({ ids });
+}
+
+export async function batch_delete_acl_l7_rules(
+  ids: string[],
+): Promise<AclL7BatchResult> {
+  return batchDeleteAclL7Rules({ ids });
+}

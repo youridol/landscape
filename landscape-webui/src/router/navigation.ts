@@ -31,6 +31,10 @@ export const navigation: NavigationItem[] = [
     icon: ModelBuilder,
   },
   {
+    name: "routes.acl-l7",
+    icon: Wall,
+  },
+  {
     name: "routes.mac-binding",
     icon: Devices,
   },

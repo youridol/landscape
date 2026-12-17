@@ -259,6 +259,18 @@ define_store!(
     ddns_job_store: (DdnsJobRepository, ddns_jobs),
 );
 
+impl LandscapeDBServiceProvider {
+    pub fn acl_l7_rule_store(&self) -> crate::acl_l7_rule::repository::AclL7RuleRepository {
+        crate::acl_l7_rule::repository::AclL7RuleRepository::new(self.database.clone())
+    }
+
+    pub fn learned_feature_store(
+        &self,
+    ) -> crate::learned_feature::repository::LearnedFeatureRepository {
+        crate::learned_feature::repository::LearnedFeatureRepository::new(self.database.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use landscape_common::config::InitConfig;
