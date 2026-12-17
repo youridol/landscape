@@ -1,7 +1,8 @@
 /// 既有 per-flow eBPF map 的扩展视图条目（见 `per_flow_decision_entry`）。
 /// 只存 ID / 枚举 / 数字，不携带任何字符串；不内联 token bucket 状态。
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PerFlowDecisionEntry {
     pub protocol_id: u32,
     pub action: u8,

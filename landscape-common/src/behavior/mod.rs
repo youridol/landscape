@@ -3,7 +3,10 @@
 pub use landscape_behavior::conflict::{
     AclL7Conflict, ConflictCandidate, conflict_ids, detect_acl_l7_conflicts, matchset_overlaps,
 };
-pub use landscape_behavior::decision_compile::{EnforcementPoint, OnUnclassified};
+pub use landscape_behavior::decision::PerFlowDecisionEntry;
+pub use landscape_behavior::decision_compile::{
+    DecisionRule, EnforcementPoint, OnUnclassified, compile_decision_table,
+};
 pub use landscape_behavior::audit::{AuditEvent, AuditEventKind};
 pub use landscape_behavior::audit_query::{AuditQueryParams, normalize_audit_query};
 pub use landscape_behavior::learning::{
@@ -190,6 +193,13 @@ pub struct AuditAggResponse {
 pub struct AuditExportResponse {
     pub items: Vec<AuditEvent>,
     pub total: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct DecisionTableResponse {
+    pub count: u32,
+    pub entries: Vec<PerFlowDecisionEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
