@@ -54,6 +54,16 @@ pub enum ClassificationStatus {
     Unclassified,
 }
 
+/// ADR-004：行为规则使用独立优先级空间（`behavior_plane`），DNS 决策先行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyPlane {
+    DnsPlane,
+    #[default]
+    BehaviorPlane,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionRule {
     pub rule_id: u32,
@@ -296,5 +306,11 @@ mod tests {
         assert!(is_valid_action(PER_FLOW_ACTION_RATE_LIMIT));
         assert!(is_valid_action(PER_FLOW_ACTION_REDIRECT));
         assert!(!is_valid_action(99));
+    }
+
+    #[test]
+    fn policy_plane_defaults_to_behavior_plane_apart_from_dns() {
+        assert_eq!(PolicyPlane::default(), PolicyPlane::BehaviorPlane);
+        assert_ne!(PolicyPlane::BehaviorPlane, PolicyPlane::DnsPlane);
     }
 }
