@@ -200,6 +200,8 @@ pub struct AuditExportResponse {
 pub struct DecisionTableResponse {
     pub count: u32,
     pub entries: Vec<PerFlowDecisionEntry>,
+    #[serde(default)]
+    pub written: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

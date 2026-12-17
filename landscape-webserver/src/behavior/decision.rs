@@ -76,8 +76,17 @@ async fn apply_decision_table(
     let rules = state.managed.acl_l7_rule_store.list().await?;
     let entries = compile_from_rules(&rules);
     let count = entries.len() as u32;
+    let written: u32 = entries
+        .iter()
+        .map(|e| {
+            landscape_ebpf::maps::route::cache::apply_per_flow_decision_to_rt4_cache(
+                &state.ebpf_paths,
+                e,
+            ) as u32
+        })
+        .sum();
     *table().lock().unwrap() = entries.clone();
-    LandscapeApiResp::success(DecisionTableResponse { count, entries })
+    LandscapeApiResp::success(DecisionTableResponse { count, entries, written })
 }
 
 #[utoipa::path(
@@ -89,7 +98,7 @@ async fn apply_decision_table(
 async fn get_decision_table() -> LandscapeApiResult<DecisionTableResponse> {
     let entries = table().lock().unwrap().clone();
     let count = entries.len() as u32;
-    LandscapeApiResp::success(DecisionTableResponse { count, entries })
+    LandscapeApiResp::success(DecisionTableResponse { count, entries, written: 0 })
 }
 
 #[cfg(test)]

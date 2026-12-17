@@ -141,3 +141,44 @@ pub fn recreate_route_lan_cache_inner_map(paths: &LandscapeMapPath) {
 
     recreate_route_lan_cache_inner_map_impl(&rt4_cache_map, &rt6_cache_map);
 }
+
+/// 把一条 `PerFlowDecisionEntry` 写进 pinned `rt4_cache_map` 的内层 cache 的 `decision` 字段。
+/// 返回实际更新的条目数（没有 pin / 空 cache 时返回 0，不报错）。
+pub fn apply_per_flow_decision_to_rt4_cache(
+    paths: &LandscapeMapPath,
+    decision: &landscape_common::behavior::PerFlowDecisionEntry,
+) -> usize {
+    use zerocopy::FromBytes;
+    let d = crate::maps::route::types::PerFlowDecisionEntry {
+        protocol_id: decision.protocol_id,
+        action: decision.action,
+        classification_status: decision.classification_status,
+        enforcement_point: decision.enforcement_point,
+        _padding0: decision._padding0,
+        rule_id: decision.rule_id,
+        version: decision.version,
+        valid_until: decision.valid_until,
+        rate_limit_ref: decision.rate_limit_ref,
+        _padding1: decision._padding1,
+    };
+    let outer = match MapHandle::from_pinned_path(&paths.rt4_cache_map) {
+        Ok(m) => m,
+        Err(_) => return 0,
+    };
+    let mut written = 0usize;
+    for index in [WAN_CACHE, LAN_CACHE] {
+        let Ok(Some(raw)) = outer.lookup(&index.to_ne_bytes(), MapFlags::ANY) else { continue };
+        if raw.len() < 4 { continue; }
+        let id = i32::from_ne_bytes(raw[..4].try_into().unwrap());
+        let Ok(inner) = MapHandle::from_map_id(id as u32) else { continue };
+        for key in inner.keys().collect::<Vec<_>>() {
+            let Ok(Some(val)) = inner.lookup(&key, MapFlags::ANY) else { continue };
+            let Ok(mut v) = crate::maps::route::types::Route4CacheValue::read_from_bytes(&val) else { continue };
+            v.decision = d;
+            if inner.update(&key, v.as_bytes(), MapFlags::ANY).is_ok() {
+                written += 1;
+            }
+        }
+    }
+    written
+}
