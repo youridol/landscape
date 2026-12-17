@@ -1505,3 +1505,51 @@ fn xdp_lan_route_per_flow_decision_block_drops_and_allow_passes() {
     wan_inner.update(as_bytes(&cache_key), as_bytes(&cache_value), MapFlags::ANY).unwrap();
     assert_eq!(run(), 2, "decision.action=ALLOW must forward again");
 }
+
+#[test]
+fn apply_per_flow_decision_to_rt4_cache_writes_decision_field() {
+    use landscape_common::behavior::PerFlowDecisionEntry as CommonDecision;
+
+    let share_pin = crate::tests::isolated_pin_root("rt4-decision-write");
+    let maps = crate::tests::init_shared_maps_for_test(&share_pin);
+    let paths = crate::LandscapeMapPath::from_root(&share_pin);
+
+    let wan_inner = lookup_inner_map(&maps.rt4_cache_map, WAN_CACHE);
+    let cache_key = Route4CacheKey {
+        local_addr: Ipv4Addr::new(10, 0, 0, 1).to_bits().to_be(),
+        remote_addr: Ipv4Addr::new(203, 0, 113, 1).to_bits().to_be(),
+        local_port: 12345_u16.to_be(),
+        remote_port: 443_u16.to_be(),
+        protocol: 6,
+        _pad: [0; 3],
+    };
+    let cache_value = Route4CacheValue {
+        xdp_redirect_able: 1,
+        ifindex: 42,
+        link_chain_id: 9,
+        ..Default::default()
+    };
+    wan_inner.update(as_bytes(&cache_key), as_bytes(&cache_value), MapFlags::ANY).unwrap();
+
+    let entry = CommonDecision {
+        protocol_id: 7,
+        action: 1,
+        classification_status: 1,
+        enforcement_point: 1,
+        rule_id: 11,
+        version: 3,
+        valid_until: 99,
+        rate_limit_ref: 5,
+        ..Default::default()
+    };
+    let written = crate::maps::route::cache::apply_per_flow_decision_to_rt4_cache(&paths, &entry);
+    assert_eq!(written, 1, "should write exactly the seeded WAN route4 cache entry");
+
+    let raw = wan_inner.lookup(as_bytes(&cache_key), MapFlags::ANY).unwrap().unwrap();
+    let got = Route4CacheValue::read_from_bytes(&raw).unwrap();
+    assert_eq!(got.decision.action, 1);
+    assert_eq!(got.decision.rule_id, 11);
+    assert_eq!(got.decision.version, 3);
+    assert_eq!(got.decision.valid_until, 99);
+    assert_eq!(got.decision.rate_limit_ref, 5);
+}
