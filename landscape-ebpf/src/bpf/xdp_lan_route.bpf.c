@@ -513,6 +513,7 @@ static __always_inline int xdp_route4_search_cache_in_lan(struct xdp_md *ctx,
         struct route4_cache_value *target = bpf_map_lookup_elem(wan_cache, &search_key);
         if (target) {
             if (!target->ifindex) return XDP_DROP;
+            if (per_flow_decision_blocks(&target->decision)) return XDP_DROP;
             // bpf_printk("[wan_cache_r] v4 HIT src=%pI4 dst=%pI4 ifindex=%u has_mac=%u",
             //            &context->saddr, &context->daddr, target->ifindex, target->has_mac);
             if (target->is_docker) {
@@ -547,6 +548,7 @@ static __always_inline int xdp_route4_search_cache_in_lan(struct xdp_md *ctx,
         struct route4_cache_value *target = bpf_map_lookup_elem(lan_cache, &search_key);
         if (target && target->ifindex != 0 &&
             !route_policy(get_flow_id(target->mark_value), false)) {
+            if (per_flow_decision_blocks(&target->decision)) return XDP_DROP;
             if (target->is_docker) {
                 xdp_set_docker_meta(ctx, target->mark_value, target->ifindex);
                 return XDP_PASS;
@@ -589,6 +591,7 @@ static __always_inline int xdp_route6_search_cache_in_lan(struct xdp_md *ctx,
         struct route6_cache_value *target = bpf_map_lookup_elem(wan_cache, &search_key);
         if (target) {
             if (!target->ifindex) return XDP_DROP;
+            if (per_flow_decision_blocks(&target->decision)) return XDP_DROP;
             if (target->is_docker) {
                 xdp_set_docker_meta(ctx, target->mark_value, target->ifindex);
                 return XDP_PASS;
@@ -621,6 +624,7 @@ static __always_inline int xdp_route6_search_cache_in_lan(struct xdp_md *ctx,
         struct route6_cache_value *target = bpf_map_lookup_elem(lan_cache, &search_key);
         if (target && target->ifindex != 0 &&
             !route_policy(get_flow_id(target->mark_value), true)) {
+            if (per_flow_decision_blocks(&target->decision)) return XDP_DROP;
             if (target->is_docker) {
                 xdp_set_docker_meta(ctx, target->mark_value, target->ifindex);
                 return XDP_PASS;

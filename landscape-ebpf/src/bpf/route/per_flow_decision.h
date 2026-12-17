@@ -33,4 +33,9 @@ _Static_assert(sizeof(struct per_flow_decision_entry) == 32,
 #define PER_FLOW_ENFORCEMENT_POST_CLASSIFICATION 1
 #define PER_FLOW_ENFORCEMENT_PROXY 2
 
+// eBPF 数据面读 decision：BLOCK 直接丢包（allow/mark/rate_limit/redirect 仅占位，见 E4.2）。
+static __always_inline int per_flow_decision_blocks(const struct per_flow_decision_entry *d) {
+    return d->action == PER_FLOW_ACTION_BLOCK;
+}
+
 #endif /* __LD_PER_FLOW_DECISION_H__ */

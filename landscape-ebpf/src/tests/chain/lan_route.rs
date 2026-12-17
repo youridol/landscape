@@ -1428,3 +1428,80 @@ fn flow_steering_regression_cache_layout_has_decision_tail() {
     assert_eq!(offset_of!(Route4CacheValue, decision), 16);
     assert_eq!(offset_of!(Route6CacheValue, decision), 16);
 }
+#[test]
+fn xdp_lan_route_per_flow_decision_block_drops_and_allow_passes() {
+    const LAN_HOST: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+    const REMOTE: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+    const WAN_IFINDEX: u32 = 42;
+    const CHAIN: u32 = 9;
+    const XDP_DROP: u32 = 1;
+
+    let share_pin = crate::tests::isolated_pin_root("xdp-lr-decision-block");
+    let maps = crate::tests::init_shared_maps_for_test(&share_pin);
+
+    let wan_inner = lookup_inner_map(&maps.rt4_cache_map, WAN_CACHE);
+    let cache_key = Route4CacheKey {
+        local_addr: LAN_HOST.to_bits().to_be(),
+        remote_addr: REMOTE.to_bits().to_be(),
+        local_port: 12345_u16.to_be(),
+        remote_port: 443_u16.to_be(),
+        protocol: 6,
+        _pad: [0; 3],
+    };
+    let mut cache_value = Route4CacheValue {
+        xdp_redirect_able: 1,
+        ifindex: WAN_IFINDEX,
+        link_chain_id: CHAIN as u16,
+        ..Default::default()
+    };
+    cache_value.decision.action = 1; // PER_FLOW_ACTION_BLOCK
+    wan_inner.update(as_bytes(&cache_key), as_bytes(&cache_value), MapFlags::ANY).unwrap();
+
+    let mut lr_b = XdpLanRouteSkelBuilder::default();
+    lr_b.object_builder_mut().pin_root_path(&share_pin).unwrap();
+    let mut lr_obj = std::mem::MaybeUninit::uninit();
+    let lr = lr_b.open(&mut lr_obj).unwrap().load().unwrap();
+    lr.maps
+        .xdp_redirect_able
+        .update(&WAN_IFINDEX.to_ne_bytes(), &1u32.to_ne_bytes(), MapFlags::ANY)
+        .unwrap();
+
+    let dummy_b = TestXdpDummySkelBuilder::default();
+    let mut dummy_obj = std::mem::MaybeUninit::uninit();
+    let dummy = dummy_b.open(&mut dummy_obj).unwrap().load().unwrap();
+    let dummy_fd = dummy.progs.xdp_test_dummy.as_fd().as_raw_fd();
+    lr.maps
+        .xdp_lan_pipe_root_progs
+        .update(&CHAIN.to_ne_bytes(), &(dummy_fd as u32).to_ne_bytes(), MapFlags::ANY)
+        .unwrap();
+
+    const META_SIZE: usize = 12;
+    let pkt = simple_ipv4_tcp(LAN_HOST, REMOTE);
+    let mut input = vec![0u8; META_SIZE + pkt.len()];
+    input[META_SIZE..].copy_from_slice(&pkt);
+    let mut ctx = XdpMd {
+        data: META_SIZE as u32,
+        data_end: input.len() as u32,
+        data_meta: 0,
+        ingress_ifindex: 3,
+        ..Default::default()
+    };
+    let mut out = vec![0u8; input.len() + 256];
+    let mut run = || {
+        lr.progs
+            .xdp_lan_route
+            .test_run(ProgramInput {
+                data_in: Some(&input),
+                data_out: Some(&mut out),
+                context_in: Some(ctx.as_mut_bytes()),
+                ..Default::default()
+            })
+            .expect("run xdp_lan_route")
+            .return_value as u32
+    };
+
+    assert_eq!(run(), XDP_DROP, "decision.action=BLOCK must drop the cached flow");
+    cache_value.decision.action = 0; // PER_FLOW_ACTION_ALLOW -> 恢复默认
+    wan_inner.update(as_bytes(&cache_key), as_bytes(&cache_value), MapFlags::ANY).unwrap();
+    assert_eq!(run(), 2, "decision.action=ALLOW must forward again");
+}
