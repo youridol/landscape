@@ -61,5 +61,14 @@ export default {
       remark: "备注",
       name_required: "名称不能为空",
     },
+    address: {
+      empty: "未限定（任意）",
+      input_placeholder: "输入 IP / CIDR / MAC 后回车",
+      add: "添加",
+      batch_paste: "批量粘贴",
+      paste_placeholder: "每行一项：IP、CIDR、MAC 或 IP/MAC 分组 ID",
+      apply_paste: "解析并添加",
+      group_placeholder: "IP/MAC 分组选择",
+    },
   },
 };

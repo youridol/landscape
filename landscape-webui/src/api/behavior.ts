@@ -8,11 +8,13 @@ import {
   batchEnableAclL7Rules,
   batchDisableAclL7Rules,
   batchDeleteAclL7Rules,
+  getReferenceCatalog,
 } from "@landscape-router/types/api/acl-l7-rules/acl-l7-rules";
 import type {
   AclL7BatchResult,
   AclL7Conflict,
   AclL7Rule,
+  BehaviorReferenceCatalogResponse,
   GetAclL7RulesParams,
   GetProtocolTreeParams,
 } from "@landscape-router/types/api/schemas";
@@ -57,4 +59,8 @@ export async function batch_delete_acl_l7_rules(
   ids: string[],
 ): Promise<AclL7BatchResult> {
   return batchDeleteAclL7Rules({ ids });
+}
+
+export async function get_reference_catalog(): Promise<BehaviorReferenceCatalogResponse> {
+  return getReferenceCatalog();
 }

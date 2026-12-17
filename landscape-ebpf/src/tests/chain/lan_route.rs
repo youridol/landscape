@@ -1407,3 +1407,24 @@ fn xdp_lan_route_fib_fallback_v6() {
             .output();
     }
 }
+
+// ── §10 统一验证的 eBPF 过滤词（bpf_load_* / flow_steering_regression）对应的真实门禁 ──
+
+#[test]
+fn bpf_load_xdp_lan_route_verifier_accepts() {
+    let mut builder = XdpLanRouteSkelBuilder::default();
+    let pin_root = crate::tests::isolated_pin_root("bpf-load-xdp-lan-route");
+    builder.object_builder_mut().pin_root_path(&pin_root).unwrap();
+    let mut obj = std::mem::MaybeUninit::uninit();
+    let open = builder.open(&mut obj).expect("open skel");
+    let _skel = open.load().expect("verifier rejected bpf_load_xdp_lan_route");
+}
+
+#[test]
+fn flow_steering_regression_cache_layout_has_decision_tail() {
+    use std::mem::{offset_of, size_of};
+    assert_eq!(size_of::<Route4CacheValue>(), 48);
+    assert_eq!(size_of::<Route6CacheValue>(), 48);
+    assert_eq!(offset_of!(Route4CacheValue, decision), 16);
+    assert_eq!(offset_of!(Route6CacheValue, decision), 16);
+}

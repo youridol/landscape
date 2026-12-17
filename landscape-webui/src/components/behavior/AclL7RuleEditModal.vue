@@ -3,11 +3,13 @@ import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useMessage } from "naive-ui";
 import ConfigModal from "@/components/common/ConfigModal.vue";
+import AddressListEditor from "@/components/behavior/AddressListEditor.vue";
 import ProtocolSelectModal from "@/components/behavior/ProtocolSelectModal.vue";
 import ScheduleEditor from "@/components/behavior/ScheduleEditor.vue";
 import {
   get_acl_l7_rule,
   get_protocol_tree,
+  get_reference_catalog,
   push_acl_l7_rule,
 } from "@/api/behavior";
 import { collectProtocolNames } from "@/lib/protocol_tree";
@@ -19,6 +21,7 @@ import {
 import { AclL7Action } from "@landscape-router/types/api/schemas";
 import type {
   AclL7Rule,
+  BehaviorReferenceGroup,
   ProtocolTreeResponse,
   ScheduleWindow,
 } from "@landscape-router/types/api/schemas";
@@ -39,6 +42,7 @@ const object_text = ref("");
 const commit_spin = ref(false);
 const show_protocol = ref(false);
 const protocol_tree = ref<ProtocolTreeResponse | null>(null);
+const address_groups = ref<BehaviorReferenceGroup[]>([]);
 
 const selected_protocol_names = computed(() => {
   const current = rule.value;
@@ -106,6 +110,13 @@ async function enter() {
   }
   if (!protocol_tree.value) {
     protocol_tree.value = await get_protocol_tree();
+  }
+  if (address_groups.value.length === 0) {
+    const catalog = await get_reference_catalog();
+    address_groups.value = [
+      ...(catalog.address_objects ?? []),
+      ...(catalog.ip_mac_groups ?? []),
+    ];
   }
   custom_text.value = matchset_custom_to_text(rule.value.match_set);
   object_text.value = matchset_object_to_text(rule.value.match_set);
@@ -198,10 +209,26 @@ async function save() {
         />
       </n-form-item>
       <n-form-item :label="t('behavior.acl_l7.edit.source')">
-        <n-input v-model:value="rule.source" />
+        <AddressListEditor
+          :model-value="rule.source ?? ''"
+          :groups="address_groups"
+          @update:model-value="
+            (value: string) => {
+              if (rule) rule.source = value;
+            }
+          "
+        />
       </n-form-item>
       <n-form-item :label="t('behavior.acl_l7.edit.destination')">
-        <n-input v-model:value="rule.destination" />
+        <AddressListEditor
+          :model-value="rule.destination ?? ''"
+          :groups="address_groups"
+          @update:model-value="
+            (value: string) => {
+              if (rule) rule.destination = value;
+            }
+          "
+        />
       </n-form-item>
       <n-form-item :label="t('behavior.acl_l7.edit.schedule')">
         <ScheduleEditor

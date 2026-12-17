@@ -61,5 +61,14 @@ export default {
       remark: "Remark",
       name_required: "Name is required",
     },
+    address: {
+      empty: "Any (unrestricted)",
+      input_placeholder: "IP / CIDR / MAC, press enter",
+      add: "Add",
+      batch_paste: "Batch paste",
+      paste_placeholder: "One per line: IP, CIDR, MAC or IP/MAC group id",
+      apply_paste: "Parse and add",
+      group_placeholder: "Pick IP/MAC group",
+    },
   },
 };

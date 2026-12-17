@@ -141,6 +141,23 @@ pub struct ProtocolTreeResponse {
     pub leaves: Vec<ProtocolLeaf>,
 }
 
+/// 地址对象 / IP-MAC 分组 / protocol_cidr_extension 的可选目录项。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BehaviorReferenceGroup {
+    pub id: String,
+    pub members: Vec<String>,
+}
+
+/// `/reference-catalog` 的响应：地址子组件「IP/MAC 分组选择」的数据源。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BehaviorReferenceCatalogResponse {
+    pub address_objects: Vec<BehaviorReferenceGroup>,
+    pub ip_mac_groups: Vec<BehaviorReferenceGroup>,
+    pub protocol_cidr_extensions: Vec<BehaviorReferenceGroup>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AclL7BatchRequest {

@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/scripts/pnpm_cmd.sh"
 
 usage() {
-    echo "Usage: $0 [--all] [--rust] [--clippy] [--c] [--frontend]"
+    echo "Usage: $0 [--all] [--rust] [--clippy] [--c] [--frontend] [--check]"
     echo ""
     echo "Format source code. Run without options to format all languages and run clippy."
     echo ""
@@ -15,6 +15,7 @@ usage() {
     echo "  -l, --clippy      Run clippy check only (same as CI: cargo clippy -D warnings)"
     echo "  -c, --c           Format C/eBPF code only (clang-format-19)"
     echo "  -f, --frontend    Format Frontend code only (prettier)"
+    echo "      --check       Check only, do not modify: cargo fmt --check + clippy + clang-format --dry-run --Werror + prettier --check"
 }
 
 FORMAT_ALL=false
@@ -22,6 +23,7 @@ FORMAT_RUST=false
 FORMAT_CLIPPY=false
 FORMAT_C=false
 FORMAT_FRONTEND=false
+FORMAT_CHECK=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -31,6 +33,7 @@ while [[ $# -gt 0 ]]; do
         -l|--clippy) FORMAT_CLIPPY=true; shift ;;
         -c|--c) FORMAT_C=true; shift ;;
         -f|--frontend) FORMAT_FRONTEND=true; shift ;;
+        --check) FORMAT_CHECK=true; shift ;;
         *)
             echo "Unknown option: $1" >&2
             usage
@@ -38,6 +41,41 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if $FORMAT_CHECK; then
+    echo "Checking Rust formatting..."
+    cargo fmt --check
+    echo "Running clippy check (same as CI)..."
+    cargo clippy --workspace --features metric-persistent -- -D warnings
+    echo "Checking C/eBPF formatting..."
+    CLANG_FORMAT=""
+    if command -v clang-format-19 &>/dev/null; then
+        CLANG_FORMAT="clang-format-19"
+    elif command -v clang-format &>/dev/null; then
+        CF_VERSION=$(clang-format --version | grep -oP '\d+' | head -1)
+        if [ "$CF_VERSION" = "19" ]; then
+            CLANG_FORMAT="clang-format"
+        else
+            echo "Error: clang-format version $CF_VERSION found, but version 19 is required." >&2
+            exit 1
+        fi
+    else
+        echo "WARN: clang-format-19 not found, skipping C/eBPF format check (install: apt install clang-format-19)" >&2
+        CLANG_FORMAT=""
+    fi
+    if [ -n "$CLANG_FORMAT" ]; then
+        echo "Using $($CLANG_FORMAT --version)"
+        find landscape-ebpf/src/bpf -type f \( -name '*.c' -o -name '*.h' \) \
+            ! -name 'vmlinux.h' \
+            -print0 | xargs -0 "$CLANG_FORMAT" --dry-run --Werror
+    fi
+    echo "Checking webui formatting..."
+    if [ -d "$SCRIPT_DIR/landscape-webui" ]; then
+        pnpm_cmd --filter landscape-webui run format:check
+    fi
+    echo "Format check complete."
+    exit 0
+fi
 
 # Default: format all if no specific option is given
 if ! $FORMAT_RUST && ! $FORMAT_CLIPPY && ! $FORMAT_C && ! $FORMAT_FRONTEND; then
