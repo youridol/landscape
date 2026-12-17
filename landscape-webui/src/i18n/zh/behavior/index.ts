@@ -70,5 +70,23 @@ export default {
       apply_paste: "解析并添加",
       group_placeholder: "IP/MAC 分组选择",
     },
+    audit: {
+      from: "起",
+      to: "止",
+      export: "导出",
+      columns: {
+        time: "时间",
+        event_type: "类型",
+        terminal: "终端",
+        app: "应用",
+        action: "动作",
+        domain: "域名",
+        url: "URL",
+        rule: "规则",
+        flow: "flow",
+        bytes: "上行/下行",
+        first_packet: "首包已放行",
+      },
+    },
   },
 };

@@ -35,6 +35,10 @@ export const navigation: NavigationItem[] = [
     icon: Wall,
   },
   {
+    name: "routes.behavior-audit",
+    icon: Wall,
+  },
+  {
     name: "routes.mac-binding",
     icon: Devices,
   },

@@ -70,5 +70,23 @@ export default {
       apply_paste: "Parse and add",
       group_placeholder: "Pick IP/MAC group",
     },
+    audit: {
+      from: "From",
+      to: "To",
+      export: "Export",
+      columns: {
+        time: "Time",
+        event_type: "Type",
+        terminal: "Terminal",
+        app: "App",
+        action: "Action",
+        domain: "Domain",
+        url: "URL",
+        rule: "Rule",
+        flow: "Flow",
+        bytes: "Up/Down",
+        first_packet: "First packet egressed",
+      },
+    },
   },
 };

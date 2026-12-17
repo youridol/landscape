@@ -4,6 +4,8 @@ pub use landscape_behavior::conflict::{
     AclL7Conflict, ConflictCandidate, conflict_ids, detect_acl_l7_conflicts, matchset_overlaps,
 };
 pub use landscape_behavior::decision_compile::{EnforcementPoint, OnUnclassified};
+pub use landscape_behavior::audit::{AuditEvent, AuditEventKind};
+pub use landscape_behavior::audit_query::{AuditQueryParams, normalize_audit_query};
 pub use landscape_behavior::learning::{
     LearnedFeature, LearnedFeatureStatus, ObservationAggregate, ObservationKey, ObservationWindow,
     learned_feature_fingerprint,
@@ -156,6 +158,38 @@ pub struct BehaviorReferenceCatalogResponse {
     pub address_objects: Vec<BehaviorReferenceGroup>,
     pub ip_mac_groups: Vec<BehaviorReferenceGroup>,
     pub protocol_cidr_extensions: Vec<BehaviorReferenceGroup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AuditEventPage {
+    pub items: Vec<AuditEvent>,
+    pub total: u64,
+    pub page: u32,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AuditAggRow {
+    pub rule_id: u64,
+    pub bucket_hour: u64,
+    pub hit_count: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AuditAggResponse {
+    pub items: Vec<AuditAggRow>,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AuditExportResponse {
+    pub items: Vec<AuditEvent>,
+    pub total: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

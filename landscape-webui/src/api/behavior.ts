@@ -9,6 +9,9 @@ import {
   batchDisableAclL7Rules,
   batchDeleteAclL7Rules,
   getReferenceCatalog,
+  getAuditEvents,
+  getAuditAgg,
+  getAuditExport,
 } from "@landscape-router/types/api/acl-l7-rules/acl-l7-rules";
 import type {
   AclL7BatchResult,
@@ -16,6 +19,9 @@ import type {
   AclL7Rule,
   BehaviorReferenceCatalogResponse,
   GetAclL7RulesParams,
+  GetAuditAggParams,
+  GetAuditEventsParams,
+  GetAuditExportParams,
   GetProtocolTreeParams,
 } from "@landscape-router/types/api/schemas";
 
@@ -63,4 +69,16 @@ export async function batch_delete_acl_l7_rules(
 
 export async function get_reference_catalog(): Promise<BehaviorReferenceCatalogResponse> {
   return getReferenceCatalog();
+}
+
+export async function get_audit_events(params: GetAuditEventsParams) {
+  return getAuditEvents(params);
+}
+
+export async function get_audit_agg(params: GetAuditAggParams) {
+  return getAuditAgg(params);
+}
+
+export async function get_audit_export(params: GetAuditExportParams) {
+  return getAuditExport(params);
 }

@@ -4,6 +4,7 @@ import Landscape from "@/views/Landscape.vue";
 import MainLayout from "@/layouts/MainLayout.vue";
 import Flow from "@/views/Flow.vue";
 import AclL7RuleList from "@/views/behavior/AclL7RuleList.vue";
+import AclL7AuditList from "@/views/behavior/AclL7AuditList.vue";
 import Docker from "@/views/Docker.vue";
 import Firewall from "@/views/firewall/Firewall.vue";
 import GeoDatabase from "@/views/geo/GeoDatabase.vue";
@@ -66,6 +67,11 @@ const inner_zone: Array<RouteRecordRaw> = [
     path: "/behavior/acl-l7",
     name: "routes.acl-l7",
     component: AclL7RuleList,
+  },
+  {
+    path: "/behavior/audit",
+    name: "routes.behavior-audit",
+    component: AclL7AuditList,
   },
   {
     path: "/docker",

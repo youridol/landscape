@@ -13,6 +13,7 @@ pub const AUDIT_DB_FILENAME: &str = "behavior_audit.sqlite";
 pub const AUDIT_DB_JOURNAL_MODE: &str = "wal";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AuditEventKind {
     RuleHit,
@@ -20,6 +21,7 @@ pub enum AuditEventKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AuditEvent {
     pub event_type: AuditEventKind,
     pub terminal_id: String,

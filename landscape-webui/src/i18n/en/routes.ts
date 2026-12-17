@@ -11,6 +11,7 @@ export default {
   "nat-v6": "IPv6 Static Mapping",
   flow: "Traffic Policies",
   "acl-l7": "ACL L7 Rules",
+  "behavior-audit": "Behavior Audit",
   docker: "Docker Management",
   firewall: "Firewall",
   geo: "Geo Databases",

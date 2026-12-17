@@ -1,0 +1,118 @@
+<script setup lang="ts">
+import { onMounted, ref } from "vue";
+import { useI18n } from "vue-i18n";
+import type { DataTableColumns } from "naive-ui";
+import type { AuditEvent } from "@landscape-router/types/api/schemas";
+import { get_audit_events, get_audit_export } from "@/api/behavior";
+
+const { t } = useI18n();
+const from = ref(0);
+const to = ref(9999999999999);
+const page = ref(1);
+const limit = ref(20);
+const total = ref(0);
+const items = ref<AuditEvent[]>([]);
+const loading = ref(false);
+
+async function load() {
+  loading.value = true;
+  try {
+    const result = await get_audit_events({
+      from: from.value,
+      to: to.value,
+      page: page.value,
+      limit: limit.value,
+    });
+    items.value = result.items;
+    total.value = result.total;
+  } finally {
+    loading.value = false;
+  }
+}
+
+function search() {
+  page.value = 1;
+  load();
+}
+
+function on_page(next: number) {
+  page.value = next;
+  load();
+}
+
+async function export_json() {
+  const result = await get_audit_export({ from: from.value, to: to.value });
+  const blob = new Blob([JSON.stringify(result, null, 2)], {
+    type: "application/json",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "behavior-audit-export.json";
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+const columns: DataTableColumns<AuditEvent> = [
+  {
+    title: t("behavior.audit.columns.time"),
+    key: "timestamp_ms",
+    render: (row) => new Date(row.timestamp_ms).toLocaleString(),
+  },
+  { title: t("behavior.audit.columns.event_type"), key: "event_type" },
+  { title: t("behavior.audit.columns.terminal"), key: "terminal_id" },
+  { title: t("behavior.audit.columns.app"), key: "app" },
+  { title: t("behavior.audit.columns.action"), key: "action" },
+  { title: t("behavior.audit.columns.domain"), key: "domain" },
+  { title: t("behavior.audit.columns.url"), key: "url" },
+  { title: t("behavior.audit.columns.rule"), key: "rule_id" },
+  { title: t("behavior.audit.columns.flow"), key: "flow_id" },
+  {
+    title: t("behavior.audit.columns.bytes"),
+    key: "bytes",
+    render: (row) => `${row.uplink_bytes} / ${row.downlink_bytes}`,
+  },
+  {
+    title: t("behavior.audit.columns.first_packet"),
+    key: "first_packet_egressed",
+    render: (row) => (row.first_packet_egressed ? "true" : "false"),
+  },
+];
+
+onMounted(load);
+</script>
+
+<template>
+  <n-flex vertical style="flex: 1; padding: 10px">
+    <n-flex align="center">
+      <n-input-number v-model:value="from" :min="0" style="width: 200px">
+        <template #prefix>{{ t("behavior.audit.from") }}</template>
+      </n-input-number>
+      <n-input-number v-model:value="to" :min="0" style="width: 200px">
+        <template #prefix>{{ t("behavior.audit.to") }}</template>
+      </n-input-number>
+      <n-button @click="search">{{ t("common.refresh") }}</n-button>
+      <n-button @click="export_json">{{ t("behavior.audit.export") }}</n-button>
+    </n-flex>
+
+    <n-data-table
+      :columns="columns"
+      :data="items"
+      :loading="loading"
+      :bordered="false"
+      :row-key="
+        (row: AuditEvent) =>
+          String(row.flow_id ?? '') + String(row.timestamp_ms)
+      "
+    />
+
+    <n-flex justify="end">
+      <n-pagination
+        :page="page"
+        :page-size="limit"
+        :item-count="total"
+        @update:page="on_page"
+      />
+    </n-flex>
+  </n-flex>
+</template>

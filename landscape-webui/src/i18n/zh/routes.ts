@@ -11,6 +11,7 @@ export default {
   "nat-v6": "IPv6 静态映射",
   flow: "分流策略",
   "acl-l7": "ACL L7 规则",
+  "behavior-audit": "行为审计",
   docker: "Docker 管理",
   firewall: "防火墙",
   geo: "Geo 数据库",
