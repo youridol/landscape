@@ -1,0 +1,366 @@
+{
+ "modules": [
+  {
+   "id": "admission",
+   "title": "准入控制",
+   "summary": "Portal / 802.1X / 短信 / APP / 访客二维码与黑白名单（B6.1 高风险，仅只读总览）。",
+   "capabilities": [
+    {
+     "id": "21-1",
+     "text": "各准入方式与黑白名单 / 第三方准入适配",
+     "test_name": "all_admission_methods_require_auth_and_blacklist_denies; whitelist_allows_and_third_party_requires_auth",
+     "file_line": "landscape-behavior/src/admission.rs:86"
+    }
+   ]
+  },
+  {
+   "id": "archive",
+   "title": "归档留存",
+   "summary": "JSONL / Parquet 轮转、日志平台 / 对象存储、双 OS 备份切换。",
+   "capabilities": [
+    {
+     "id": "25-1",
+     "text": "JSONL / Parquet 轮转；日志平台 / 对象存储；留存周期",
+     "test_name": "jsonl_and_parquet_rotation_by_size_and_age; archive_targets_and_retention_period",
+     "file_line": "landscape-behavior/src/archive.rs:102"
+    },
+    {
+     "id": "25-2",
+     "text": "双 OS 备份切换",
+     "test_name": "dual_os_backup_switch_failover_failback",
+     "file_line": "landscape-behavior/src/archive.rs:120"
+    },
+    {
+     "id": "25-3",
+     "text": "先轻量 SQLite，后归档",
+     "test_name": "sqlite_first_then_archive",
+     "file_line": "landscape-behavior/src/archive.rs:129"
+    }
+   ]
+  },
+  {
+   "id": "classify",
+   "title": "分类占位",
+   "summary": "分类状态占位模块（尚未实现，空态）。",
+   "capabilities": []
+  },
+  {
+   "id": "dns_security",
+   "title": "DNS 安全",
+   "summary": "DNS 分类 / 安全搜索 / sinkholing / C&C・DGA・被攻陷站点检测。",
+   "capabilities": [
+    {
+     "id": "19-1",
+     "text": "DNS 分类 / 安全搜索 / sinkholing",
+     "test_name": "dns_classification_and_malicious_domain_list",
+     "file_line": "landscape-behavior/src/dns_security.rs:123"
+    },
+    {
+     "id": "19-2",
+     "text": "C&C / DGA / 被攻陷站点检测；本地恶意域名库；DNS 事务辅助分类",
+     "test_name": "dga_detection_and_normal_domain; safe_search_and_sinkhole_are_bypass_signals",
+     "file_line": "landscape-behavior/src/dns_security.rs:135"
+    },
+    {
+     "id": "19-3",
+     "text": "旁路分析不修改 DNS 核心；命中生成审计 / 阻断信号",
+     "test_name": "dns_transaction_hint_returns_category_and_audit_signal",
+     "file_line": "landscape-behavior/src/dns_security.rs:156"
+    }
+   ]
+  },
+  {
+   "id": "dpi",
+   "title": "DPI 适配",
+   "summary": "L4–L7 分类：签名 / 关联 / 行为；用户态异步分类器。",
+   "capabilities": [
+    {
+     "id": "17-1",
+     "text": "L4–L7 分类：签名 / 关联 / 行为；应用分类与动作识别",
+     "test_name": "classify_signature_association_behavior_without_port",
+     "file_line": "landscape-behavior/src/dpi.rs:155"
+    },
+    {
+     "id": "17-2",
+     "text": "作为用户态异步分类器，不阻塞转发",
+     "test_name": "classifier_returns_none_when_no_rule_matches",
+     "file_line": "landscape-behavior/src/dpi.rs:204"
+    },
+    {
+     "id": "17-3",
+     "text": "命中后更新 flow 决策并记审计",
+     "test_name": "dpi_hit_updates_flow_decision_and_records_audit",
+     "file_line": "landscape-behavior/src/dpi.rs:186"
+    }
+   ]
+  },
+  {
+   "id": "feature_ops",
+   "title": "特征库运营",
+   "summary": "Protocol Pack 热升级、staging→active 原子切换、识别率衰减监控。",
+   "capabilities": [
+    {
+     "id": "20-1",
+     "text": "staging / active 原子切换；失败回滚；版本引用同步",
+     "test_name": "protocol_pack_hot_upgrade_switches_and_rolls_back_without_restart",
+     "file_line": "landscape-behavior/src/feature_ops.rs:163"
+    },
+    {
+     "id": "20-2",
+     "text": "Protocol Pack / 特征库热升级不重启；识别率衰减监控",
+     "test_name": "recognition_rate_decay_is_measured",
+     "file_line": "landscape-behavior/src/feature_ops.rs:198"
+    },
+    {
+     "id": "20-3",
+     "text": "IoT / 工业协议签名扩展，分类结果可入协议树 / 规则",
+     "test_name": "iot_industrial_signature_classification_feeds_protocol_tree",
+     "file_line": "landscape-behavior/src/feature_ops.rs:207"
+    }
+   ]
+  },
+  {
+   "id": "file_dlp",
+   "title": "文件 DLP",
+   "summary": "真实文件类型、上传下载控制、关键字 / 正则 / 权重。",
+   "capabilities": [
+    {
+     "id": "23-1",
+     "text": "真实文件类型 / 扩展名识别；上传下载控制",
+     "test_name": "real_file_type_sniff_and_extension_detection; upload_download_control_and_file_type_block",
+     "file_line": "landscape-behavior/src/file_dlp.rs:139"
+    },
+    {
+     "id": "23-2",
+     "text": "Office / 网页 / 代码 / TXT 关键字 / 正则 / 权重",
+     "test_name": "keyword_regex_and_weights_score",
+     "file_line": "landscape-behavior/src/file_dlp.rs:174"
+    },
+    {
+     "id": "23-3",
+     "text": "明确旁路模式，不承诺 eBPF 线速",
+     "test_name": "dlp_is_userspace_bypass_not_ebpf_line_speed",
+     "file_line": "landscape-behavior/src/file_dlp.rs:196"
+    }
+   ]
+  },
+  {
+   "id": "learning_policy",
+   "title": "自学习策略",
+   "summary": "硬上限、TTL 清理、staging 原子切换、deprecated 软删除。",
+   "capabilities": [
+    {
+     "id": "08-1",
+     "text": "每类硬上限（app 512 / domain 2048 / protocol 256），满额按 `confidence × observation_count / age` 淘汰尾部",
+     "test_name": "hard_caps_per_class_and_tail_eviction_by_score",
+     "file_line": "landscape-behavior/src/learning_policy.rs:207"
+    },
+    {
+     "id": "08-2",
+     "text": "`provisional` 7 天、`confirmed` 90 天无更新清理；批量写入 100–500 条/批",
+     "test_name": "ttl_cleans_provisional_7d_and_confirmed_90d; batch_chunks_are_100_to_500_and_default_200",
+     "file_line": "landscape-behavior/src/learning_policy.rs:219"
+    },
+    {
+     "id": "08-3",
+     "text": "staging 集合 → 验证 → 原子切换 `active_version`；失败保留旧版本并清理 staging",
+     "test_name": "staging_switch_is_atomic_and_failure_keeps_old_version_and_clears_staging",
+     "file_line": "landscape-behavior/src/learning_policy.rs:254"
+    },
+    {
+     "id": "08-4",
+     "text": "原子切换 / 回滚单测；切换后规则按 ID 仍可用",
+     "test_name": "staging_switch_is_atomic_and_failure_keeps_old_version_and_clears_staging; learned_protocol_group_is_added_and_ids_still_resolve_after_version_switch",
+     "file_line": "landscape-behavior/src/learning_policy.rs:254"
+    },
+    {
+     "id": "08-5",
+     "text": "协议树新增「自学习协议」分组",
+     "test_name": "learned_protocol_group_is_added_and_ids_still_resolve_after_version_switch",
+     "file_line": "landscape-behavior/src/learning_policy.rs:278"
+    },
+    {
+     "id": "09-1",
+     "text": "淘汰不物理删行，`status = deprecated`，保留最小标识",
+     "test_name": "deprecated_feature_is_soft_deleted_and_never_matches; deprecate_is_soft_delete_and_keeps_identity",
+     "file_line": "landscape-behavior/src/learning_policy.rs:295"
+    },
+    {
+     "id": "09-2",
+     "text": "引用解析不到 `active_version` 活跃特征 → 该子条件永不命中（不报错、不删规则）",
+     "test_name": "deprecated_feature_is_soft_deleted_and_never_matches",
+     "file_line": "landscape-behavior/src/learning_policy.rs:295"
+    },
+    {
+     "id": "09-4",
+     "text": "`source_deprecated` 复用同一套运行时语义",
+     "test_name": "source_deprecated_uses_the_same_never_match_semantics",
+     "file_line": "landscape-behavior/src/learning_policy.rs:316"
+    }
+   ]
+  },
+  {
+   "id": "mail_protocol_audit",
+   "title": "邮件与协议审计",
+   "summary": "FTP / HTTP 发帖・搜索・浏览 / DNS / Telnet / SNMP / 邮件收发。",
+   "capabilities": [
+    {
+     "id": "24-1",
+     "text": "覆盖 FTP、HTTP 发帖 / 搜索 / 浏览、DNS / Telnet / SNMP、邮件收发 / 地址过滤 / SMTP 速率",
+     "test_name": "covers_ftp_http_search_dns_telnet_snmp_mail_protocols",
+     "file_line": "landscape-behavior/src/mail_protocol_audit.rs:92"
+    },
+    {
+     "id": "24-2",
+     "text": "协议级审计与控制联动",
+     "test_name": "protocol_audit_control_linkage_blocks_and_audits",
+     "file_line": "landscape-behavior/src/mail_protocol_audit.rs:100"
+    }
+   ]
+  },
+  {
+   "id": "performance",
+   "title": "性能门禁",
+   "summary": "P99 对比门禁与异常回滚（当前无数据，等用户刷真机再测）。",
+   "capabilities": [
+    {
+     "id": "13-2",
+     "text": "超阈值即停止施工；记录性能报告",
+     "test_name": "p99_regression_above_human_threshold_stops_construction",
+     "file_line": "landscape-behavior/src/performance.rs:80"
+    },
+    {
+     "id": "13-3",
+     "text": "异常回滚到旧 BPF 程序并验证",
+     "test_name": "abnormal_bpf_program_rolls_back_to_previous_and_verifies; rollback_without_previous_fails_closed",
+     "file_line": "landscape-behavior/src/performance.rs:101"
+    }
+   ]
+  },
+  {
+   "id": "shared_detection",
+   "title": "共享检测",
+   "summary": "NAT 后多用户 / 私接路由器 / BYOD：IPID × 7 层交叉验证。",
+   "capabilities": [
+    {
+     "id": "22-1",
+     "text": "覆盖 NAT 后多用户、私接路由器、BYOD",
+     "test_name": "nat_multi_user_requires_ipid_and_l7_cross_validation; private_router_and_byod_are_covered",
+     "file_line": "landscape-behavior/src/shared_detection.rs:82"
+    },
+    {
+     "id": "22-2",
+     "text": "IPID / 7 层特征交叉验证；检测与阻断分离",
+     "test_name": "detection_is_flag_only_and_not_blocking",
+     "file_line": "landscape-behavior/src/shared_detection.rs:120"
+    },
+    {
+     "id": "22-3",
+     "text": "不在转发路径实时判定；检测结果走 `shared_flag`",
+     "test_name": "detection_is_flag_only_and_not_blocking",
+     "file_line": "landscape-behavior/src/shared_detection.rs:120"
+    }
+   ]
+  },
+  {
+   "id": "signature",
+   "title": "签名占位",
+   "summary": "签名版本占位模块（尚未实现，空态）。",
+   "capabilities": []
+  },
+  {
+   "id": "terminal",
+   "title": "终端监控",
+   "summary": "终端表、上下线记录、共享标记视图与统计仪表盘。",
+   "capabilities": [
+    {
+     "id": "15-5",
+     "text": "仪表盘只查聚合表",
+     "test_name": "dashboard_stats_only_use_hourly_aggregates",
+     "file_line": "landscape-behavior/src/terminal.rs:203"
+    },
+    {
+     "id": "16-1",
+     "text": "`behavior_terminal` 迁移与终端表维护可用；与 eBPF 终端标识映射一致",
+     "test_name": "behavior_terminal_migration_up_down_is_repeatable; terminal_table_maintains_mac_ip_type_and_online_record",
+     "file_line": "landscape-behavior/src/terminal.rs:178"
+    },
+    {
+     "id": "16-2",
+     "text": "终端监控 / 上下线 / 共享标记视图",
+     "test_name": "terminal_table_maintains_mac_ip_type_and_online_record; shared_flag_view_and_normalized_key_match_ebpf_identity",
+     "file_line": "landscape-behavior/src/terminal.rs:178"
+    },
+    {
+     "id": "16-3",
+     "text": "统计仪表盘（流量 / 应用 / 域名 / SaaS / 节点日志）只查聚合接口",
+     "test_name": "dashboard_stats_only_use_hourly_aggregates",
+     "file_line": "landscape-behavior/src/terminal.rs:203"
+    }
+   ]
+  },
+  {
+   "id": "third_party",
+   "title": "第三方集成",
+   "summary": "NetFlow / AVC / 日志平台 / Webhook 输出适配。",
+   "capabilities": [
+    {
+     "id": "26-1",
+     "text": "NetFlow / AVC 输出、日志平台等输出适配",
+     "test_name": "multiple_enabled_sinks_all_export_the_event",
+     "file_line": "landscape-behavior/src/third_party.rs:114"
+    },
+    {
+     "id": "26-2",
+     "text": "审计事件可多出口",
+     "test_name": "netflow_avc_adapters_convert_fields",
+     "file_line": "landscape-behavior/src/third_party.rs:141"
+    }
+   ]
+  },
+  {
+   "id": "url_class",
+   "title": "URL 分类",
+   "summary": "URL 库、多语言、黑白名单、SNI 域名过滤。",
+   "capabilities": [
+    {
+     "id": "18-1",
+     "text": "URL 库与规则（多语言、黑白名单、自定义、批量导入、第三方对接）",
+     "test_name": "url_library_classifies_and_supports_multilanguage_names; bulk_import_dedupes_case_insensitively",
+     "file_line": "landscape-behavior/src/url_class.rs:122"
+    },
+    {
+     "id": "18-2",
+     "text": "HTTPS 不解密基于 SNI / 域名过滤；TLS 解密后过滤作为可选代理模式",
+     "test_name": "https_sni_domain_filter_without_decrypt_and_optional_proxy_mode",
+     "file_line": "landscape-behavior/src/url_class.rs:139"
+    },
+    {
+     "id": "18-3",
+     "text": "规则模型复用 MatchSet / 稳定 ID；导入去重",
+     "test_name": "rule_model_reuses_matchset_and_stable_url_category_id",
+     "file_line": "landscape-behavior/src/url_class.rs:151"
+    }
+   ]
+  },
+  {
+   "id": "value_added",
+   "title": "增值营销",
+   "summary": "应用缓存 / 广告推送 / 用户画像（全链路稳定后才可启用）。",
+   "capabilities": [
+    {
+     "id": "27-1",
+     "text": "应用缓存、广告推送、用户画像",
+     "test_name": "value_added_services_are_gated_on_full_chain_stability",
+     "file_line": "landscape-behavior/src/value_added.rs:64"
+    },
+    {
+     "id": "27-2",
+     "text": "全链路稳定后实施",
+     "test_name": "covers_all_three_value_added_services_and_user_profile_tags",
+     "file_line": "landscape-behavior/src/value_added.rs:73"
+    }
+   ]
+  }
+ ]
+}

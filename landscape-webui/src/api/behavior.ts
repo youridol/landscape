@@ -13,10 +13,16 @@ import {
   getAuditAgg,
   getAuditExport,
 } from "@landscape-router/types/api/acl-l7-rules/acl-l7-rules";
+import {
+  listBehaviorModules,
+  getBehaviorModuleOverview,
+} from "@landscape-router/types/api/behavior-modules/behavior-modules";
 import type {
   AclL7BatchResult,
   AclL7Conflict,
   AclL7Rule,
+  BehaviorModuleListResponse,
+  BehaviorModuleOverview,
   BehaviorReferenceCatalogResponse,
   GetAclL7RulesParams,
   GetAuditAggParams,
@@ -81,4 +87,14 @@ export async function get_audit_agg(params: GetAuditAggParams) {
 
 export async function get_audit_export(params: GetAuditExportParams) {
   return getAuditExport(params);
+}
+
+export async function get_behavior_modules(): Promise<BehaviorModuleListResponse> {
+  return listBehaviorModules();
+}
+
+export async function get_behavior_module_overview(
+  module: string,
+): Promise<BehaviorModuleOverview> {
+  return getBehaviorModuleOverview(module);
 }

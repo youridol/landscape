@@ -30,6 +30,7 @@ import { useCapabilityStore } from "@/stores/capability";
 import service_status_route from "./service_status";
 import metric_route from "./metric";
 import self_monitor_route from "./self_monitor";
+import { behaviorModuleRoutes } from "./behavior_modules";
 
 const inner_zone: Array<RouteRecordRaw> = [
   {
@@ -73,6 +74,7 @@ const inner_zone: Array<RouteRecordRaw> = [
     name: "routes.behavior-audit",
     component: AclL7AuditList,
   },
+  ...behaviorModuleRoutes,
   {
     path: "/docker",
     name: "routes.docker",

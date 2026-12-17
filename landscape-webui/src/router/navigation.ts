@@ -13,6 +13,7 @@ import {
 import { Wall } from "@vicons/tabler";
 import { Docker } from "@vicons/fa";
 import { BookGlobe20Regular } from "@vicons/fluent";
+import { behaviorModuleNavChildren } from "./behavior_modules";
 
 export interface NavigationItem {
   name: string;
@@ -31,12 +32,13 @@ export const navigation: NavigationItem[] = [
     icon: ModelBuilder,
   },
   {
-    name: "routes.acl-l7",
+    name: "routes.behavior",
     icon: Wall,
-  },
-  {
-    name: "routes.behavior-audit",
-    icon: Wall,
+    children: [
+      { name: "routes.acl-l7" },
+      { name: "routes.behavior-audit" },
+      ...behaviorModuleNavChildren,
+    ],
   },
   {
     name: "routes.mac-binding",

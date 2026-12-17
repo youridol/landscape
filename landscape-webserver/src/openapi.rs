@@ -8,6 +8,7 @@ use crate::auth::get_auth_openapi_router;
 use crate::behavior::acl_l7::get_acl_l7_rule_paths;
 use crate::behavior::audit::get_audit_paths;
 use crate::behavior::decision::get_decision_paths;
+use crate::behavior::modules::get_behavior_module_paths;
 use crate::behavior::protocol_tree::get_protocol_tree_paths;
 use crate::behavior::reference::get_reference_catalog_paths;
 use crate::cert::accounts::get_cert_account_paths;
@@ -97,6 +98,7 @@ impl Modify for SecurityAddon {
         (name = "Flow Rules", description = "Flow rule configuration"),
         (name = "Destination IP Rules", description = "Destination IP rule configuration"),
         (name = "ACL L7 Rules", description = "ACL L7 behavior rule configuration"),
+        (name = "Behavior Modules", description = "Behavior module overview (16 zero-entry modules)"),
         (name = "Static NAT Mappings", description = "Static NAT mapping configuration"),
         (name = "Geo Sites", description = "Geo site configuration"),
         (name = "Geo IPs", description = "Geo IP configuration"),
@@ -214,6 +216,7 @@ pub fn build_behavior_openapi_router() -> OpenApiRouter<LandscapeApp> {
         .merge(get_decision_paths())
         .merge(get_protocol_tree_paths())
         .merge(get_reference_catalog_paths())
+        .merge(get_behavior_module_paths())
 }
 
 /// /nat — static NAT mappings

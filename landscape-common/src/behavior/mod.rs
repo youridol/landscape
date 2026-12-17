@@ -163,6 +163,36 @@ pub struct BehaviorReferenceCatalogResponse {
     pub protocol_cidr_extensions: Vec<BehaviorReferenceGroup>,
 }
 
+/// 行为管理「模块总览」的一条能力（来自验收账本：说明 + 测试名 + file:line）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BehaviorModuleCapability {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub test_name: String,
+    #[serde(default)]
+    pub file_line: String,
+}
+
+/// 一个行为模块的只读总览（16 个零生产入口模块的二级 tab 数据源）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BehaviorModuleOverview {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub capabilities: Vec<BehaviorModuleCapability>,
+}
+
+/// `/behavior/modules` 的响应：16 个模块的总览列表。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BehaviorModuleListResponse {
+    pub modules: Vec<BehaviorModuleOverview>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AuditEventPage {

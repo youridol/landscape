@@ -89,4 +89,15 @@ export default {
       },
     },
   },
+  module: {
+    loading: "Loading…",
+    error: "Failed to load",
+    error_hint: "Request failed. Check the network and retry.",
+    retry: "Retry",
+    denied: "No permission to view this module",
+    empty: "No data",
+    capability_count: "{n} capabilities",
+    test: "Test",
+    source: "Source",
+  },
 };

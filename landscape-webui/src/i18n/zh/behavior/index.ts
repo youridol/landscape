@@ -89,4 +89,15 @@ export default {
       },
     },
   },
+  module: {
+    loading: "加载中…",
+    error: "加载失败",
+    error_hint: "请求失败，请检查网络后重试。",
+    retry: "重试",
+    denied: "无权限访问该模块",
+    empty: "暂无数据",
+    capability_count: "能力 {n} 条",
+    test: "测试",
+    source: "出处",
+  },
 };
