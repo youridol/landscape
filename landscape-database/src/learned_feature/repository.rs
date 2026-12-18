@@ -18,7 +18,8 @@ impl LearnedFeatureRepository {
     ) -> Result<Vec<LearnedFeature>, landscape_common::database::error::DbError> {
         Ok(LearnedFeatureEntity::find()
             .all(&self.db)
-            .await?
+            .await
+            .map_err(landscape_common::database::error::DbError::database)?
             .into_iter()
             .map(LearnedFeature::from)
             .collect())
@@ -31,12 +32,16 @@ impl LearnedFeatureRepository {
         Ok(LearnedFeatureEntity::find()
             .filter(Column::Fingerprint.eq(fingerprint))
             .one(&self.db)
-            .await?
+            .await
+            .map_err(landscape_common::database::error::DbError::database)?
             .map(LearnedFeature::from))
     }
 
     pub async fn count(&self) -> Result<u64, landscape_common::database::error::DbError> {
-        Ok(LearnedFeatureEntity::find().count(&self.db).await?)
+        LearnedFeatureEntity::find()
+            .count(&self.db)
+            .await
+            .map_err(landscape_common::database::error::DbError::database)
     }
 
     /// 软删除：不物理删行，保留 fingerprint / protocol_id / deprecated_at。
@@ -74,7 +79,8 @@ impl LearnedFeatureRepository {
                     .to_owned(),
             )
             .exec(&self.db)
-            .await?;
+            .await
+            .map_err(landscape_common::database::error::DbError::database)?;
         Ok(())
     }
 }

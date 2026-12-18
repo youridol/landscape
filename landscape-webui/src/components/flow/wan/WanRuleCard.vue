@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { Warning } from "@vicons/carbon";
-import type { WanIpRuleConfig } from "@landscape-router/types/api/schemas";
-import { delete_dst_ip_rules_rule } from "@/api/dst_ip_rule";
-import { useFrontEndStore } from "@/stores/front_end_config";
+import { WarningIcon } from "@/icons";
+import type {
+  PortRuleConfig,
+  WanIpRuleConfig,
+} from "@landscape-router/types/api/schemas";
+import { delete_dst_ip_rules_rule } from "@/api/flow/dst_ip_rule";
+import { useFrontEndStore } from "@/stores/app/front_end_config";
 import FlowMarkExhibit from "@/components/flow/FlowMarkExhibit.vue";
 import GeoRuleLink from "@/components/geo/GeoRuleLink.vue";
 import RoutingRuleCard from "@/components/flow/RoutingRuleCard.vue";
@@ -16,6 +19,17 @@ const { t } = useI18n();
 const frontend = useFrontEndStore();
 const showEditor = ref(false);
 const name = computed(() => rule.name?.trim());
+
+function format_port_rule(source: PortRuleConfig): string {
+  const protocol =
+    source.protocol && source.protocol !== "any"
+      ? source.protocol.toUpperCase()
+      : "";
+  const start = frontend.MASK_PORT(source.start_port);
+  const end = frontend.MASK_PORT(source.end_port);
+  const range = start === end ? `${start}` : `${start}-${end}`;
+  return protocol ? `${protocol} ${range}` : range;
+}
 
 async function deleteRule() {
   if (rule.id) {
@@ -38,6 +52,9 @@ async function deleteRule() {
       <div class="egress">
         <span>{{ t("flow.rule_card.traffic_routing") }}</span>
         <FlowMarkExhibit :mark="rule.mark" :flow_id="rule.flow_id" />
+        <n-tag v-if="rule.qos" size="small" :bordered="false" type="info">
+          {{ t(`flow.qos.${rule.qos}`) }}
+        </n-tag>
       </div>
     </template>
     <template #source="{ source }">
@@ -45,10 +62,22 @@ async function deleteRule() {
         <span class="source-kind">
           <n-tag
             size="small"
-            :type="source.t === 'config' ? 'info' : 'success'"
+            :type="
+              source.t === 'config'
+                ? 'info'
+                : source.t === 'geo_key'
+                  ? 'success'
+                  : 'warning'
+            "
             :bordered="false"
           >
-            {{ source.t === "config" ? "CIDR" : "GeoIP" }}
+            {{
+              source.t === "config"
+                ? "CIDR"
+                : source.t === "geo_key"
+                  ? "GeoIP"
+                  : "Port"
+            }}
           </n-tag>
           <GeoRuleLink
             v-if="source.t === 'geo_key' && source.name && source.key"
@@ -59,7 +88,7 @@ async function deleteRule() {
           <code v-if="source.t === 'config'"
             >{{ frontend.MASK_INFO(source.ip) }}/{{ source.prefix }}</code
           >
-          <template v-else>
+          <template v-else-if="source.t === 'geo_key'">
             <code
               >{{ frontend.MASK_INFO(source.name) }}/{{
                 frontend.MASK_INFO(source.key)
@@ -77,12 +106,15 @@ async function deleteRule() {
               <span v-if="source.inverse">{{ t("common.inverse") }}</span>
             </n-text>
           </template>
+          <template v-else>
+            <code>{{ format_port_rule(source) }}</code>
+          </template>
         </div>
       </div>
     </template>
     <template #empty>
       <n-text class="empty-match" type="warning">
-        <n-icon aria-hidden="true"><Warning /></n-icon>
+        <n-icon aria-hidden="true"><WarningIcon /></n-icon>
         {{ t("flow.wan_rule_card.no_match_rules") }}
       </n-text>
     </template>

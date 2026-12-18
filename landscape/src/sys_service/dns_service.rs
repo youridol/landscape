@@ -3,14 +3,14 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use hickory_proto::rr::RecordType;
-use landscape_common::sys_config::LanHostnameRuntimeConfig;
+use landscape_common::system::config::LanHostnameRuntimeConfig;
 use landscape_common::{
-    dns::error::DnsServiceError,
-    dns::{DnsServiceStatus, FlowDnsStatus},
+    domain::dns::error::{DnsConfigError, DnsError, DnsServiceError},
+    domain::dns::{DnsServiceStatus, FlowDnsStatus},
+    domain::flow::{DnsResultSink, FlowSocketRegistrar},
     event::dns::DnsEvent,
-    flow::{DnsResultSink, FlowSocketRegistrar},
-    metric::dns::DnsMetricReporter,
-    sys_config::{CacheRuntimeConfig, DohRuntimeConfig},
+    system::config::{CacheRuntimeConfig, DohRuntimeConfig},
+    system::metric::dns::DnsMetricReporter,
 };
 use landscape_core::lan_device::LanDeviceDirectory;
 use landscape_dns::{
@@ -121,7 +121,6 @@ impl LandscapeDnsService {
             dns_rule_service,
             dns_redirect_rule_service,
             dns_upstream_service,
-            route_service.clone(),
         ));
         let coordinator =
             Arc::new(DnsCoordinator::new(server, geo_site_service.matcher_registry(), source));
@@ -177,7 +176,10 @@ impl LandscapeDnsService {
         )
         .await
         .map_err(|_| {
-            DnsServiceError::Internal("Previous DNS listeners are still stopping".into())
+            tracing::error!(
+                "DNS service start timed out: previous DNS listeners are still stopping"
+            );
+            DnsServiceError::Internal
         })?;
 
         match self.coordinator.refresh_all(FlowRuntimeRefreshKind::Full).await {
@@ -208,7 +210,10 @@ impl LandscapeDnsService {
             self.coordinator.server().stop_service(),
         )
         .await
-        .map_err(|_| DnsServiceError::Internal("DNS listener shutdown timed out".into()))?;
+        .map_err(|_| {
+            tracing::error!("DNS listener shutdown timed out");
+            DnsServiceError::Internal
+        })?;
         tracing::info!("DNS service stopped");
         Ok(())
     }
@@ -220,14 +225,14 @@ impl LandscapeDnsService {
     pub async fn invalidate_domain_cache(
         &self,
         req: CheckDnsReq,
-    ) -> Result<CheckChainDnsResult, DnsServiceError> {
+    ) -> Result<CheckChainDnsResult, DnsConfigError> {
         self.coordinator.server().invalidate_domain_cache(req).await
     }
 
     pub async fn refresh_domain_cache(
         &self,
         req: CheckDnsReq,
-    ) -> Result<CheckChainDnsResult, DnsServiceError> {
+    ) -> Result<CheckChainDnsResult, DnsError> {
         self.coordinator.server().refresh_domain_cache(req).await
     }
 

@@ -1,80 +1,36 @@
 export default {
-  failover: {
-    trigger: "Automatic failover trigger",
-    trigger_health: "Internet health probes",
-    trigger_link: "PPPoE session / link state",
-    link_online: "Session / egress route available",
-    link_hint:
-      "Switch only when the session disconnects or this address family loses its egress route. DNS/HTTP probes are advisory; an online session with an Internet outage keeps its exit.",
-
-    cause: {
-      available_wan: "Usable exit became available",
-      manual_primary: "Automatic switching disabled; use primary",
-      priority_changed: "Primary/backup order changed",
-      link_unavailable: "Previous link or route unavailable",
-      health_failure: "Previous exit failed health checks",
-      health_unknown: "Previous exit unknown; reselect exit",
-      unknown_grace_expired: "Unknown-state grace expired",
-      recovery: "Higher-priority WAN recovered and stabilized",
-    },
-    health: {
-      healthy: "Healthy",
-      unhealthy: "Probe failed",
-      unknown: "Checking",
-      disconnected: "Disconnected",
-    },
-
-    bind_default: "Apply this policy to the default Flow",
-    bind_router: "Also route host traffic through the selected WAN",
-    binding_hint:
-      "Only one flow may own the default policy. Host binding preserves LAN and more specific routes. Bind DNS upstreams separately in DNS settings.",
-
-    advanced: "Advanced failover settings",
-    unknown_grace: "Unknown-state grace (seconds)",
-    fail_open: "Allow unknown exits after grace expires",
-    failback_delay: "Continuous healthy time before failback (seconds)",
-    switch_hold: "Minimum interval between non-emergency switches (seconds)",
-    failure_connection_policy: "Connections on failure",
-    recovery_connection_policy: "Connections on recovery",
-    new_connections_only: "New connections only; preserve existing exits",
-    reset_existing:
-      "Reselect existing exits (applications may need to reconnect)",
-    router_applied: "Host routing policy applied",
-    router_failed: "Host routing policy failed; retrying",
-    router_pending: "Host routing policy awaiting application",
-    router_cleanup_pending:
-      "Removing host routing policy; awaiting original routing",
-    router_cleanup_failed:
-      "Host routing policy removal failed; retrying. Old rules may still apply",
-    connection_limits:
-      "TCP/UDP exits follow the five-tuple, expiring after 2 hours of TCP idle time or 120 seconds of UDP idle time. Restart or cache eviction also drops bindings. Reselection sends no TCP RST and does not clear NAT; applications may need to reconnect.",
-    failed_connection_warning:
-      "Preserved sessions can stay on a failed WAN. Active DNS or game UDP sessions may keep failing until they become idle long enough to expire or their exit is reselected.",
-    active: "Active exit",
-    no_exit: "No available exit",
-    status_unavailable: "Exit status unavailable",
-    remaining: "{seconds} seconds remaining",
-    history: "Recent switches (cleared on restart)",
-    reason: {
-      manual_primary: "Fixed primary",
-      healthy: "Healthy exit",
-      startup_grace: "Unknown; grace period",
-      unknown_fail_open: "Unknown; fail open",
-      waiting_failback: "Waiting for stable recovery",
-      sticky_backup: "Keep current healthy exit",
-      no_available_wan: "No available WAN",
-    },
-
-    restore_weighted: "Restore weighted routing mode",
-    enable: "Enable WAN failover",
-    auto_failback: "Return to primary WAN after recovery",
-    hint: "Order exits from primary to backups. For health-probe mode, enable health checks on every WAN first; enabled probe families require targets; a disabled family inherits the other health verdict. Unknown exits follow the grace/fail-open settings. When automatic switching is off, traffic stays on the primary even if it cannot reach the Internet. Existing connections may need to reconnect.",
-    invalid_targets:
-      "Failover requires at least two distinct WAN links and does not support container exits.",
-    primary: "Primary WAN",
-    backup: "Backup WAN {index}",
-    move_up: "Move up",
-    move_down: "Move down",
+  tabs: {
+    rules: "Flow Rules",
+    shaper: "Egress Shaping",
+  },
+  qos: {
+    unset: "Not set",
+    bulk: "Downloads",
+    best_effort: "General web",
+    video: "Video / streaming",
+    voice: "Gaming / voice",
+  },
+  shaper: {
+    description:
+      "Set the CAKE egress rate for each WAN link; the tin a packet enters is chosen by the QoS class on flow rules.",
+    configured: "Configured",
+    unconfigured: "Not configured",
+    egress_kbps: "Egress rate",
+    diffserv: "Diffserv mode",
+    diffserv4: "Diffserv4",
+    best_effort: "Best Effort",
+    overhead: "Overhead",
+    mpu: "Min packet size (MPU)",
+    name: "Name",
+    name_placeholder: "Optional, remark only",
+    options: "CAKE options",
+    wash: "Wash DSCP",
+    ack_filter: "ACK filter",
+    rate_required: "A rate greater than 0 is required when shaping is enabled",
+    saved: "Saved",
+    deleted: "Deleted",
+    empty: "No WAN link available",
+    auto: "Auto",
   },
   default_card: {
     title: "Default Flow",
@@ -108,8 +64,23 @@ export default {
       "Matched clients will send traffic through these egress targets by weight by default",
     target_rules_desc_2:
       "unless DNS rules or destination IP rules redirect traffic to another flow",
+    balance_mode_failover: "Failover",
+    balance_mode_desc_failover:
+      "IPv6 follows IPv4 when possible. If only the IPv6 route is lost, only IPv6 switches and returns when the route recovers. Exits without health checks count as available. If all exits are unhealthy, exits with routes remain eligible.",
+    failover_priority_hint:
+      "Higher priority wins. List order breaks ties. Set priority to 0 to exclude an exit.",
+    all_zero_priority_warning:
+      "At least one exit must have a positive priority",
+    balance_mode_label: "Multi-Egress Load Balance Mode",
+    balance_mode_dst_ip: "Per-Destination",
+    balance_mode_five_tuple: "Per-Connection",
+    balance_mode_desc_dst_ip:
+      "Per-Destination: traffic to the same destination IP always uses the same exit for best compatibility.",
+    balance_mode_desc_five_tuple:
+      "Per-Connection: each 5-tuple connection is balanced independently, enabling multi-WAN bandwidth aggregation.",
   },
   trace: {
+    balance_mode_failover: "Failover",
     title: "Flow Trace",
     step1_title: "Step 1: Match source client",
     step2_title: "Step 2: Query destination",
@@ -157,10 +128,39 @@ export default {
     action_direct: "Direct",
     action_drop: "Drop",
     action_redirect: "Redirect -> Flow {flow_id}",
+    l4_advanced: "Advanced: Protocol & Ports (Optional)",
+    l4_proto: "Protocol",
+    l4_proto_none: "Unspecified (aggregate by IP)",
+    l4_proto_tcp: "TCP (6)",
+    l4_proto_udp: "UDP (17)",
+    l4_proto_icmp: "ICMP (1)",
+    l4_proto_icmpv6: "ICMPv6 (58)",
+    l4_proto_portless: "Portless (GRE/ESP, etc.)",
+    src_port: "Source Port",
+    dst_port: "Destination Port",
+    lan_route: "Local / LAN Route",
+    lan_local_host: "Local Host (kernel stack)",
+    lan_direct: "Direct LAN Subnet",
+    lan_next_hop: "Static LAN Next-Hop",
+    lan_short_circuit_hint:
+      "Destination matches a local/LAN route; dataplane bypasses WAN flow rules.",
+    egress_flow: "Target Flow / Mode",
+    balance_mode_dst_ip: "Per-Destination",
+    balance_mode_five_tuple: "Per-Connection",
+    egress_targets: "Egress Selection",
+    egress_no_target: "No active target (will drop)",
+    egress_five_tuple_hint:
+      "Per-Connection mode distributes by weight; specify optional protocol and ports above to simulate the exact exit.",
+    cache_layer_l1: "Destination Cache",
+    cache_layer_l2: "Connection Cache",
+    cache_layer_wan_pin: "Inbound Return",
+    cache_total_count: "{count} active cache entries",
+    cache_more_entries: "+{count} more not shown",
   },
   wan_rule_edit: {
     title: "Rule Editor",
     priority: "Priority",
+    qos: "QoS class",
     enabled: "Enabled",
     egress_select: "Select traffic egress",
     remark: "Remark",
@@ -213,6 +213,7 @@ export default {
     type_netns: "Docker Container",
     iface_placeholder: "Interface name",
     container_placeholder: "Container name",
+    priority: "Priority",
     weight_placeholder: "Weight",
   },
   rule_card: {

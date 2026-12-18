@@ -33,14 +33,15 @@ FAIL=0
 ok()  { PASS=$((PASS + 1)); printf 'PASS  %s\n' "$1"; }
 bad() { FAIL=$((FAIL + 1)); printf 'FAIL  %s\n      %s\n' "$1" "${2:-}"; }
 
-# Needles may contain newlines ($'...\n...') to match consecutive lines;
-# `grep -z` treats the whole output as a single record, so multi-line fixed
-# strings work. GNU grep is required (as elsewhere in this script).
+# Needles may contain newlines ($'...\n...') to match consecutive lines.
+# Bash substring matching is used because `grep -F` treats every newline in the
+# pattern as a separate alternative, which would turn a multi-line needle into
+# an any-line match.
 assert_has() {
   local name="$1" out="$2"; shift 2
   local missing=""
   for needle in "$@"; do
-    grep -qFz -- "$needle" <<<"$out" || missing="$missing [${needle//$'\n'/\\n}]"
+    [[ "$out" == *"$needle"* ]] || missing="$missing [${needle//$'\n'/\\n}]"
   done
   if [[ -z "$missing" ]]; then ok "$name"; else bad "$name" "missing:$missing"; fi
 }
@@ -49,7 +50,7 @@ assert_not_has() {
   local name="$1" out="$2"; shift 2
   local present=""
   for needle in "$@"; do
-    grep -qFz -- "$needle" <<<"$out" && present="$present [${needle//$'\n'/\\n}]"
+    [[ "$out" == *"$needle"* ]] && present="$present [${needle//$'\n'/\\n}]"
   done
   if [[ -z "$present" ]]; then ok "$name"; else bad "$name" "unexpected:$present"; fi
 }
@@ -77,10 +78,12 @@ assert_has "help lists flags" "$OUT" \
 echo "== generation =="
 run "dhcp" 0 --wan-iface eth0 --lan-iface br_lan --wan-mode dhcp --stdout
 assert_has "dhcp: wan iface" "$OUT" 'name = "eth0"' 'zone_type = "wan"'
-assert_has "dhcp: lan bridge" "$OUT" 'create_dev_type = "bridge"' 'zone_type = "lan"'
+assert_has "dhcp: lan bridge" "$OUT" '[[lan_networks]]' 'name = "br_lan"' \
+  $'[lan_networks.mode]\nt = "interface"\niface_name = "br_lan"\ncreate_bridge = true'
+assert_not_has "dhcp: no legacy bridge iface" "$OUT" $'[[ifaces]]\nname = "br_lan"'
 assert_has "dhcp: client model" "$OUT" 't = "dhcp_client"'
 assert_has "dhcp: dhcp server" "$OUT" '[[dhcpv4_services]]' 'server_ip_addr = "192.168.5.1"'
-assert_has "dhcp: base services" "$OUT" '[wan_links.nat.tcp_range]' '[[route_wans]]' '[[route_lans]]'
+assert_has "dhcp: base services" "$OUT" '[wan_links.nat.tcp_range]' '[[route_wans]]' 'enable_routing = true'
 assert_not_has "dhcp: no mss-clamp" "$OUT" 'clamp_size'
 
 run "static" 0 --wan-iface eth0 --lan-iface br_lan --wan-mode static \
@@ -108,7 +111,7 @@ assert_not_has "pppd: no ipconfigs" "$OUT" 't = "static"' 't = "dhcp_client"'
 run "none" 0 --wan-mode none --lan-iface br_lan --stdout
 assert_not_has "none: no wan iface/services" "$OUT" \
   'zone_type = "wan"' '[[wan_links]]' '[[route_wans]]'
-assert_has "none: route-lan kept" "$OUT" '[[route_lans]]'
+assert_has "none: route-lan kept" "$OUT" 'enable_routing = true'
 
 echo "== auth =="
 run "admin creds" 0 --wan-iface eth0 --lan-iface br_lan \
@@ -124,8 +127,8 @@ run "wan-only static" 0 --wan-iface eth0 --wan-mode static \
   --static-nat 22:22 --static-nat 6443:16443 --stdout
 assert_has "wan-only: wan iface" "$OUT" 'name = "eth0"' 'zone_type = "wan"'
 assert_has "wan-only: static model" "$OUT" 't = "static"' 'ipv4 = "203.0.113.2"'
-assert_not_has "wan-only: no lan bridge" "$OUT" 'create_dev_type = "bridge"' 'zone_type = "lan"'
-assert_not_has "wan-only: no lan services" "$OUT" '[[route_lans]]' '[[dhcpv4_services]]'
+assert_not_has "wan-only: no lan bridge" "$OUT" '[[lan_networks]]' '[[lan_network_members]]' 'zone_type = "lan"'
+assert_not_has "wan-only: no lan services" "$OUT" 'enable_routing = true' '[[dhcpv4_services]]'
 assert_has "wan-only: wan services" "$OUT" '[wan_links.nat.tcp_range]' '[[route_wans]]'
 assert_has "wan-only: static nat" "$OUT" \
   '[[static_nat_mappings_v4]]' 't = "local"' 'wan_port = 22' 'lan_port = 22' \
@@ -133,16 +136,27 @@ assert_has "wan-only: static nat" "$OUT" \
 
 run "wan-only dhcp" 0 --wan-iface eth0 --wan-mode dhcp --stdout
 assert_has "wan-only dhcp: client model" "$OUT" 't = "dhcp_client"' 'name = "eth0"'
-assert_not_has "wan-only dhcp: no lan" "$OUT" '[[route_lans]]' '[[dhcpv4_services]]' '[[static_nat_mappings_v4]]'
+assert_not_has "wan-only dhcp: no lan" "$OUT" \
+  '[[lan_networks]]' '[[lan_network_members]]' '[[dhcpv4_services]]' '[[static_nat_mappings_v4]]'
 
 run "lan member" 0 --wan-iface eth0 --lan-iface br_lan --lan-member eth1 --lan-member eth2 --stdout
-assert_has "lan member: controller" "$OUT" 'name = "eth1"' 'name = "eth2"' 'controller_name = "br_lan"'
+# The LAN ID is generated on each run. Members and DHCP must reference that same ID.
+lan_id=$(sed -n '/^\[\[lan_networks\]\]$/{n;s/^id = "\([^"]\+\)"$/\1/p;}' <<<"$OUT")
+printf -v dhcp_binding '[[dhcpv4_services]]\nlan_network_id = "%s"' "$lan_id"
+assert_has "lan member: DHCP binding" "$OUT" "$dhcp_binding"
+for member in eth1 eth2; do
+  printf -v iface '[[ifaces]]\nname = "%s"\nzone_type = "lan"' "$member"
+  printf -v binding '[[lan_network_members]]\nlan_network_id = "%s"\niface_name = "%s"\ntagged = false' \
+    "$lan_id" "$member"
+  assert_has "lan member: $member" "$OUT" "$iface" "$binding"
+done
+assert_not_has "lan member: no legacy controller" "$OUT" 'controller_name'
 
 run "dhcp explicit mss" 0 --wan-iface eth0 --lan-iface br_lan --enable mss-clamp --stdout
 assert_has "dhcp explicit mss-clamp" "$OUT" 'clamp_size = 1492'
 
 run "disable defaults" 0 --wan-iface eth0 --lan-iface br_lan --disable nat,route-wan,route-lan --stdout
-assert_not_has "disable strips defaults" "$OUT" '[wan_links.nat.tcp_range]' '[[route_wans]]' '[[route_lans]]'
+assert_not_has "disable strips defaults" "$OUT" '[wan_links.nat.tcp_range]' '[[route_wans]]' 'enable_routing = true'
 
 run "firewall enable" 0 --wan-iface eth0 --lan-iface br_lan --enable firewall --stdout
 assert_has "firewall enable" "$OUT" $'[wan_links.firewall]\nenable = true'
@@ -181,16 +195,17 @@ run "re-write with force" 0 --wan-iface eth0 --lan-iface br_lan --dir "$WORK" --
 echo "== silent ignore (absent side) =="
 run "lan-only via omitted wan-iface" 0 --lan-iface br_lan --stdout
 assert_not_has "lan-only: no wan side" "$OUT" 'zone_type = "wan"' '[[wan_links]]' '[[route_wans]]'
-assert_has "lan-only: route-lan kept" "$OUT" '[[route_lans]]'
+assert_has "lan-only: route-lan kept" "$OUT" 'enable_routing = true'
 run "empty config" 0 --stdout
 assert_has "empty: version kept" "$OUT" 'version ='
-assert_not_has "empty: nothing generated" "$OUT" '[[ifaces]]' '[[wan_links]]' '[[route_lans]]' '[[dhcpv4_services]]'
+assert_not_has "empty: nothing generated" "$OUT" \
+  '[[ifaces]]' '[[wan_links]]' '[[lan_networks]]' '[[lan_network_members]]' '[[dhcpv4_services]]'
 run "wan-only with lan-member" 0 --wan-iface eth0 --lan-member eth1 --stdout
-assert_not_has "wan-only: lan-member ignored" "$OUT" 'name = "eth1"' 'controller_name'
+assert_not_has "wan-only: lan-member ignored" "$OUT" 'name = "eth1"' '[[lan_networks]]' '[[lan_network_members]]'
 run "wan-only with lan dhcp range" 0 --wan-iface eth0 --lan-dhcp-range 192.168.5.10 --stdout
 assert_not_has "wan-only: dhcp flags ignored" "$OUT" '[[dhcpv4_services]]'
 run "lan service with wan-only" 0 --wan-iface eth0 --enable route-lan --stdout
-assert_not_has "wan-only: route-lan stripped" "$OUT" '[[route_lans]]'
+assert_not_has "wan-only: route-lan stripped" "$OUT" 'enable_routing = true'
 run "static-nat without wan" 0 --lan-iface br_lan --static-nat 22:22 --stdout
 assert_not_has "no wan: static-nat ignored" "$OUT" '[[static_nat_mappings_v4]]'
 run "wan service with lan-only" 0 --lan-iface br_lan --enable route-wan --stdout
@@ -209,7 +224,7 @@ assert_has "zero static-nat port msg" "$OUT" "invalid static NAT configuration"
 run "duplicate static-nat port" 1 --wan-iface eth0 --static-nat 22:22 --static-nat 22:8080
 assert_has "duplicate static-nat port msg" "$OUT" "invalid static NAT configuration"
 run "static-nat in nat dynamic range" 1 --wan-iface eth0 --static-nat 40000:22
-assert_has "static-nat in nat dynamic range msg" "$OUT" "overlaps the NAT dynamic port range"
+assert_has "static-nat in nat dynamic range msg" "$OUT" "overlaps with dynamic"
 run "static-nat dynamic range ok without nat service" 0 --wan-iface eth0 --disable nat --static-nat 40000:22 --stdout
 assert_has "no nat: mapping kept" "$OUT" '[[static_nat_mappings_v4]]' 'wan_port = 40000'
 assert_not_has "no nat: service absent" "$OUT" '[wan_links.nat.tcp_range]'

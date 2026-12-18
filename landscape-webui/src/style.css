@@ -6,24 +6,29 @@
     "v-mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
 
   font-family: var(--font-sans);
-  width: 100%;
+}
+
+html,
+body,
+#app {
   height: 100%;
 }
 
 body {
   margin: 0;
-  display: flex;
-
-  width: 100%;
-  height: 100%;
-
   overflow: hidden;
 }
 
 #app {
-  width: 100%;
-  height: 100%;
+  height: 100dvh;
+}
+
+.page-stack {
   display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  gap: var(--page-gap);
 }
 
 .n-drawer {

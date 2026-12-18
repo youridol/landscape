@@ -35,7 +35,7 @@ fmt *args:
     ./fmt.sh "$@"
 
 # Run all Containerlab cases in sequence
-e2e: e2e-lan e2e-wan-gateway-arp e2e-wan-gateway-ns e2e-gateway e2e-acme e2e-pppoe e2e-dns-negative-cache
+e2e: e2e-lan e2e-wan-gateway-arp e2e-wan-gateway-ns e2e-wan-dhcp-client e2e-wan-dhcp-vlan e2e-wan-dhcp-qinq e2e-wan-pd-vlan e2e-wan-shaper e2e-wan-flow-failover e2e-gateway e2e-acme e2e-pppoe e2e-dns-negative-cache
 
 # Check active gateway ARP and forwarded IPv4 Ethernet headers on the WAN
 e2e-wan-gateway-arp:
@@ -45,8 +45,31 @@ e2e-wan-gateway-arp:
 e2e-wan-gateway-ns:
     ./tests/e2e/containerlab/cases/wan/gateway-ns/run.sh
 
-# Run LAN forwarding, DHCP acquisition and renewal cases
-e2e-lan: e2e-lan-static e2e-lan-dhcp e2e-lan-dhcp-renew
+e2e-wan-dhcp-client:
+    ./tests/e2e/containerlab/cases/wan/dhcp-client/run.sh
+
+# Verify native eBPF VLAN + WAN DHCPv4 client DORA, gateway ARP, NAT, and T1 renew
+e2e-wan-dhcp-vlan:
+    ./tests/e2e/containerlab/cases/wan/dhcp-vlan/run.sh
+
+# Verify native eBPF 802.1ad QinQ + WAN DHCPv4 client DORA, gateway ARP, NAT, and T1 renew
+e2e-wan-dhcp-qinq:
+    ./tests/e2e/containerlab/cases/wan/dhcp-qinq/run.sh
+
+# Verify native eBPF VLAN + DHCPv6-PD, VLAN gateway NS, IPv6 forwarding, and neigh cleanup
+e2e-wan-pd-vlan:
+    ./tests/e2e/containerlab/cases/wan/pd-vlan/run.sh
+
+# Verify WAN egress CAKE shaper (HTB+cake tree, rate cap, hot teardown on link delete)
+e2e-wan-shaper:
+    ./tests/e2e/containerlab/cases/wan/shaper/run.sh
+
+# Verify dual-stack flow failover, recovery and disabling health checks
+e2e-wan-flow-failover:
+    ./tests/e2e/containerlab/cases/wan/flow-failover/run.sh
+
+# Run LAN forwarding, DHCP, IPv6 and multi-LAN cases
+e2e-lan: e2e-lan-static e2e-lan-dhcp e2e-lan-dhcp-renew e2e-lan-ipv6 e2e-lan-multi
 
 # Check IPv4 forwarding and NAT with a static client address
 e2e-lan-static:
@@ -60,16 +83,33 @@ e2e-lan-dhcp:
 e2e-lan-dhcp-renew:
     ./tests/e2e/containerlab/cases/lan/dhcp-renew/run.sh
 
+# Check SLAAC, the RA default route and DNS over IPv6
+e2e-lan-ipv6:
+    ./tests/e2e/containerlab/cases/lan/ipv6/run.sh
+
+# Check shared LAN ports, forwarding, neighbour changes and flow policies
+e2e-lan-multi:
+    ./tests/e2e/containerlab/cases/lan/multi/run.sh
+
+# Require native XDP on the LAN and WAN veths, then check mixed XDP and TC
+e2e-lan-multi-xdp:
+    E2E_LAN_XDP=1 ./tests/e2e/containerlab/cases/lan/multi/run.sh
+    E2E_LAN_XDP=mixed ./tests/e2e/containerlab/cases/lan/multi/run.sh
+
 # Verify CNAME-to-NODATA caching and recovery through the LAN DNS listener
 e2e-dns-negative-cache:
     ./tests/e2e/containerlab/cases/dns/negative-cache/run.sh
 
 # Run all PPPoE cases
-e2e-pppoe: e2e-pppoe-redial-udp
+e2e-pppoe: e2e-pppoe-redial-udp e2e-pppoe-vlan
 
 # Verify an existing UDP socket recovers after a forced PPPoE redial
 e2e-pppoe-redial-udp:
     ./tests/e2e/containerlab/cases/pppoe/redial-udp/run.sh
+
+# Verify native eBPF VLAN + PPPoE dial, UDP NAT forwarding, and forced redial
+e2e-pppoe-vlan:
+    ./tests/e2e/containerlab/cases/pppoe/vlan/run.sh
 
 # Run all Gateway cases
 e2e-gateway: e2e-gateway-rewrite e2e-gateway-sni e2e-gateway-update e2e-gateway-ipv6-tls

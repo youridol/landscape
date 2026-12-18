@@ -7,9 +7,9 @@ mod tests {
     };
 
     use landscape_common::{
-        flow::ip_mark::{IpConfig, IpMarkInfo},
-        flow::mark::FlowMark,
-        sys_service::route_service::{RouteTargetInfo, WanRouteTarget},
+        domain::flow::ip_mark::{IpConfig, IpMarkInfo},
+        domain::flow::mark::FlowMark,
+        route::{RouteTargetInfo, WanRouteTarget},
     };
     use libbpf_rs::{
         MapCore, MapFlags, ProgramInput,
@@ -17,11 +17,11 @@ mod tests {
     };
     use zerocopy::IntoBytes;
 
-    use crate::skel::neigh_update::types::mac_key_v6;
+    use crate::skel::tc_lan_dao::types::vmac6_key;
     use crate::{
         maps::{
             flow_wanip::create_inner_flow_match_map_v4, flow_wanip::create_inner_flow_match_map_v6,
-            route::replace_wan_route_slots_v4_with_map, route::replace_wan_route_slots_v6_with_map,
+            route::seed_flow_targets_v4, route::seed_flow_targets_v6,
         },
         tests::{
             TestSkb,
@@ -34,7 +34,7 @@ mod tests {
         },
     };
 
-    use crate::skel::tc_lan_ingress_route::TcLanIngressRouteSkelBuilder;
+    use crate::skel::tc_lan_route::TcLanRouteSkelBuilder;
 
     fn local_addr() -> Ipv6Addr {
         Ipv6Addr::from_str("fd00::10").unwrap()
@@ -49,7 +49,7 @@ mod tests {
     /// redirect — the same behavior as the old route_lan_ingress.
     #[test]
     fn tc_route6_lan_ingress_populates_lan_cache_on_redirect() {
-        let mut builder = TcLanIngressRouteSkelBuilder::default();
+        let mut builder = TcLanRouteSkelBuilder::default();
         let pin_root = isolated_pin_root("tc-lan-ingress-route-v6-cache");
         builder.object_builder_mut().pin_root_path(&pin_root).unwrap();
 
@@ -58,7 +58,7 @@ mod tests {
         let skel = open.load().unwrap();
 
         // Create LAN cache inner map so route6_set_cache_in_lan can write to it
-        create_route6_cache_inner_map(&skel.maps.rt6_cache_map, LAN_CACHE);
+        create_route6_cache_inner_map(&skel.maps, LAN_CACHE);
 
         // Flow match: destination IP match in flow_id=0's inner IP trie →
         // mark=0x0305 (action=FLOW_REDIRECT, flow_id=5)
@@ -66,6 +66,7 @@ mod tests {
             mark: FlowMark::from(0x0305),
             cidr: IpConfig { ip: IpAddr::V6(remote_addr()), prefix: 128 },
             priority: 100,
+            qos: 0,
         }];
         create_inner_flow_match_map_v6(&skel.maps.flow6_ip_map, 0, &rules).unwrap();
 
@@ -77,10 +78,10 @@ mod tests {
             ),
             1,
         )];
-        replace_wan_route_slots_v6_with_map(&skel.maps.rt6_slot_map, 5, &targets);
+        seed_flow_targets_v6(&skel.maps.rt6_flow_target_map, 5, &targets);
 
         let packet = simple_ipv6_tcp_syn(local_addr(), remote_addr());
-        let mut ctx = TestSkb { ifindex: 6, ..Default::default() };
+        let mut ctx = TestSkb::lan_worker(6, 6);
 
         let result = skel
             .progs
@@ -96,13 +97,9 @@ mod tests {
         assert_eq!(result.return_value as i32, 7);
 
         // Verify LAN cache was populated with the correct mark
-        let cache_value = lookup_rt6_cache_value(
-            &skel.maps.rt6_cache_map,
-            LAN_CACHE,
-            local_addr(),
-            remote_addr(),
-        )
-        .expect("LAN cache entry missing after redirect");
+        let cache_value =
+            lookup_rt6_cache_value(&skel.maps, LAN_CACHE, local_addr(), remote_addr())
+                .expect("LAN cache entry missing after redirect");
 
         assert_eq!(cache_value.mark_value, 0x0305);
     }
@@ -119,7 +116,7 @@ mod tests {
     /// architecture) populates the LAN cache after a successful WAN redirect.
     #[test]
     fn tc_route4_lan_ingress_populates_lan_cache_on_redirect() {
-        let mut builder = TcLanIngressRouteSkelBuilder::default();
+        let mut builder = TcLanRouteSkelBuilder::default();
         let pin_root = isolated_pin_root("tc-lan-ingress-route-v4-cache");
         builder.object_builder_mut().pin_root_path(&pin_root).unwrap();
 
@@ -127,12 +124,13 @@ mod tests {
         let open = builder.open(&mut open_object).unwrap();
         let skel = open.load().unwrap();
 
-        create_route4_cache_inner_map(&skel.maps.rt4_cache_map, LAN_CACHE);
+        create_route4_cache_inner_map(&skel.maps, LAN_CACHE);
 
         let rules = vec![IpMarkInfo {
             mark: FlowMark::from(0x0305),
             cidr: IpConfig { ip: IpAddr::V4(remote_v4_addr()), prefix: 32 },
             priority: 100,
+            qos: 0,
         }];
         create_inner_flow_match_map_v4(&skel.maps.flow4_ip_map, 0, &rules).unwrap();
 
@@ -143,10 +141,10 @@ mod tests {
             ),
             1,
         )];
-        replace_wan_route_slots_v4_with_map(&skel.maps.rt4_slot_map, 5, &targets);
+        seed_flow_targets_v4(&skel.maps.rt4_flow_target_map, 5, &targets);
 
         let packet = simple_ipv4_tcp(local_v4_addr(), remote_v4_addr());
-        let mut ctx = TestSkb { ifindex: 6, ..Default::default() };
+        let mut ctx = TestSkb::lan_worker(6, 6);
 
         let result = skel
             .progs
@@ -160,13 +158,9 @@ mod tests {
 
         assert_eq!(result.return_value as i32, 7);
 
-        let cache_value = lookup_rt4_cache_value(
-            &skel.maps.rt4_cache_map,
-            LAN_CACHE,
-            local_v4_addr(),
-            remote_v4_addr(),
-        )
-        .expect("LAN cache entry missing after v4 redirect");
+        let cache_value =
+            lookup_rt4_cache_value(&skel.maps, LAN_CACHE, local_v4_addr(), remote_v4_addr())
+                .expect("LAN cache entry missing after v4 redirect");
 
         assert_eq!(cache_value.mark_value, 0x0305);
     }
@@ -175,33 +169,30 @@ mod tests {
 
     const CLIENT_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
     const TEST_IFINDEX: u32 = 6;
+    const TEST_VID: u16 = 10;
     const ROUTER_ADDR: &str = "fd00::1";
 
-    /// Inserts a ROUTE_TYPE_LAN entry into rt6_lan_map, mirroring the userspace
-    /// add_lan_route_inner_v6 layout: 20-byte key {prefixlen(4), addr(16)} and
-    /// 28-byte value {has_mac(1), mac_addr(6), route_type(1), ifindex(4),
-    /// addr(16)}. As in production, the key addr is the router's own address
-    /// (sub_router) inside the subnet, so the LPM lookup matches any address
-    /// sharing the first `prefix_len` bits.
     fn insert_route6_lan<T: MapCore>(map: &T, ifindex: u32, router_addr: Ipv6Addr, prefix_len: u8) {
-        let mut key = [0u8; 20];
-        key[0..4].copy_from_slice(&u32::from(prefix_len).to_ne_bytes());
-        key[4..20].copy_from_slice(&router_addr.to_bits().to_be_bytes());
-
-        let mut value = [0u8; 28];
-        value[0] = 1; // has_mac = true
-        value[7] = 0; // ROUTE_TYPE_LAN
-        value[8..12].copy_from_slice(&ifindex.to_ne_bytes());
-        value[12..28].copy_from_slice(&router_addr.to_bits().to_be_bytes());
-
-        map.update(&key, &value, MapFlags::ANY).expect("insert rt6_lan_map entry");
+        use crate::maps::{Route6LanInfo, Route6LanKey};
+        let key = Route6LanKey {
+            prefixlen: prefix_len as u32,
+            addr: router_addr.octets(),
+        };
+        let value = Route6LanInfo {
+            has_mac: true,
+            ifindex,
+            vid: TEST_VID,
+            addr: router_addr.octets(),
+            ..Default::default()
+        };
+        map.update(key.as_bytes(), value.as_bytes(), MapFlags::ANY).unwrap();
     }
 
     fn lookup_mac_v6<T: MapCore>(map: &T, addr: Ipv6Addr) -> Option<([u8; 6], u32)> {
-        let mut key = mac_key_v6::default();
+        let mut key = vmac6_key { ifindex: TEST_IFINDEX, ..Default::default() };
         key.addr.in6_u.u6_addr8 = addr.to_bits().to_be_bytes();
-        map.lookup(as_bytes(&key), MapFlags::ANY).expect("lookup ip_mac_v6").map(|bytes| {
-            assert_eq!(bytes.len(), 20, "mac_value_v6 size");
+        map.lookup(as_bytes(&key), MapFlags::ANY).expect("lookup ip6_vmac").map(|bytes| {
+            assert_eq!(bytes.len(), size_of::<crate::maps::VmacValue>(), "vmac_value size");
             let mut mac = [0u8; 6];
             mac.copy_from_slice(&bytes[4..10]);
             let ifindex = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
@@ -283,15 +274,15 @@ mod tests {
     }
 
     /// A DAD NS (src `::`, dst solicited-node multicast, target /128) must be
-    /// learned into ip_mac_v6 and passed through (TC_ACT_UNSPEC).
+    /// learned into ip6_vmac and passed through (TC_ACT_UNSPEC).
     #[test]
     fn tc_lan_dao_learns_dad_ns() {
         let target = Ipv6Addr::from_str("fd00::100").unwrap();
         let ret = run_dao_case(&simple_ipv6_ns_dad(CLIENT_MAC, target), |skel| {
             let (mac, ifindex) =
-                lookup_mac_v6(&skel.maps.ip_mac_v6, target).expect("DAD NS must be learned");
+                lookup_mac_v6(&skel.maps.ip6_vmac, target).expect("DAD NS must be learned");
             assert_eq!(mac, CLIENT_MAC, "learned MAC must come from the Ethernet source");
-            assert_eq!(ifindex, TEST_IFINDEX);
+            assert_eq!(ifindex, 0, "DAD on the SVI has no known physical exit");
         });
         assert_eq!(ret, -1, "expected TC_ACT_UNSPEC");
     }
@@ -358,14 +349,13 @@ mod tests {
         // Pre-insert an authoritative (sourced = LD_MAC_SOURCE_NEIGH) binding
         // owned by a different host, so the program takes the BPF_NOEXIST
         // failure path.
-        let mut key = mac_key_v6::default();
+        let mut key = vmac6_key { ifindex: TEST_IFINDEX, ..Default::default() };
         key.addr.in6_u.u6_addr8 = target.to_bits().to_be_bytes();
-        let mut existing = vec![0u8; 20];
-        existing[0..4].copy_from_slice(&TEST_IFINDEX.to_le_bytes());
+        let mut existing = vec![0u8; size_of::<crate::maps::VmacValue>()];
         existing[4..10].copy_from_slice(&other_mac);
         existing[18] = 0; // LD_MAC_SOURCE_NEIGH
         skel.maps
-            .ip_mac_v6
+            .ip6_vmac
             .update(as_bytes(&key), &existing, MapFlags::ANY)
             .expect("pre-insert authoritative binding");
 
@@ -418,14 +408,13 @@ mod tests {
         let (skel, mut ctx, backing) = load_tc_lan_dao_skel();
 
         // Pre-insert a DAD-learned binding owned by a different host.
-        let mut key = mac_key_v6::default();
+        let mut key = vmac6_key { ifindex: TEST_IFINDEX, ..Default::default() };
         key.addr.in6_u.u6_addr8 = target.to_bits().to_be_bytes();
-        let mut existing = vec![0u8; 20];
-        existing[0..4].copy_from_slice(&TEST_IFINDEX.to_le_bytes());
+        let mut existing = vec![0u8; size_of::<crate::maps::VmacValue>()];
         existing[4..10].copy_from_slice(&other_mac);
         existing[18] = 1; // LD_MAC_SOURCE_DAD
         skel.maps
-            .ip_mac_v6
+            .ip6_vmac
             .update(as_bytes(&key), &existing, MapFlags::ANY)
             .expect("pre-insert DAD-sourced binding");
 
@@ -469,14 +458,13 @@ mod tests {
         let (skel, mut ctx, backing) = load_tc_lan_dao_skel();
 
         // Pre-insert a DAD-learned binding owned by the same host as the frame.
-        let mut key = mac_key_v6::default();
+        let mut key = vmac6_key { ifindex: TEST_IFINDEX, ..Default::default() };
         key.addr.in6_u.u6_addr8 = target.to_bits().to_be_bytes();
-        let mut existing = vec![0u8; 20];
-        existing[0..4].copy_from_slice(&TEST_IFINDEX.to_le_bytes());
+        let mut existing = vec![0u8; size_of::<crate::maps::VmacValue>()];
         existing[4..10].copy_from_slice(&CLIENT_MAC);
         existing[18] = 1; // LD_MAC_SOURCE_DAD
         skel.maps
-            .ip_mac_v6
+            .ip6_vmac
             .update(as_bytes(&key), &existing, MapFlags::ANY)
             .expect("pre-insert DAD-sourced binding");
 
@@ -512,7 +500,7 @@ mod tests {
         packet[38..54].copy_from_slice(&unicast_dst.octets());
 
         let ret = run_dao_case(&packet, |skel| {
-            assert!(lookup_mac_v6(&skel.maps.ip_mac_v6, target).is_none());
+            assert!(lookup_mac_v6(&skel.maps.ip6_vmac, target).is_none());
         });
         assert_eq!(ret, -1);
     }
@@ -529,7 +517,7 @@ mod tests {
         packet[38..54].copy_from_slice(&other_snma.octets());
 
         let ret = run_dao_case(&packet, |skel| {
-            assert!(lookup_mac_v6(&skel.maps.ip_mac_v6, target).is_none());
+            assert!(lookup_mac_v6(&skel.maps.ip6_vmac, target).is_none());
         });
         assert_eq!(ret, -1);
     }
@@ -545,7 +533,7 @@ mod tests {
         packet[0..6].copy_from_slice(&[0x33, 0x33, 0xff, 0x00, 0x00, 0x02]);
 
         let ret = run_dao_case(&packet, |skel| {
-            assert!(lookup_mac_v6(&skel.maps.ip_mac_v6, target).is_none());
+            assert!(lookup_mac_v6(&skel.maps.ip6_vmac, target).is_none());
         });
         assert_eq!(ret, -1);
     }
@@ -560,7 +548,7 @@ mod tests {
         packet[22..38].copy_from_slice(&src.octets());
 
         let ret = run_dao_case(&packet, |skel| {
-            assert!(lookup_mac_v6(&skel.maps.ip_mac_v6, target).is_none());
+            assert!(lookup_mac_v6(&skel.maps.ip6_vmac, target).is_none());
         });
         assert_eq!(ret, -1);
     }
@@ -573,7 +561,7 @@ mod tests {
         packet[54] = 128; // ICMPv6 type = echo request
 
         let ret = run_dao_case(&packet, |skel| {
-            assert!(lookup_mac_v6(&skel.maps.ip_mac_v6, target).is_none());
+            assert!(lookup_mac_v6(&skel.maps.ip6_vmac, target).is_none());
         });
         assert_eq!(ret, -1);
     }
@@ -583,7 +571,7 @@ mod tests {
     fn tc_lan_dao_skips_link_local_target() {
         let target = Ipv6Addr::from_str("fe80::1").unwrap();
         let ret = run_dao_case(&simple_ipv6_ns_dad(CLIENT_MAC, target), |skel| {
-            assert!(lookup_mac_v6(&skel.maps.ip_mac_v6, target).is_none());
+            assert!(lookup_mac_v6(&skel.maps.ip6_vmac, target).is_none());
         });
         assert_eq!(ret, -1);
     }
@@ -616,7 +604,7 @@ mod tests {
 
         ringbuf.poll(Duration::from_millis(100)).expect("poll ringbuf");
         assert!(
-            lookup_mac_v6(&skel.maps.ip_mac_v6, target).is_none(),
+            lookup_mac_v6(&skel.maps.ip6_vmac, target).is_none(),
             "out-of-subnet target must not be learned"
         );
         assert_eq!(*events.lock().unwrap(), 0, "no event for out-of-subnet target");
@@ -654,7 +642,7 @@ mod tests {
 
         ringbuf.poll(Duration::from_millis(100)).expect("poll ringbuf");
         assert!(
-            lookup_mac_v6(&skel.maps.ip_mac_v6, target).is_none(),
+            lookup_mac_v6(&skel.maps.ip6_vmac, target).is_none(),
             "router's own address must not be learned"
         );
         assert_eq!(*events.lock().unwrap(), 0, "no event for router's own address");
@@ -692,7 +680,7 @@ mod tests {
 
         ringbuf.poll(Duration::from_millis(100)).expect("poll ringbuf");
         assert!(
-            lookup_mac_v6(&skel.maps.ip_mac_v6, target).is_none(),
+            lookup_mac_v6(&skel.maps.ip6_vmac, target).is_none(),
             "subnet-router anycast must not be learned"
         );
         assert_eq!(*events.lock().unwrap(), 0, "no event for subnet-router anycast");
@@ -719,7 +707,7 @@ mod tests {
         let ret = run_on_skel(&skel, &mut ctx, &simple_ipv6_ns_dad(CLIENT_MAC, target));
         assert_eq!(ret, -1, "expected TC_ACT_UNSPEC");
         assert!(
-            lookup_mac_v6(&skel.maps.ip_mac_v6, target).is_none(),
+            lookup_mac_v6(&skel.maps.ip6_vmac, target).is_none(),
             "other-interface subnet must not be learned"
         );
 
@@ -738,20 +726,20 @@ mod tests {
         let ret = run_dao_case_with_setup(
             &simple_ipv6_ns_dad(CLIENT_MAC, target),
             |skel| {
-                let mut key = mac_key_v6::default();
+                let mut key = vmac6_key { ifindex: TEST_IFINDEX, ..Default::default() };
                 key.addr.in6_u.u6_addr8 = target.to_bits().to_be_bytes();
-                let mut existing = vec![0u8; 20];
+                let mut existing = vec![0u8; size_of::<crate::maps::VmacValue>()];
                 existing[4..10].copy_from_slice(&existing_mac);
                 existing[10..16].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
                 existing[16..18].copy_from_slice(&0x86dd_u16.to_be_bytes());
                 skel.maps
-                    .ip_mac_v6
+                    .ip6_vmac
                     .update(as_bytes(&key), &existing, MapFlags::ANY)
                     .expect("pre-insert binding");
             },
             |skel| {
                 let (mac, ifindex) =
-                    lookup_mac_v6(&skel.maps.ip_mac_v6, target).expect("binding must still exist");
+                    lookup_mac_v6(&skel.maps.ip6_vmac, target).expect("binding must still exist");
                 assert_eq!(
                     mac, existing_mac,
                     "existing binding must not be overwritten by a DAD frame"

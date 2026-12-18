@@ -13,6 +13,8 @@ use crate::behavior::protocol_tree::get_protocol_tree_paths;
 use crate::behavior::reference::get_reference_catalog_paths;
 use crate::cert::accounts::get_cert_account_paths;
 use crate::cert::certs::get_cert_paths;
+#[cfg(feature = "container")]
+use crate::container::get_container_paths;
 use crate::devices::get_enrolled_device_config_paths;
 use crate::dns::ddns::get_ddns_paths;
 use crate::dns::provider_profiles::get_dns_provider_profile_paths;
@@ -39,9 +41,11 @@ use crate::services::ipv6pd::get_iface_pdclient_paths;
 use crate::services::lan::get_route_lan_paths;
 use crate::services::lan_device::get_lan_device_paths;
 use crate::services::lan_ipv6::get_lan_ipv6_paths;
+use crate::services::lan_network::get_lan_network_paths;
 use crate::services::routing::get_route_paths;
 use crate::services::wan::get_route_wan_paths;
 use crate::services::wan_link::get_wan_link_paths;
+use crate::services::wan_shaper::get_wan_shaper_paths;
 use crate::services::wifi::get_wifi_service_paths;
 use crate::system::config::get_sys_config_paths;
 
@@ -80,8 +84,10 @@ impl Modify for SecurityAddon {
         (name = "Self-Monitor", description = "Router process self-monitoring (memory, CPU later)"),
         (name = "Route", description = "Route tracing and cache management"),
         (name = "Route WAN", description = "WAN route service management"),
+        (name = "LAN Network", description = "LAN network and interface membership configuration"),
         (name = "Route LAN", description = "LAN route service management"),
         (name = "WAN Link", description = "WAN link service (aggregated per-link WAN services)"),
+        (name = "WAN Shaper", description = "Per-WAN-link egress shaper (HTB + cake)"),
         (name = "IP Config", description = "Interface IP configuration service"),
         (name = "Client", description = "Current API caller identity lookup"),
         (name = "DHCPv4", description = "DHCPv4 server service"),
@@ -108,48 +114,57 @@ impl Modify for SecurityAddon {
         (name = "Docker", description = "Docker container management"),
         (name = "Docker Images", description = "Docker image management"),
         (name = "Docker Networks", description = "Docker network management"),
+        (name = "Container", description = "Native container management"),
+        (name = "Container Images", description = "Native container image management"),
         (name = "Metric", description = "Metric data and statistics"),
         (name = "Gateway", description = "HTTP/HTTPS reverse proxy gateway"),
     ),
     components(schemas(
-        landscape_common::config_service::geo::GeoFileCacheKey,
-        landscape_common::config_service::geo::QueryGeoKey,
-        landscape_common::config_service::geo::GeoDomainConfig,
-        landscape_common::config_service::geo::GeoIpConfig,
+        landscape_common::domain::geo::GeoFileCacheKey,
+        landscape_common::domain::geo::QueryGeoKey,
+        landscape_common::domain::geo::GeoDomainConfig,
+        landscape_common::domain::geo::GeoIpConfig,
         // Auth types
-        landscape_common::auth::LoginResult,
-        landscape_common::sys_config::ChangePasswordRequest,
+        landscape_common::system::auth::LoginResult,
+        landscape_common::system::config::ChangePasswordRequest,
         // Schemas referenced by IntoParams but not auto-registered
-        landscape_common::metric::connect::ConnectSortKey,
-        landscape_common::metric::connect::SortOrder,
-        landscape_common::metric::dns::DnsSortKey,
-        landscape_common::metric::dns::DnsOutcome,
-        landscape_common::dns::rule::LandscapeDnsRecordType,
-        landscape_common::dns::FlowDnsPhase,
-        landscape_common::dns::FlowDnsStatus,
-        landscape_common::dns::DnsServicePhase,
-        landscape_common::dns::DnsServiceStatus,
+        landscape_common::system::metric::connect::ConnectSortKey,
+        landscape_common::system::metric::connect::SortOrder,
+        landscape_common::system::metric::dns::DnsSortKey,
+        landscape_common::system::metric::dns::DnsOutcome,
+        landscape_common::domain::dns::rule::LandscapeDnsRecordType,
+        landscape_common::domain::dns::FlowDnsPhase,
+        landscape_common::domain::dns::FlowDnsStatus,
+        landscape_common::domain::dns::DnsServicePhase,
+        landscape_common::domain::dns::DnsServiceStatus,
         // WebSocket types (no endpoint, registered for ORVAL codegen)
-        landscape_common::docker::image::ImgPullEvent,
-        landscape_common::pty::LandscapePtySize,
-        landscape_common::pty::LandscapePtyConfig,
-        landscape_common::pty::PtyInMessage,
-        landscape_common::pty::PtyOutMessage,
+        landscape_common::system::docker::image::ImgPullEvent,
+        // Native container image API/websocket types
+        landscape_common::system::container::ContainerImageSummary,
+        landscape_common::system::container::ContainerImagePullReq,
+        landscape_common::system::container::ContainerImageTask,
+        landscape_common::system::container::ContainerImageTaskItem,
+        landscape_common::system::container::ContainerImageEvent,
+        landscape_common::system::pty::LandscapePtySize,
+        landscape_common::system::pty::LandscapePtyConfig,
+        landscape_common::system::pty::PtyInMessage,
+        landscape_common::system::pty::PtyOutMessage,
         // UI Config
-        landscape_common::sys_config::LandscapeThemeStyleConfig,
+        landscape_common::system::config::LandscapeThemeStyleConfig,
+        landscape_common::system::ui::dashboard::DashboardProfile,
         // System capabilities
-        landscape_common::sys_service::capability::Capability,
+        landscape_common::system::capability::Capability,
         // Route status view
-        landscape_common::sys_service::route_service::RouteStatusView,
-        landscape_common::sys_service::route_service::WanRouteEntry,
-        landscape_common::wan_link::WanLinkHealthState,
-        landscape_common::sys_service::route_service::Ipv4LanRouteEntry,
-        landscape_common::sys_service::route_service::Ipv6LanRouteEntry,
-        landscape_common::sys_service::route_service::RouteOwner,
-        landscape_common::sys_service::route_service::RouteTargetInfo,
-        landscape_common::sys_service::route_service::LanRouteInfo,
-        landscape_common::sys_service::route_service::LanRouteMode,
-        landscape_common::sys_service::route_service::LanIPv6RouteKey,
+        landscape_common::route::RouteStatusView,
+        landscape_common::route::WanRouteEntry,
+        landscape_common::domain::wan::link::WanLinkHealthState,
+        landscape_common::route::Ipv4LanRouteEntry,
+        landscape_common::route::Ipv6LanRouteEntry,
+        landscape_common::route::RouteOwner,
+        landscape_common::route::RouteTargetInfo,
+        landscape_common::route::LanRouteInfo,
+        landscape_common::route::LanRouteMode,
+        landscape_common::route::LanIPv6RouteKey,
     ))
 )]
 pub struct ApiDoc;
@@ -177,7 +192,9 @@ pub fn build_services_openapi_router() -> OpenApiRouter<LandscapeApp> {
         .merge(get_route_paths())
         .merge(get_route_wan_paths())
         .merge(get_route_lan_paths())
+        .merge(get_lan_network_paths())
         .merge(get_wan_link_paths())
+        .merge(get_wan_shaper_paths())
         .merge(get_client_paths())
         .merge(get_iface_ipconfig_paths())
         .merge(get_dhcp_v4_service_paths())
@@ -244,6 +261,12 @@ pub fn build_cert_openapi_router() -> OpenApiRouter<LandscapeApp> {
 /// /docker — Docker service + containers + images + networks
 pub fn build_docker_openapi_router() -> OpenApiRouter<LandscapeApp> {
     OpenApiRouter::new().merge(get_docker_paths())
+}
+
+/// /container — native container images
+#[cfg(feature = "container")]
+pub fn build_container_openapi_router() -> OpenApiRouter<LandscapeApp> {
+    OpenApiRouter::new().merge(get_container_paths())
 }
 
 /// /metrics — monitoring metrics
@@ -349,6 +372,14 @@ pub fn build_full_openapi_spec() -> utoipa::openapi::OpenApi {
     prefix_paths(&mut docker_openapi, "/api/v1/docker");
     spec.merge(docker_openapi);
 
+    // /api/v1/container
+    #[cfg(feature = "container")]
+    {
+        let (_, mut container_openapi) = build_container_openapi_router().split_for_parts();
+        prefix_paths(&mut container_openapi, "/api/v1/container");
+        spec.merge(container_openapi);
+    }
+
     // /api/v1/metrics
     let (_, mut metrics_openapi) = build_metrics_openapi_router().split_for_parts();
     prefix_paths(&mut metrics_openapi, "/api/v1/metrics");
@@ -385,8 +416,10 @@ pub fn build_full_openapi_spec() -> utoipa::openapi::OpenApi {
             "tags": [
                 "Route",
                 "Route WAN",
+                "LAN Network",
                 "Route LAN",
                 "WAN Link",
+                "WAN Shaper",
                 "Client",
                 "IP Config",
                 "DHCPv4",
@@ -449,6 +482,13 @@ pub fn build_full_openapi_spec() -> utoipa::openapi::OpenApi {
             ]
         },
         {
+            "name": "Container",
+            "tags": [
+                "Container",
+                "Container Images"
+            ]
+        },
+        {
             "name": "Metrics",
             "tags": ["Metric"]
         },
@@ -467,6 +507,42 @@ pub fn build_full_openapi_spec() -> utoipa::openapi::OpenApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lan_network_management_and_existing_choices_are_registered() {
+        let spec = build_full_openapi_spec();
+        let paths = &spec.paths.paths;
+        let networks = &paths["/api/v1/services/lan-networks"];
+        assert!(networks.get.is_some() && networks.post.is_some());
+        assert!(paths["/api/v1/services/lan-networks/status"].get.is_some());
+        let topology = &paths["/api/v1/services/lan-networks/topology"];
+        assert!(topology.get.is_some() && topology.put.is_none());
+        assert!(!paths.contains_key("/api/v1/services/lan-networks/topology/validate"));
+        let iface = &paths["/api/v1/services/lan-networks/ifaces/{iface_name}"];
+        assert!(iface.get.is_some() && iface.put.is_some());
+        let network = &paths["/api/v1/services/lan-networks/{id}"];
+        assert!(network.get.is_some() && network.put.is_some() && network.delete.is_some());
+        assert!(paths["/api/v1/services/lan-networks/{id}/members"].get.is_some());
+        let member = &paths["/api/v1/services/lan-networks/{id}/members/{iface_name}"];
+        assert!(member.put.is_some() && member.delete.is_some());
+        assert!(paths["/api/v1/services/lan/networks"].get.is_some());
+        assert!(paths["/api/v1/services/lan/orphans"].get.is_some());
+    }
+
+    #[cfg(feature = "container")]
+    #[test]
+    fn container_image_paths_are_registered() {
+        let spec = build_full_openapi_spec();
+        for path in [
+            "/api/v1/container/images",
+            "/api/v1/container/images/pull",
+            "/api/v1/container/images/gc",
+            "/api/v1/container/images/{id}",
+            "/api/v1/container/images/tasks",
+        ] {
+            assert!(spec.paths.paths.contains_key(path), "missing OpenAPI path {path}");
+        }
+    }
 
     #[test]
     #[ignore = "writes the OpenAPI schema for client generation"]

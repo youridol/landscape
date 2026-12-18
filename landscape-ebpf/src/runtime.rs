@@ -57,6 +57,7 @@ pub fn init_map_paths(space: &str) -> LdEbpfResult<Arc<LandscapeMapPath>> {
 #[derive(Clone)]
 pub struct EbpfRuntime {
     pub(crate) paths: Arc<LandscapeMapPath>,
+    pub(crate) vmac: Arc<maps::mac::VmacTable>,
     /// Shared route dispatch substrate (trie, intro seed, exits, root
     /// prog-array shells) consumed by the LAN/WAN route services and
     /// every WAN link chain.
@@ -94,6 +95,7 @@ impl EbpfRuntime {
         let xdp_attach = Arc::new(XdpAttach::new(paths.clone(), try_native_xdp.clone()));
         let (static_nat4_tx, _) = broadcast::channel(16);
         Ok(Self {
+            vmac: Arc::new(maps::mac::VmacTable::open(&paths)?),
             paths,
             backbone,
             xdp_attach,
@@ -117,6 +119,11 @@ impl EbpfRuntime {
         &self.paths
     }
 
+    /// Shared unpinned route verdict cache (`rt_cache_ctrl_map` + `rt_cache_arena`).
+    pub fn route_cache(&self) -> &Arc<crate::maps::route::cache::RouteCache> {
+        self.backbone.route_cache()
+    }
+
     /// Subscribe to static NAT4 configuration update notifications. The
     /// receiver is expected to re-read the repository before restarting NAT.
     pub fn subscribe_static_nat4(&self) -> broadcast::Receiver<()> {
@@ -133,14 +140,14 @@ impl EbpfRuntime {
         self.try_native_xdp.as_ref()
     }
 
-    /// eBPF-backed [`DnsResultSink`](landscape_common::flow::DnsResultSink)
+    /// eBPF-backed [`DnsResultSink`](landscape_common::domain::flow::DnsResultSink)
     /// bound to this runtime's map space.
     pub fn dns_result_sink(&self) -> EbpfDnsResultSink {
-        EbpfDnsResultSink::new(self.paths.clone())
+        EbpfDnsResultSink::new(self.paths.clone(), self.route_cache().clone())
     }
 
     /// eBPF-backed
-    /// [`FlowSocketRegistrar`](landscape_common::flow::FlowSocketRegistrar)
+    /// [`FlowSocketRegistrar`](landscape_common::domain::flow::FlowSocketRegistrar)
     /// bound to this runtime's map space.
     pub fn flow_socket_registrar(&self) -> EbpfFlowSocketRegistrar {
         EbpfFlowSocketRegistrar::new(self.paths.clone())
@@ -163,69 +170,71 @@ impl EbpfRuntime {
     /// Firewall capability (blacklist sync).
     pub fn firewall(
         self: Arc<Self>,
-    ) -> Arc<dyn landscape_common::wan_service::firewall::dataplane::FirewallDataplane> {
+    ) -> Arc<dyn landscape_common::domain::wan::firewall::dataplane::FirewallDataplane> {
         Arc::new(crate::runtime_impls::EbpfFirewallDataplane::new(self))
     }
 
     /// NAT capability (static mapping sync).
     pub fn nat(
         self: Arc<Self>,
-    ) -> Arc<dyn landscape_common::wan_service::nat::dataplane::NatDataplane> {
+    ) -> Arc<dyn landscape_common::domain::wan::nat::dataplane::NatDataplane> {
         Arc::new(crate::runtime_impls::EbpfNatDataplane::new(self))
     }
 
     /// LAN route chain capability.
     pub fn lan_route(
         self: Arc<Self>,
-    ) -> Arc<dyn landscape_common::lan_service::lan_route::dataplane::LanRouteDataplane> {
+    ) -> Arc<dyn landscape_common::domain::lan::route::dataplane::LanRouteDataplane> {
         Arc::new(crate::runtime_impls::EbpfLanRouteDataplane::new(self))
     }
 
     /// WAN route chain capability.
     pub fn wan_route(
         self: Arc<Self>,
-    ) -> Arc<dyn landscape_common::wan_service::wan_route::dataplane::WanRouteDataplane> {
+    ) -> Arc<dyn landscape_common::domain::wan::route::dataplane::WanRouteDataplane> {
         Arc::new(crate::runtime_impls::EbpfWanRouteDataplane::new(self))
     }
 
     /// System route table sync capability.
     pub fn route_table(
         self: Arc<Self>,
-    ) -> Arc<dyn landscape_common::sys_service::route_service::dataplane::RouteTableDataplane> {
+    ) -> Arc<dyn landscape_common::route::dataplane::RouteTableDataplane> {
         Arc::new(crate::runtime_impls::EbpfRouteTableDataplane::new(self))
     }
 
     /// Flow rule sync capability.
     pub fn flow_rules(
         self: Arc<Self>,
-    ) -> Arc<dyn landscape_common::flow::dataplane::FlowRuleDataplane> {
+    ) -> Arc<dyn landscape_common::domain::flow::dataplane::FlowRuleDataplane> {
         Arc::new(crate::runtime_impls::EbpfFlowRuleDataplane::new(self))
     }
 
     /// Neighbor MAC learning capability.
     pub fn mac_binding(
         self: Arc<Self>,
-    ) -> Arc<dyn landscape_common::lan_service::mac_binding::MacBindingDataplane> {
+    ) -> Arc<dyn landscape_common::domain::lan::mac_binding::MacBindingDataplane> {
         Arc::new(crate::runtime_impls::EbpfMacBindingDataplane::new(self))
     }
 
     /// LAN IPv6 DAD-NS observer capability (standalone `tc_lan_dao` filter).
     pub fn ipv6_dao_filter(
         self: Arc<Self>,
-    ) -> Arc<dyn landscape_common::lan_service::lan_ipv6::dataplane::Ip6DaoFilterDataplane> {
+    ) -> Arc<dyn landscape_common::domain::lan::ipv6::dataplane::Ip6DaoFilterDataplane> {
         Arc::new(crate::runtime_impls::EbpfIp6DaoFilterDataplane::new(self))
     }
 
-    /// Spawn the periodic ARP / IPv6-neighbour → `ip_mac_*` map sync
-    /// task for this runtime's map space.  Cancelling the returned token
-    /// stops the task.
+    pub fn set_vmac_topology(&self, topology: maps::mac::VmacTopology) -> LdEbpfResult<()> {
+        self.vmac.set_topology(topology)
+    }
+
+    /// Monitor kernel IP neighbours and the VLAN-aware bridge FDB.
     pub fn start_neigh_update(&self) -> tokio_util::sync::CancellationToken {
         use landscape_common::concurrency::{spawn_task, task_label};
         let cancel = tokio_util::sync::CancellationToken::new();
-        let paths = self.paths.clone();
+        let vmac = self.vmac.clone();
         let task_cancel = cancel.clone();
         spawn_task(task_label::task::EBPF_NEIGH_UPDATE, async move {
-            if let Err(e) = crate::maps::mac::neigh_update(paths, task_cancel).await {
+            if let Err(e) = vmac.run(task_cancel).await {
                 tracing::warn!("eBPF neigh_update service exited with error: {e}");
             }
         });

@@ -2,23 +2,17 @@ use std::collections::HashMap;
 
 use axum::extract::{Path, State};
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
-use landscape_common::lan_service::lan_ipv6::{
-    LanIPv6ServiceConfigV2, validate_global_prefix_conflicts,
-};
+use landscape_common::database::controller::ConfigStoreController;
+use landscape_common::domain::lan::ipv6::LanIPv6ServiceConfigV2;
+use landscape_common::domain::lan::ipv6::api::ApiLanIPv6ServiceConfigV2;
 use landscape_common::service::ServiceStatus;
-use landscape_common::service::controller::{ConfigStoreController, ConfigStoreServiceController};
+use landscape_common::service::controller::ConfigStoreServiceController;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
-
-use landscape_common::service::ServiceConfigError;
 
 use crate::LandscapeApp;
 use crate::api::JsonBody;
 use crate::{api::LandscapeApiResp, error::LandscapeApiResult};
-
-use landscape_common::lan_service::lan_ipv6::api::{
-    ApiLanIPv6ServiceConfigV2, fill_pd_depend_ifaces,
-};
 
 pub fn get_lan_ipv6_paths() -> OpenApiRouter<LandscapeApp> {
     OpenApiRouter::new()
@@ -52,23 +46,15 @@ async fn get_all_lan_ipv6_configs(
     State(state): State<LandscapeApp>,
 ) -> LandscapeApiResult<Vec<ApiLanIPv6ServiceConfigV2>> {
     LandscapeApiResp::success(
-        state
-            .managed
-            .lan_ipv6_service
-            .list()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(Into::into)
-            .collect(),
+        state.managed.lan_ipv6_service.list().await?.into_iter().map(Into::into).collect(),
     )
 }
 
 #[utoipa::path(
     get,
-    path = "/lan_ipv6/{iface_name}",
+    path = "/lan_ipv6/{lan_network_id}",
     tag = "LAN IPv6",
-    params(("iface_name" = String, Path, description = "Interface name")),
+    params(("lan_network_id" = uuid::Uuid, Path, description = "LAN network ID")),
     responses(
         (status = 200, description = "Success", body = CommonApiResp<ApiLanIPv6ServiceConfigV2>),
         (status = 404, description = "Not found")
@@ -76,14 +62,11 @@ async fn get_all_lan_ipv6_configs(
 )]
 async fn get_lan_ipv6_config(
     State(state): State<LandscapeApp>,
-    Path(iface_name): Path<String>,
+    Path(lan_network_id): Path<uuid::Uuid>,
 ) -> LandscapeApiResult<ApiLanIPv6ServiceConfigV2> {
-    if let Some(iface_config) = state.managed.lan_ipv6_service.get_config_by_name(iface_name).await
-    {
-        LandscapeApiResp::success(iface_config.into())
-    } else {
-        Err(ServiceConfigError::NotFound { service_name: "LAN IPv6" })?
-    }
+    LandscapeApiResp::success(
+        state.managed.lan_ipv6_service.find_or_err(lan_network_id).await?.into(),
+    )
 }
 
 #[utoipa::path(
@@ -97,32 +80,31 @@ async fn handle_lan_ipv6(
     State(state): State<LandscapeApp>,
     JsonBody(payload): JsonBody<ApiLanIPv6ServiceConfigV2>,
 ) -> LandscapeApiResult<()> {
-    let mut config: LanIPv6ServiceConfigV2 = payload.into();
-    let links = state.managed.wan_link_service.get_store().net_iface_map().await?;
-    fill_pd_depend_ifaces(&mut config, &links)?;
+    let mut applied = state.managed.lan_lifecycle.state.lock().await;
+    let config: LanIPv6ServiceConfigV2 = payload.into();
     let pd_contexts = state.managed.wan_link_service.get_pd_prefix_contexts().await;
-    let existing_configs: Vec<LanIPv6ServiceConfigV2> =
-        state.managed.lan_ipv6_service.list().await.unwrap_or_default();
-    validate_global_prefix_conflicts(&config, &existing_configs, Some(&pd_contexts))?;
     config.config.validate_with_pd_context(Some(&pd_contexts))?;
 
-    state.managed.lan_ipv6_service.save_config(config).await?;
+    state.managed.lan_ipv6_service.handle_service_config(config).await?;
     state.managed.static_nat6_mapping_service.request_refresh();
+    state.apply_lan(&mut applied).await?;
     LandscapeApiResp::success(())
 }
 
 #[utoipa::path(
     delete,
-    path = "/lan_ipv6/{iface_name}",
+    path = "/lan_ipv6/{lan_network_id}",
     tag = "LAN IPv6",
-    params(("iface_name" = String, Path, description = "Interface name")),
+    params(("lan_network_id" = uuid::Uuid, Path, description = "LAN network ID")),
     responses((status = 200, description = "Success", body = CommonApiResp<Option<ServiceStatus>>))
 )]
 async fn delete_and_stop_lan_ipv6(
     State(state): State<LandscapeApp>,
-    Path(iface_name): Path<String>,
+    Path(lan_network_id): Path<uuid::Uuid>,
 ) -> LandscapeApiResult<Option<ServiceStatus>> {
-    let result = state.managed.lan_ipv6_service.delete_and_stop_iface_service(iface_name).await?;
+    let mut applied = state.managed.lan_lifecycle.state.lock().await;
+    let result = state.managed.lan_ipv6_service.delete_and_stop_service(lan_network_id).await?;
     state.managed.static_nat6_mapping_service.request_refresh();
+    state.apply_lan(&mut applied).await?;
     LandscapeApiResp::success(result)
 }

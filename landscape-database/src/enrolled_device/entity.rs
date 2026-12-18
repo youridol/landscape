@@ -1,5 +1,6 @@
-use crate::repository::UpdateActiveModel;
-use landscape_common::{config_service::enrolled_device::EnrolledDevice, net::MacAddr};
+use crate::repository::{TryFromModel, UpdateActiveModel};
+use landscape_common::database::error::DbError;
+use landscape_common::{domain::device::EnrolledDevice, net::MacAddr};
 use sea_orm::{ActiveValue::Set, entity::prelude::*};
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +17,7 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: DBId,
     pub update_at: DBTimestamp,
-    pub iface_name: Option<String>,
+    pub lan_network_id: Option<Uuid>,
     pub name: String,
     pub fake_name: Option<String>,
     pub remark: Option<String>,
@@ -36,25 +37,40 @@ pub enum Relation {}
 #[async_trait::async_trait]
 impl ActiveModelBehavior for ActiveModel {}
 
-impl From<Model> for EnrolledDevice {
-    fn from(entity: Model) -> Self {
-        EnrolledDevice {
+impl TryFromModel<Model> for EnrolledDevice {
+    fn try_from_model(entity: Model) -> Result<Self, DbError> {
+        Ok(EnrolledDevice {
             id: entity.id,
             update_at: entity.update_at,
-            iface_name: entity.iface_name,
+            lan_network_id: entity.lan_network_id,
             name: entity.name,
             fake_name: entity.fake_name,
             remark: entity.remark,
-            mac: MacAddr::from_str(&entity.mac).unwrap(),
-            ipv4: entity.ipv4.map(|ip| ip.parse().unwrap()),
-            ipv6: entity.ipv6.map(|ip| ip.parse().unwrap()),
+            mac: MacAddr::from_str(&entity.mac)
+                .ok_or_else(|| DbError::database_msg("failed to decode column 'mac'"))?,
+            ipv4: entity
+                .ipv4
+                .map(|ip| {
+                    ip.parse().map_err(|e| {
+                        DbError::database_msg(format!("failed to decode column 'ipv4': {e}"))
+                    })
+                })
+                .transpose()?,
+            ipv6: entity
+                .ipv6
+                .map(|ip| {
+                    ip.parse().map_err(|e| {
+                        DbError::database_msg(format!("failed to decode column 'ipv6': {e}"))
+                    })
+                })
+                .transpose()?,
             tag: serde_json::from_value(entity.tag).unwrap_or(vec![]),
             dhcp_custom_options: serde_json::from_value(entity.dhcp_custom_options)
                 .unwrap_or_default(),
             dhcp_filter_options: serde_json::from_value(entity.dhcp_filter_options)
                 .unwrap_or_default(),
             hostname: entity.hostname,
-        }
+        })
     }
 }
 
@@ -74,7 +90,7 @@ impl UpdateActiveModel<ActiveModel> for EnrolledDevice {
 
 pub(crate) fn update(data: EnrolledDevice, active: &mut ActiveModel) {
     active.update_at = Set(data.update_at);
-    active.iface_name = Set(data.iface_name);
+    active.lan_network_id = Set(data.lan_network_id);
     active.name = Set(data.name);
     active.fake_name = Set(data.fake_name);
     active.remark = Set(data.remark);

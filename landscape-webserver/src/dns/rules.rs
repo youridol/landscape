@@ -1,12 +1,10 @@
 use axum::extract::{Path, State};
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
-use landscape_common::config::{ConfigId, FlowId};
-use landscape_common::dns::rule::DNSRuleConfig;
-use landscape_common::service::controller::{ConfigStoreController, ConfigStoreFlowController};
+use landscape_common::database::controller::{ConfigStoreController, ConfigStoreFlowController};
+use landscape_common::database::{ConfigId, FlowId};
+use landscape_common::domain::dns::rule::DNSRuleConfig;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
-
-use landscape_common::dns::rule::DnsRuleError;
 
 use crate::LandscapeApp;
 use crate::api::JsonBody;
@@ -18,18 +16,6 @@ pub fn get_dns_rule_config_paths() -> OpenApiRouter<LandscapeApp> {
         .routes(routes!(add_many_dns_rules))
         .routes(routes!(get_dns_rule, del_dns_rules))
         .routes(routes!(get_flow_dns_rules))
-}
-
-async fn ensure_flow_id_unchanged(
-    state: &LandscapeApp,
-    config: &DNSRuleConfig,
-) -> Result<(), DnsRuleError> {
-    if let Some(existing) = state.managed.dns_rule_service.find_by_id(config.id).await?
-        && existing.flow_id != config.flow_id
-    {
-        return Err(DnsRuleError::CannotChangeFlow(config.id));
-    }
-    Ok(())
 }
 
 #[utoipa::path(
@@ -75,7 +61,7 @@ async fn get_dns_rule(
     State(state): State<LandscapeApp>,
     Path(id): Path<ConfigId>,
 ) -> LandscapeApiResult<DNSRuleConfig> {
-    LandscapeApiResp::success(state.managed.dns_rule_service.find_required(id).await?)
+    LandscapeApiResp::success(state.managed.dns_rule_service.find_or_err(id).await?)
 }
 
 #[utoipa::path(
@@ -89,9 +75,6 @@ async fn add_many_dns_rules(
     State(state): State<LandscapeApp>,
     JsonBody(dns_rules): JsonBody<Vec<DNSRuleConfig>>,
 ) -> LandscapeApiResult<()> {
-    for dns_rule in &dns_rules {
-        ensure_flow_id_unchanged(&state, dns_rule).await?;
-    }
     state.managed.dns_rule_service.checked_set_list(dns_rules).await?;
     LandscapeApiResp::success(())
 }
@@ -107,7 +90,6 @@ async fn add_dns_rules(
     State(state): State<LandscapeApp>,
     JsonBody(dns_rule): JsonBody<DNSRuleConfig>,
 ) -> LandscapeApiResult<DNSRuleConfig> {
-    ensure_flow_id_unchanged(&state, &dns_rule).await?;
     let result = state.managed.dns_rule_service.checked_set(dns_rule).await?;
     LandscapeApiResp::success(result)
 }
@@ -126,6 +108,6 @@ async fn del_dns_rules(
     State(state): State<LandscapeApp>,
     Path(id): Path<ConfigId>,
 ) -> LandscapeApiResult<()> {
-    state.managed.dns_rule_service.delete_required(id).await?;
+    state.managed.dns_rule_service.delete_or_err(id).await?;
     LandscapeApiResp::success(())
 }

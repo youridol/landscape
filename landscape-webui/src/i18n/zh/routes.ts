@@ -1,5 +1,8 @@
 export default {
   dashboard: "系统概览",
+  topology: "网络拓扑",
+  "topology-logical": "逻辑拓扑",
+  "topology-physical": "物理接口",
   status: "服务状态",
   "network-status": "网络状态",
   dns: "DNS",
@@ -30,6 +33,7 @@ export default {
   "behavior-module-url_class": "URL 分类",
   "behavior-module-value_added": "增值营销",
   docker: "Docker 管理",
+  container: "原生容器",
   firewall: "防火墙",
   geo: "Geo 数据库",
   "geo-domain": "GeoSite 数据",

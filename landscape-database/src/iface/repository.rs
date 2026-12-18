@@ -1,7 +1,4 @@
-use landscape_common::{
-    config_service::iface::{IfaceZoneType, NetworkIfaceConfig},
-    database::error::DbError,
-};
+use landscape_common::{database::error::DbError, domain::iface::NetworkIfaceConfig};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 
 use crate::iface::entity::Column;
@@ -19,13 +16,14 @@ impl NetIfaceRepository {
     }
 
     pub async fn get_all_wan_iface(&self) -> Result<Vec<NetworkIfaceConfig>, DbError> {
-        use crate::repository::Repository;
+        use crate::repository::{Repository, TryFromModel};
         let result = NetIfaceConfigEntity::find()
-            .filter(Column::ZoneType.eq(IfaceZoneType::Wan))
+            .filter(Column::ZoneType.eq("wan"))
             .all(self.db())
-            .await?;
+            .await
+            .map_err(DbError::database)?;
 
-        Ok(result.into_iter().map(From::from).collect())
+        result.into_iter().map(NetworkIfaceConfig::try_from_model).collect()
     }
 }
 
@@ -38,4 +36,33 @@ crate::impl_repository!(
     String
 );
 
-crate::impl_trivial_validator!(NetIfaceRepository, NetworkIfaceConfig);
+#[async_trait::async_trait]
+impl crate::validator::RepoValidator<NetworkIfaceConfig> for NetIfaceRepository {
+    async fn check_zone(
+        &self,
+        _: &sea_orm::DatabaseTransaction,
+        _: &NetworkIfaceConfig,
+    ) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    async fn validate_cross(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        config: &mut NetworkIfaceConfig,
+    ) -> Result<(), DbError> {
+        use landscape_common::domain::iface::CreateDevType;
+        if let CreateDevType::Vlan { vlan_id, .. } = config.create_dev_type {
+            crate::lan_network::repository::check_lan_vid(txn, vlan_id, None).await?;
+        }
+        crate::lan_network::repository::check_iface_memberships(txn, config).await
+    }
+
+    async fn before_delete(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        old: &NetworkIfaceConfig,
+    ) -> Result<(), DbError> {
+        crate::lan_network::repository::check_iface_delete(txn, &old.name).await
+    }
+}

@@ -1,8 +1,6 @@
-use crate::repository::UpdateActiveModel;
-use landscape_common::{
-    config_service::iface::CreateDevType, config_service::iface::IfaceZoneType,
-    config_service::iface::NetworkIfaceConfig, config_service::iface::WifiMode,
-};
+use crate::repository::{TryFromModel, UpdateActiveModel, decode_json, decode_json_str};
+use landscape_common::database::error::DbError;
+use landscape_common::domain::iface::NetworkIfaceConfig;
 use sea_orm::{ActiveValue::Set, entity::prelude::*};
 use serde::{Deserialize, Serialize};
 
@@ -18,11 +16,11 @@ pub type NetIfaceConfigActiveModel = ActiveModel;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub name: String,
-    pub create_dev_type: CreateDevType,
+    pub create_dev_type: DBJson,
     pub controller_name: Option<String>,
-    pub zone_type: IfaceZoneType,
+    pub zone_type: String,
     pub enable_in_boot: bool,
-    pub wifi_mode: WifiMode,
+    pub wifi_mode: String,
     pub xps_rps: Option<DBJson>,
     pub update_at: DBTimestamp,
 }
@@ -33,18 +31,18 @@ pub enum Relation {}
 #[async_trait::async_trait]
 impl ActiveModelBehavior for ActiveModel {}
 
-impl From<Model> for NetworkIfaceConfig {
-    fn from(entity: Model) -> Self {
-        NetworkIfaceConfig {
+impl TryFromModel<Model> for NetworkIfaceConfig {
+    fn try_from_model(entity: Model) -> Result<Self, DbError> {
+        Ok(NetworkIfaceConfig {
             name: entity.name,
-            create_dev_type: entity.create_dev_type,
+            create_dev_type: decode_json(entity.create_dev_type, "create_dev_type")?,
             controller_name: entity.controller_name,
-            zone_type: entity.zone_type,
+            zone_type: decode_json_str(entity.zone_type, "zone_type")?,
             enable_in_boot: entity.enable_in_boot,
-            wifi_mode: entity.wifi_mode,
+            wifi_mode: decode_json_str(entity.wifi_mode, "wifi_mode")?,
             xps_rps: entity.xps_rps.and_then(|val| serde_json::from_value(val).ok()),
             update_at: entity.update_at,
-        }
+        })
     }
 }
 
@@ -58,11 +56,13 @@ impl From<NetworkIfaceConfig> for ActiveModel {
 
 impl UpdateActiveModel<ActiveModel> for NetworkIfaceConfig {
     fn update(self, active: &mut ActiveModel) {
-        active.create_dev_type = Set(self.create_dev_type);
+        active.create_dev_type = Set(serde_json::to_value(&self.create_dev_type).unwrap());
         active.controller_name = Set(self.controller_name);
-        active.zone_type = Set(self.zone_type);
+        active.zone_type =
+            Set(serde_json::to_value(&self.zone_type).unwrap().as_str().unwrap().to_string());
         active.enable_in_boot = Set(self.enable_in_boot);
-        active.wifi_mode = Set(self.wifi_mode);
+        active.wifi_mode =
+            Set(serde_json::to_value(&self.wifi_mode).unwrap().as_str().unwrap().to_string());
         active.xps_rps = Set(self.xps_rps.and_then(|val| serde_json::to_value(&val).ok()));
         active.update_at = Set(self.update_at);
     }

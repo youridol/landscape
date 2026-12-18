@@ -7,7 +7,7 @@ use landscape_common::behavior::{
     AuditAggResponse, AuditAggRow, AuditEvent, AuditEventPage, AuditExportResponse,
     normalize_audit_query,
 };
-use landscape_common::service::ServiceConfigError;
+use landscape_common::database::ServiceConfigError;
 use utoipa::IntoParams;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -149,9 +149,19 @@ mod tests {
     #[test]
     fn audit_query_requires_from_to_and_caps_limit() {
         assert!(window(&AuditQueryRequest::default()).is_err());
-        let q = AuditQueryRequest { from: Some(0), to: Some(10), page: Some(1), limit: Some(100) };
+        let q = AuditQueryRequest {
+            from: Some(0),
+            to: Some(10),
+            page: Some(1),
+            limit: Some(100),
+        };
         assert_eq!(window(&q).unwrap(), (0, 10, 1, 100));
-        let bad = AuditQueryRequest { from: Some(0), to: Some(10), page: Some(1), limit: Some(10000) };
+        let bad = AuditQueryRequest {
+            from: Some(0),
+            to: Some(10),
+            page: Some(1),
+            limit: Some(10000),
+        };
         assert!(window(&bad).is_err());
     }
 }

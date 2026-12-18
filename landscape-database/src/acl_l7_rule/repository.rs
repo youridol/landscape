@@ -22,12 +22,14 @@ impl AclL7RuleRepository {
         if ids.is_empty() {
             return Ok(0);
         }
-        let txn = self.db.begin().await?;
+        let txn =
+            self.db.begin().await.map_err(landscape_common::database::error::DbError::database)?;
         let result = AclL7RuleEntity::delete_many()
             .filter(Column::Id.is_in(ids.iter().copied()))
             .exec(&txn)
-            .await?;
-        txn.commit().await?;
+            .await
+            .map_err(landscape_common::database::error::DbError::database)?;
+        txn.commit().await.map_err(landscape_common::database::error::DbError::database)?;
         Ok(result.rows_affected)
     }
 }

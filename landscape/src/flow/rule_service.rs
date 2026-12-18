@@ -2,16 +2,15 @@ use std::sync::Arc;
 
 use landscape_common::{
     concurrency::{spawn_task, task_label},
-    database::error::DbError,
+    database::controller::{ConfigStoreController, ConfigStoreFlowController},
     database::store::{Change, ConfigStore},
+    domain::flow::{config::FlowConfig, dataplane::FlowRuleDataplane},
+    domain::wan::link::WanLinkHealthState,
     event::dns::DnsEvent,
     event::hub::EnrolledDeviceEventReader,
-    flow::{FlowEntryMatchMode, FlowRuleError, config::FlowConfig, dataplane::FlowRuleDataplane},
-    service::controller::{ConfigStoreController, ConfigStoreFlowController},
 };
 use landscape_database::{
-    flow_rule::repository::{FlowConfigRepository, find_duplicate_resolved_modes},
-    provider::LandscapeDBServiceProvider,
+    flow_rule::repository::FlowConfigRepository, provider::LandscapeDBServiceProvider,
 };
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
@@ -24,8 +23,6 @@ pub struct FlowRuleService {
     dns_events_tx: mpsc::Sender<DnsEvent>,
     route_service: IpRouteService,
     dataplane: Arc<dyn FlowRuleDataplane>,
-    target_sync: Arc<tokio::sync::Mutex<()>>,
-    dns_bindings: Arc<std::sync::Mutex<Vec<(u32, landscape_common::dns::bind::DnsWanBinding)>>>,
 }
 
 impl FlowRuleService {
@@ -37,17 +34,11 @@ impl FlowRuleService {
         dataplane: Arc<dyn FlowRuleDataplane>,
     ) -> Self {
         let store = store_provider.flow_rule_store();
-        let result = Self {
-            store,
-            dns_events_tx,
-            route_service,
-            dataplane,
-            target_sync: Default::default(),
-            dns_bindings: Default::default(),
-        };
-        // Subscribe before the initial sync so no WanRouteEvent can slip in
-        // between the sync and the subscription; events arriving during the
-        // sync only trigger a redundant, idempotent resync.
+        let result = Self { store, dns_events_tx, route_service, dataplane };
+        // Subscribe before the initial sync so no WanRouteEvent or
+        // WanLinkHealthEvent can slip in between the sync and the
+        // subscription; events arriving during the sync only trigger a
+        // redundant, idempotent resync.
         let wan_route_events = result.route_service.subscribe_wan_route_events();
         let health_events = result.route_service.subscribe_health_events();
         result.refresh_flow_matches().await;
@@ -61,28 +52,49 @@ impl FlowRuleService {
             }
         });
 
-        // Recompute the per-flow WAN target slots whenever the route service
-        // reports a WAN route change; the flow side owns the configs, so the
-        // join lives here instead of inside the route service.
+        // Recompute the per-flow WAN target selectors whenever the route service
+        // reports a WAN route change or an Unhealthy health transition; a
+        // single observer serializes both streams against each other.
         let this = result.clone();
         spawn_task(task_label::task::FLOW_WAN_ROUTE_OBSERVER, async move {
-            let mut events = wan_route_events;
+            let mut route_events = wan_route_events;
             let mut health_events = health_events;
-            let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                let event = tokio::select! {
-                    event = events.recv() => event.map(|_| ()),
-                    _ = timer.tick() => Ok(()),
-                    event = health_events.recv() => event.map(|_| ()),
+            let mut route_open = true;
+            let mut health_open = true;
+            while route_open || health_open {
+                let should_sync = tokio::select! {
+                    event = route_events.recv(), if route_open => match event {
+                        Ok(_) => true,
+                        Err(broadcast::error::RecvError::Lagged(missed)) => {
+                            tracing::warn!(
+                                "flow wan route observer missed {missed} route events; resyncing"
+                            );
+                            true
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            route_open = false;
+                            false
+                        }
+                    },
+                    event = health_events.recv(), if health_open => match event {
+                        Ok(ev) => {
+                            ev.from == WanLinkHealthState::Unhealthy
+                                || ev.to == WanLinkHealthState::Unhealthy
+                        }
+                        Err(broadcast::error::RecvError::Lagged(missed)) => {
+                            tracing::warn!(
+                                "flow wan route observer missed {missed} health events; resyncing"
+                            );
+                            true
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            health_open = false;
+                            false
+                        }
+                    },
                 };
-                match event {
-                    Ok(_) => this.sync_all_flow_wan_targets().await,
-                    Err(broadcast::error::RecvError::Lagged(missed)) => {
-                        tracing::warn!("flow wan route observer missed {missed} events; resyncing");
-                        this.sync_all_flow_wan_targets().await;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
+                if should_sync {
+                    this.sync_all_flow_wan_targets().await;
                 }
             }
         });
@@ -102,73 +114,14 @@ impl FlowRuleService {
         self.dataplane.sync_flow_matches(&runtime_configs);
     }
 
-    /// Recompute every flow's WAN target slots from the current store
+    /// Recompute every flow's WAN target selectors from the current store
     /// contents against the route service's WAN state.
     async fn sync_all_flow_wan_targets(&self) {
-        let _guard = self.target_sync.lock().await;
-        let configs = match self.store.list().await {
-            Ok(configs) => configs,
-            Err(error) => {
-                tracing::error!("failed to load flow configs for wan target sync: {error:?}");
-                return;
-            }
-        };
+        let configs = self.store.list().await.unwrap_or_else(|error| {
+            tracing::error!("failed to load flow configs for wan target sync: {error:?}");
+            Vec::new()
+        });
         self.route_service.sync_flow_wan_targets(&configs).await;
-        let mut bindings = Vec::new();
-        for id in std::iter::once(0).chain(configs.iter().map(|c| c.flow_id)) {
-            bindings.push((id, self.route_service.dns_wan_binding(id).await));
-        }
-        bindings.sort_by_key(|(id, _)| *id);
-        let changed = {
-            let mut old = self.dns_bindings.lock().unwrap_or_else(|e| e.into_inner());
-            if *old == bindings {
-                false
-            } else {
-                *old = bindings;
-                true
-            }
-        };
-        if changed {
-            let _ = self.dns_events_tx.send(DnsEvent::RulesChanged { flow_id: None }).await;
-        }
-    }
-
-    pub async fn delete_flow_cascade(&self, id: Uuid) -> Result<Option<FlowConfig>, DbError> {
-        let old = self.store.delete_flow_with_rules(id).await?;
-        if let Some(old) = &old {
-            let flow_id = old.flow_id;
-            self.notify_deleted(old.clone()).await;
-            let _ =
-                self.dns_events_tx.send(DnsEvent::RulesChanged { flow_id: Some(flow_id) }).await;
-            self.dataplane.set_dst_ip_marks(flow_id, vec![]);
-            self.dataplane.invalidate_lan_cache();
-        }
-        Ok(old)
-    }
-}
-
-impl FlowRuleService {
-    pub async fn find_resolved_conflict_for_modes(
-        &self,
-        exclude_id: uuid::Uuid,
-        modes: &[FlowEntryMatchMode],
-    ) -> Result<Option<(FlowEntryMatchMode, FlowConfig)>, FlowRuleError> {
-        self.store.find_resolved_conflict_for_modes(exclude_id, modes).await
-    }
-
-    pub async fn find_duplicate_resolved_mode(
-        &self,
-        modes: &[FlowEntryMatchMode],
-    ) -> Result<Option<FlowEntryMatchMode>, FlowRuleError> {
-        let resolved_modes = self.store.resolve_modes(modes).await?;
-        Ok(find_duplicate_resolved_modes(&resolved_modes))
-    }
-
-    pub async fn validate_modes_resolvable(
-        &self,
-        modes: &[FlowEntryMatchMode],
-    ) -> Result<(), FlowRuleError> {
-        self.store.validate_modes_resolvable(modes).await
     }
 }
 
@@ -184,90 +137,334 @@ impl ConfigStoreController for FlowRuleService {
         &self.store
     }
 
+    fn not_found(id: Self::Id) -> landscape_common::database::ServiceConfigError {
+        landscape_common::domain::flow::FlowRuleConfigError::NotFound(id).into()
+    }
+
     async fn notify_changed(&self, changes: Vec<Change<Self::Config>>) {
         self.refresh_flow_matches().await;
-        for change in &changes {
-            if let Some(old) = &change.old
-                && old.flow_id != change.new.flow_id
-            {
-                self.route_service.clear_flow_wan_targets(old.flow_id).await;
-            }
-        }
-        self.sync_all_flow_wan_targets().await;
+        let configs: Vec<FlowConfig> = changes.into_iter().map(|change| change.new).collect();
+        self.route_service.sync_flow_wan_targets(&configs).await;
     }
 
     async fn notify_deleted(&self, old: Self::Config) {
+        let flow_id = old.flow_id;
         self.refresh_flow_matches().await;
-        {
-            let _guard = self.target_sync.lock().await;
-            self.route_service.clear_flow_wan_targets(old.flow_id).await;
-        }
-        self.sync_all_flow_wan_targets().await;
+        self.route_service.clear_flow_wan_targets(flow_id).await;
+        let _ = self.dns_events_tx.send(DnsEvent::RulesChanged { flow_id: Some(flow_id) }).await;
+        self.dataplane.set_dst_ip_marks(flow_id, vec![]);
+        self.dataplane.set_dst_port_marks(flow_id, vec![]);
+        self.dataplane.invalidate_lan_cache();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use landscape_common::flow::dataplane::NoopFlowRuleDataplane;
-    use landscape_common::sys_service::route_service::{
-        RouteOwner, RouteTargetInfo, WanRouteTarget,
+    use std::collections::HashMap;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use landscape_common::database::FlowId;
+    use landscape_common::database::store::ConfigStore;
+    use landscape_common::domain::flow::config::{FlowBalanceMode, FlowConfig};
+    use landscape_common::domain::flow::dataplane::NoopFlowRuleDataplane;
+    use landscape_common::domain::flow::{FlowTarget, WeightedFlowTarget};
+    use landscape_common::domain::wan::link::{WanLinkHealthInfo, WanLinkHealthState};
+    use landscape_common::route::dataplane::RouteTableDataplane;
+    use landscape_common::route::{
+        LanRouteInfo, RouteTargetInfo, WanRouteTarget,
+        dataplane::{PublishError, PublishOutcome, WanTargetBatch, WanTargetCandidate},
     };
+    use landscape_database::provider::LandscapeDBServiceProvider;
+    use tokio::sync::{broadcast, mpsc};
+    use uuid::Uuid;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingRouteDataplane {
+        slots_v4: Mutex<HashMap<FlowId, Vec<WanTargetCandidate>>>,
+        slots_v6: Mutex<HashMap<FlowId, Vec<WanTargetCandidate>>>,
+    }
+
+    impl RecordingRouteDataplane {
+        fn target_ifaces_v4(&self, flow_id: FlowId) -> Vec<(u32, u32)> {
+            self.slots_v4
+                .lock()
+                .unwrap()
+                .get(&flow_id)
+                .map(|v| v.iter().map(|t| (t.ifindex, t.weight)).collect())
+                .unwrap_or_default()
+        }
+
+        fn target_ifaces_v6(&self, flow_id: FlowId) -> Vec<(u32, u32)> {
+            self.slots_v6
+                .lock()
+                .unwrap()
+                .get(&flow_id)
+                .map(|v| v.iter().map(|t| (t.ifindex, t.weight)).collect())
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RouteTableDataplane for RecordingRouteDataplane {
+        fn add_lan_route(&self, _info: LanRouteInfo) {}
+        fn del_lan_route(&self, _info: LanRouteInfo) {}
+        async fn replace_wan_targets(
+            &self,
+            batch: &WanTargetBatch,
+        ) -> Result<PublishOutcome, PublishError> {
+            for (updates, slots) in [(&batch.v4, &self.slots_v4), (&batch.v6, &self.slots_v6)] {
+                let mut slots = slots.lock().unwrap();
+                for update in updates {
+                    if update.candidates.is_empty() {
+                        slots.remove(&update.flow_id);
+                    } else {
+                        slots.insert(update.flow_id, update.candidates.clone());
+                    }
+                }
+            }
+            Ok(PublishOutcome::TargetsChanged)
+        }
+        async fn sync_kernel_default_ipv4(&self, _nexthops: &[RouteTargetInfo]) -> bool {
+            true
+        }
+        async fn sync_kernel_default_ipv6(&self, _nexthops: &[RouteTargetInfo]) -> bool {
+            true
+        }
+        fn invalidate_lan_cache(&self) {}
+    }
+
+    fn health(link_id: Uuid, state: WanLinkHealthState) -> WanLinkHealthInfo {
+        WanLinkHealthInfo {
+            link_id,
+            state,
+            consecutive_failures: if state == WanLinkHealthState::Unhealthy { 4 } else { 0 },
+            targets: Vec::new(),
+            rtt_ewma_ms: None,
+            loss_ewma: None,
+            last_success_at: None,
+            last_failure_at: None,
+            updated_at: 0.0,
+        }
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("condition not satisfied in time");
+    }
 
     #[tokio::test]
-    async fn deleting_default_owner_immediately_refreshes_followed_dns_binding() {
+    async fn health_events_drive_zero_redial_ecmp_failover_and_isolated_fail_open() {
         let provider = LandscapeDBServiceProvider::mem_test_db().await;
-        let routes = landscape_core::route::test_used_ip_route();
-        let primary = Uuid::new_v4();
-        let backup = Uuid::new_v4();
-        for (id, name, index, default) in
-            [(primary, "wan-main", 1, true), (backup, "wan-backup", 2, false)]
-        {
-            routes
-                .insert_ipv4_wan_route(
-                    &RouteOwner::Link(id),
-                    WanRouteTarget::link(
-                        index,
-                        RouteTargetInfo::new_gateway_v4(
-                            u32::from(index),
-                            name,
-                            None,
-                            format!("192.0.2.{index}").parse().unwrap(),
-                            "192.0.2.254".parse().unwrap(),
-                            default,
-                        ),
-                    ),
-                )
-                .await;
-        }
-        let config: FlowConfig = serde_json::from_value(serde_json::json!({
-            "id": Uuid::new_v4(), "enable": true, "flow_id": 9,
-            "flow_match_rules": [], "remark": "test",
-            "flow_targets": [{"target": {"t": "interface", "link_id": backup, "name": "wan-backup"}, "weight": 1}],
-            "failover": {"mode": "primary_backup", "bind_default_flow": true}
-        })).unwrap();
-        provider.flow_rule_store().upsert(config.clone()).await.unwrap();
-        let (tx, mut rx) = mpsc::channel(16);
-        // Construct without periodic observers: the deletion itself must
-        // refresh the binding and notify DNS, with no timer/route event help.
-        let service = FlowRuleService {
-            store: provider.flow_rule_store(),
-            dns_events_tx: tx,
-            route_service: routes,
-            dataplane: Arc::new(NoopFlowRuleDataplane),
-            target_sync: Default::default(),
-            dns_bindings: Default::default(),
-        };
-        service.sync_all_flow_wan_targets().await;
-        assert_eq!(service.route_service.dns_wan_binding(0).await.ipv4.unwrap().0, "wan-backup");
-        while rx.try_recv().is_ok() {}
-        service.delete_flow_cascade(config.id).await.unwrap();
-        let bindings = service.dns_bindings.lock().unwrap();
-        assert_eq!(
-            bindings.iter().find(|(id, _)| *id == 0).unwrap().1.ipv4.as_ref().unwrap().0,
-            "wan-main"
+        let dataplane = Arc::new(RecordingRouteDataplane::default());
+        let route_service = IpRouteService::new(dataplane.clone());
+
+        let wan1_id = Uuid::new_v4();
+        let wan2_id = Uuid::new_v4();
+
+        // Flow 2 and 5 use ECMP, Flow 4 is isolated and Flow 6 prefers WAN2.
+        let flow_store = provider.flow_rule_store();
+        let wan1 = WeightedFlowTarget::new(
+            FlowTarget::Interface { name: "wan1".to_string(), link_id: wan1_id },
+            2,
         );
-        assert!(!bindings.iter().any(|(id, _)| *id == 9));
-        assert!(matches!(rx.try_recv(), Ok(DnsEvent::RulesChanged { flow_id: None })));
+        let wan2 = WeightedFlowTarget::new(
+            FlowTarget::Interface { name: "wan2".to_string(), link_id: wan2_id },
+            3,
+        );
+        let dual_targets = vec![wan1, wan2.clone()];
+        for (flow_id, balance_mode, targets) in [
+            (2, FlowBalanceMode::DstIp, dual_targets.clone()),
+            (4, FlowBalanceMode::DstIp, vec![WeightedFlowTarget::new(wan2.target, 1)]),
+            (5, FlowBalanceMode::DstIp, dual_targets.clone()),
+            (6, FlowBalanceMode::Failover, dual_targets),
+        ] {
+            flow_store
+                .upsert(FlowConfig {
+                    id: Uuid::new_v4(),
+                    enable: true,
+                    flow_id,
+                    flow_match_rules: Vec::new(),
+                    flow_targets: targets,
+                    balance_mode,
+                    name: format!("flow-{flow_id}"),
+                    remark: String::new(),
+                    update_at: 0.0,
+                })
+                .await
+                .unwrap();
+        }
+
+        let (dns_tx, _dns_rx) = mpsc::channel(8);
+        let (_dev_tx, dev_rx) = broadcast::channel(8);
+        let _flow_service = FlowRuleService::new(
+            provider,
+            dns_tx,
+            route_service.clone(),
+            EnrolledDeviceEventReader::new(dev_rx),
+            Arc::new(NoopFlowRuleDataplane),
+        )
+        .await;
+
+        // Bring up IPv4 + IPv6 routes on both WANs.
+        route_service
+            .insert_ipv4_link_route(
+                wan1_id,
+                WanRouteTarget::link(
+                    2,
+                    RouteTargetInfo::new_gateway_v4(
+                        10,
+                        "wan1",
+                        None,
+                        Ipv4Addr::new(198, 51, 100, 10),
+                        Ipv4Addr::new(198, 51, 100, 1),
+                        true,
+                    ),
+                ),
+            )
+            .await;
+        route_service
+            .insert_ipv6_link_route(
+                wan1_id,
+                WanRouteTarget::link(
+                    2,
+                    RouteTargetInfo::new_gateway_v6(
+                        10,
+                        "wan1",
+                        None,
+                        Ipv6Addr::new(0x240e, 1, 0, 0, 0, 0, 0, 1),
+                        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+                        true,
+                    ),
+                ),
+            )
+            .await;
+        route_service
+            .insert_ipv4_link_route(
+                wan2_id,
+                WanRouteTarget::link(
+                    3,
+                    RouteTargetInfo::new_gateway_v4(
+                        11,
+                        "wan2",
+                        None,
+                        Ipv4Addr::new(203, 0, 113, 10),
+                        Ipv4Addr::new(203, 0, 113, 1),
+                        false,
+                    ),
+                ),
+            )
+            .await;
+        route_service
+            .insert_ipv6_link_route(
+                wan2_id,
+                WanRouteTarget::link(
+                    3,
+                    RouteTargetInfo::new_gateway_v6(
+                        11,
+                        "wan2",
+                        None,
+                        Ipv6Addr::new(0x2409, 2, 0, 0, 0, 0, 0, 1),
+                        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2),
+                        false,
+                    ),
+                ),
+            )
+            .await;
+
+        let dual = vec![(10, 2), (11, 3)];
+        let only_wan2_ecmp = vec![(11, 3)];
+        let only_wan1_ecmp = vec![(10, 2)];
+        let isolated_wan2 = vec![(11, 1)];
+        let failover_uses = |iface| {
+            dataplane.target_ifaces_v4(6) == vec![(iface, 1)]
+                && dataplane.target_ifaces_v6(6) == vec![(iface, 1)]
+        };
+
+        wait_until(|| {
+            dataplane.target_ifaces_v4(5) == dual
+                && dataplane.target_ifaces_v6(5) == dual
+                && failover_uses(11)
+        })
+        .await;
+        assert_eq!(dataplane.target_ifaces_v4(2), dual);
+        assert_eq!(dataplane.target_ifaces_v6(2), dual);
+        assert_eq!(dataplane.target_ifaces_v4(4), isolated_wan2);
+        assert_eq!(dataplane.target_ifaces_v6(4), isolated_wan2);
+
+        // A real HC transition away from the preferred link, then automatic failback.
+        route_service.update_link_health(health(wan2_id, WanLinkHealthState::Unhealthy)).await;
+        wait_until(|| failover_uses(10)).await;
+        route_service.update_link_health(health(wan2_id, WanLinkHealthState::Healthy)).await;
+        wait_until(|| failover_uses(11)).await;
+
+        // WAN1 flips Unhealthy: Flow 2 and Flow 5 converge both v4 & v6 to WAN2 in 0s.
+        route_service.update_link_health(health(wan1_id, WanLinkHealthState::Unhealthy)).await;
+        wait_until(|| {
+            dataplane.target_ifaces_v4(5) == only_wan2_ecmp
+                && dataplane.target_ifaces_v6(5) == only_wan2_ecmp
+                && dataplane.target_ifaces_v4(2) == only_wan2_ecmp
+                && dataplane.target_ifaces_v6(2) == only_wan2_ecmp
+        })
+        .await;
+        assert_eq!(dataplane.target_ifaces_v4(4), isolated_wan2);
+        assert_eq!(dataplane.target_ifaces_v6(4), isolated_wan2);
+
+        // Both WAN1 & WAN2 Unhealthy: Flow 2 & Flow 5 fail-open back to both targets; Flow 4 stays WAN2.
+        route_service.update_link_health(health(wan2_id, WanLinkHealthState::Unhealthy)).await;
+        wait_until(|| {
+            dataplane.target_ifaces_v4(5) == dual
+                && dataplane.target_ifaces_v6(5) == dual
+                && failover_uses(11)
+        })
+        .await;
+        assert_eq!(dataplane.target_ifaces_v4(4), isolated_wan2);
+        assert_eq!(dataplane.target_ifaces_v6(4), isolated_wan2);
+
+        // WAN1 recovers Healthy while WAN2 stays Unhealthy: Flow 2 & Flow 5 converge to WAN1,
+        // while isolated Flow 4 MUST remain pinned to WAN2 (never leak to WAN1).
+        route_service.update_link_health(health(wan1_id, WanLinkHealthState::Healthy)).await;
+        wait_until(|| {
+            dataplane.target_ifaces_v4(5) == only_wan1_ecmp
+                && dataplane.target_ifaces_v6(5) == only_wan1_ecmp
+                && dataplane.target_ifaces_v4(2) == only_wan1_ecmp
+                && dataplane.target_ifaces_v6(2) == only_wan1_ecmp
+                && failover_uses(10)
+        })
+        .await;
+        assert_eq!(dataplane.target_ifaces_v4(4), isolated_wan2);
+        assert_eq!(dataplane.target_ifaces_v6(4), isolated_wan2);
+
+        // WAN2 recovers Healthy: Flow 2 & Flow 5 restore 2:3 dual-stack ECMP.
+        route_service.update_link_health(health(wan2_id, WanLinkHealthState::Healthy)).await;
+        wait_until(|| {
+            dataplane.target_ifaces_v4(5) == dual
+                && dataplane.target_ifaces_v6(5) == dual
+                && dataplane.target_ifaces_v4(2) == dual
+                && dataplane.target_ifaces_v6(2) == dual
+                && failover_uses(11)
+        })
+        .await;
+
+        // Stopping HC clears a previous Unhealthy verdict. An unmonitored WAN2
+        // is just as eligible as the verified Healthy WAN1, so its priority wins.
+        route_service.update_link_health(health(wan2_id, WanLinkHealthState::Unhealthy)).await;
+        wait_until(|| failover_uses(10)).await;
+        route_service.clear_link_health(wan2_id).await;
+        wait_until(|| failover_uses(11)).await;
+
+        // Losing just the IPv4 route moves both families to WAN1 for failover only.
+        route_service.remove_ipv4_link_route(wan2_id).await;
+        wait_until(|| failover_uses(10)).await;
+        assert_eq!(dataplane.target_ifaces_v4(5), only_wan1_ecmp);
+        assert_eq!(dataplane.target_ifaces_v6(5), dual);
     }
 }

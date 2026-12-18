@@ -2,8 +2,7 @@
 import { h, computed } from "vue";
 import { formatSize, formatCount } from "@/lib/util";
 import { useThemeVars, NTooltip, NIcon, NButton } from "naive-ui";
-import { Search } from "@vicons/carbon";
-import { GlobeSearch24Regular } from "@vicons/fluent";
+import { GlobeSearchIcon, SearchIcon } from "@/icons";
 import type {
   IpHistoryStat,
   ConnectSortKey,
@@ -13,9 +12,9 @@ import GeoRuleLink from "@/components/geo/GeoRuleLink.vue";
 import FlowExhibit from "@/components/flow/FlowExhibit.vue";
 
 import { useI18n } from "vue-i18n";
-import { useFrontEndStore } from "@/stores/front_end_config";
+import { useFrontEndStore } from "@/stores/app/front_end_config";
 import { mask_string } from "@/lib/common";
-import { useEnrolledDeviceStore } from "@/stores/enrolled_device";
+import { useEnrolledDeviceStore } from "@/stores/network/enrolled_device";
 
 const frontEndStore = useFrontEndStore();
 const enrolledDeviceStore = useEnrolledDeviceStore();
@@ -91,8 +90,7 @@ const columns = computed(() => [
                         },
                       },
                       {
-                        icon: () =>
-                          h(NIcon, { component: GlobeSearch24Regular }),
+                        icon: () => h(NIcon, { component: GlobeSearchIcon }),
                       },
                     ),
                   default: () =>
@@ -125,7 +123,7 @@ const columns = computed(() => [
                     onClick: () => emit("search:ip", row.ip),
                   },
                   {
-                    icon: () => h(NIcon, { component: Search }),
+                    icon: () => h(NIcon, { component: SearchIcon }),
                   },
                 ),
               default: () => t("metric.connect.tip.search_ip"),
@@ -233,8 +231,8 @@ const handleSort = (sorter: any) => {
 </script>
 
 <template>
-  <n-flex vertical style="flex: 1; overflow: hidden">
-    <n-flex align="center" justify="space-between" style="margin-bottom: 12px">
+  <div class="page-stack">
+    <n-flex align="center" justify="space-between">
       <n-h3 style="margin: 0">{{ title }}</n-h3>
       <n-text depth="3">
         {{ $t("metric.connect.stats.total_nodes", { count: stats.length }) }}
@@ -250,5 +248,5 @@ const handleSort = (sorter: any) => {
       :max-height="'calc(100vh - 350px)'"
       @update:sorter="handleSort"
     />
-  </n-flex>
+  </div>
 </template>

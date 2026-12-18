@@ -2,10 +2,10 @@
 import { getFlowRuleByFlowId } from "@landscape-router/types/api/flow-rules/flow-rules";
 import type { ApiFlowConfig as FlowConfig } from "@landscape-router/types/api/schemas";
 import { onMounted, ref, watch, watchEffect } from "vue";
-import { Docker, NetworkWired } from "@vicons/fa";
-import { get_all_wan_links } from "@/api/services/wan_link";
-import { link_label } from "@/lib/wan/wan_link";
-import { useFrontEndStore } from "@/stores/front_end_config";
+import { DockerIcon, WiredIcon } from "@/icons";
+import { get_all_wan_links } from "@/api/network/services/wan_link";
+import { link_label } from "@/lib/network/wan/wan_link";
+import { useFrontEndStore } from "@/stores/app/front_end_config";
 import { useI18n } from "vue-i18n";
 
 const frontEndStore = useFrontEndStore();
@@ -53,33 +53,19 @@ function target_label(target: FlowConfig["flow_targets"][number]["target"]) {
         }}
         <n-tag
           size="small"
-          v-for="(each, index) in config.flow_targets"
+          v-for="each in config.flow_targets"
           :bordered="false"
         >
-          <span
-            v-if="
-              config.failover?.enable ||
-              config.failover?.mode === 'primary_backup'
-            "
-            >{{
-              index === 0
-                ? t("flow.failover.primary")
-                : t("flow.failover.backup", { index })
-            }}:
-          </span>
           {{ frontEndStore.MASK_INFO(target_label(each.target)) }}
-          <span
-            v-if="
-              !config.failover?.enable &&
-              config.failover?.mode !== 'primary_backup' &&
-              (each.weight ?? 1) !== 1
-            "
-          >
+          <span v-if="config.balance_mode?.t === 'failover'">
+            · {{ t("flow.target_rule.priority") }} {{ each.weight ?? 1 }}
+          </span>
+          <span v-else-if="(each.weight ?? 1) !== 1">
             ×{{ each.weight ?? 1 }}</span
           >
           <template #icon>
             <n-icon
-              :component="each.target.t === 'netns' ? Docker : NetworkWired"
+              :component="each.target.t === 'netns' ? DockerIcon : WiredIcon"
             />
           </template>
         </n-tag>

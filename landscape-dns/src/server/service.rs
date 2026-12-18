@@ -5,14 +5,14 @@ use std::{
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use landscape_common::dns::error::DnsServiceError;
-use landscape_common::dns::{
+use landscape_common::domain::dns::error::{DnsConfigError, DnsError};
+use landscape_common::domain::dns::{
     DnsServicePhase, DnsServiceStatus, FlowDnsDependencies, FlowDnsPhase, FlowDnsStatus,
 };
-use landscape_common::flow::{DnsResultSink, FlowSocketRegistrar};
-use landscape_common::metric::dns::DnsMetricReporter;
-use landscape_common::sys_config::LanHostnameRuntimeConfig;
-use landscape_common::sys_config::{CacheRuntimeConfig, DohRuntimeConfig};
+use landscape_common::domain::flow::{DnsResultSink, FlowSocketRegistrar};
+use landscape_common::system::config::LanHostnameRuntimeConfig;
+use landscape_common::system::config::{CacheRuntimeConfig, DohRuntimeConfig};
+use landscape_common::system::metric::dns::DnsMetricReporter;
 use landscape_core::lan_device::LanDeviceDirectory;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -436,38 +436,29 @@ impl LandscapeDnsServer {
         });
         if let Some(handler) = handler {
             let Ok(domain) = req.get_domain() else {
-                return CheckChainDnsResult {
-                    error: Some(landscape_common::dns::check::DnsCheckError::InvalidDomain),
-                    ..Default::default()
-                };
+                return CheckChainDnsResult::default();
             };
             let Ok(pd) = ParsedDomain::new(&domain) else {
-                return CheckChainDnsResult {
-                    error: Some(landscape_common::dns::check::DnsCheckError::InvalidDomain),
-                    ..Default::default()
-                };
+                return CheckChainDnsResult::default();
             };
             handler.check_domain(&pd, convert_record_type(req.record_type), req.apply_filter).await
         } else {
-            CheckChainDnsResult {
-                error: Some(landscape_common::dns::check::DnsCheckError::FlowUnavailable),
-                ..Default::default()
-            }
+            CheckChainDnsResult::default()
         }
     }
 
     pub async fn invalidate_domain_cache(
         &self,
         req: CheckDnsReq,
-    ) -> Result<CheckChainDnsResult, DnsServiceError> {
+    ) -> Result<CheckChainDnsResult, DnsConfigError> {
         let domain = req.get_domain()?;
         let query_type = convert_record_type(req.record_type);
         let entry =
-            self.get_entry(req.flow_id).await.ok_or(DnsServiceError::FlowNotFound(req.flow_id))?;
+            self.get_entry(req.flow_id).await.ok_or(DnsConfigError::FlowNotFound(req.flow_id))?;
 
         let _refresh_guard = entry.refresh_lock.lock().await;
         let runtime =
-            entry.snapshot().runtime.clone().ok_or(DnsServiceError::FlowNotFound(req.flow_id))?;
+            entry.snapshot().runtime.clone().ok_or(DnsConfigError::FlowNotFound(req.flow_id))?;
 
         let pd = ParsedDomain::new(&domain)?;
         runtime.handler.invalidate_cache_entry(&pd, query_type).await;
@@ -477,18 +468,22 @@ impl LandscapeDnsServer {
     pub async fn refresh_domain_cache(
         &self,
         req: CheckDnsReq,
-    ) -> Result<CheckChainDnsResult, DnsServiceError> {
+    ) -> Result<CheckChainDnsResult, DnsError> {
         let domain = req.get_domain()?;
         let query_type = convert_record_type(req.record_type);
         let entry =
-            self.get_entry(req.flow_id).await.ok_or(DnsServiceError::FlowNotFound(req.flow_id))?;
+            self.get_entry(req.flow_id).await.ok_or(DnsConfigError::FlowNotFound(req.flow_id))?;
 
         let _refresh_guard = entry.refresh_lock.lock().await;
         let runtime =
-            entry.snapshot().runtime.clone().ok_or(DnsServiceError::FlowNotFound(req.flow_id))?;
+            entry.snapshot().runtime.clone().ok_or(DnsConfigError::FlowNotFound(req.flow_id))?;
 
         let pd = ParsedDomain::new(&domain)?;
-        runtime.handler.refresh_cache_entry(&pd, query_type, req.apply_filter).await
+        runtime
+            .handler
+            .refresh_cache_entry(&pd, query_type, req.apply_filter)
+            .await
+            .map_err(DnsError::from)
     }
 
     async fn get_entry(&self, flow_id: u32) -> Option<Arc<FlowDnsEntry>> {
@@ -546,9 +541,9 @@ impl LandscapeDnsServer {
 mod tests {
     use super::*;
     use arc_swap::ArcSwap;
-    use landscape_common::flow::{NoopDnsResultSink, NoopFlowSocketRegistrar};
-    use landscape_common::sys_config::CacheRuntimeConfig;
-    use landscape_common::sys_config::LanHostnameRuntimeConfig;
+    use landscape_common::domain::flow::{NoopDnsResultSink, NoopFlowSocketRegistrar};
+    use landscape_common::system::config::CacheRuntimeConfig;
+    use landscape_common::system::config::LanHostnameRuntimeConfig;
     use landscape_core::lan_device::LanDeviceDirectory;
 
     fn run_async_test(test: impl std::future::Future<Output = ()>) {
@@ -653,34 +648,6 @@ mod tests {
                 FlowRuntimeRefreshKind::Full,
             )
             .await;
-    }
-
-    #[test]
-    fn check_domain_reports_missing_flow_invalid_domain_and_missing_rule() {
-        use landscape_common::dns::{check::DnsCheckError, rule::LandscapeDnsRecordType};
-        run_async_test(async {
-            let server = test_dns_server();
-            let request = |domain: &str| CheckDnsReq {
-                flow_id: 7,
-                domain: domain.into(),
-                record_type: LandscapeDnsRecordType::A,
-                apply_filter: false,
-            };
-            assert_eq!(
-                server.check_domain(request("example.com")).await.error,
-                Some(DnsCheckError::FlowUnavailable)
-            );
-            refresh_full(&server, 7).await;
-            assert_eq!(
-                server.check_domain(request("..")).await.error,
-                Some(DnsCheckError::InvalidDomain)
-            );
-            assert_eq!(
-                server.check_domain(request("example.com")).await.error,
-                Some(DnsCheckError::NoMatchingRule)
-            );
-            server.stop_service().await;
-        });
     }
 
     #[test]

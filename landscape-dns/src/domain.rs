@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use hickory_proto::rr::Name;
-use landscape_common::dns::error::DnsServiceError;
+use landscape_common::domain::dns::error::DnsConfigError;
 
-pub(crate) use landscape_common::dns::domain::normalize_domain_text;
+pub(crate) use landscape_common::domain::dns::domain::normalize_domain_text;
 
 /// Canonical per-request representation of a DNS name. Parsed once per query
 /// and shared unchanged across the whole resolution chain (local resolver,
@@ -19,7 +19,7 @@ pub struct ParsedDomain {
 }
 
 impl ParsedDomain {
-    pub fn new(fqdn: &str) -> Result<Self, DnsServiceError> {
+    pub fn new(fqdn: &str) -> Result<Self, DnsConfigError> {
         let normalized = normalize_domain_text(fqdn);
         let dns_name = parse_dns_name(normalized.as_ref(), fqdn)?;
         Ok(Self::canonicalize(dns_name))
@@ -88,14 +88,14 @@ impl ParsedDomain {
 /// ASCII parser only when the entire name fails IDNA, so a mix of IDNA and
 /// underscore labels fails both passes. Normalize that mixed case to ASCII
 /// with the (non-strict) `idna` crate and parse the result as plain labels.
-fn parse_dns_name(normalized: &str, original: &str) -> Result<Name, DnsServiceError> {
+fn parse_dns_name(normalized: &str, original: &str) -> Result<Name, DnsConfigError> {
     if let Ok(name) = Name::from_str_relaxed(normalized) {
         return Ok(name);
     }
 
     let ascii = idna::domain_to_ascii(normalized)
-        .map_err(|_| DnsServiceError::Invalid { domain: original.to_string() })?;
-    Name::from_ascii(ascii).map_err(|_| DnsServiceError::Invalid { domain: original.to_string() })
+        .map_err(|_| DnsConfigError::Invalid { domain: original.to_string() })?;
+    Name::from_ascii(ascii).map_err(|_| DnsConfigError::Invalid { domain: original.to_string() })
 }
 
 #[cfg(test)]

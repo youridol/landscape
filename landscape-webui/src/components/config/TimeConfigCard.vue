@@ -2,7 +2,17 @@
 import { computed } from "vue";
 import { useMessage } from "naive-ui";
 import { useI18n } from "vue-i18n";
-import { useTimeConfigStore } from "@/stores/time_config";
+import { useTimeConfigStore } from "@/stores/system/time_config";
+import ConfigSectionErrorAlert from "@/components/config/ConfigSectionErrorAlert.vue";
+
+defineProps<{
+  loadError?: unknown;
+  retrying?: boolean;
+}>();
+
+const emit = defineEmits<{
+  retry: [];
+}>();
 
 const store = useTimeConfigStore();
 const message = useMessage();
@@ -31,17 +41,22 @@ async function save() {
     <template #header-extra>
       <n-button
         type="primary"
-        :disabled="!store.loaded || store.saving"
+        :disabled="!store.loaded || store.saving || retrying"
         :loading="store.saving"
         @click="save"
       >
         {{ t("config.save_time") }}
       </n-button>
     </template>
+    <ConfigSectionErrorAlert
+      :error="loadError"
+      :retrying="retrying"
+      @retry="emit('retry')"
+    />
     <n-form
       label-placement="left"
       label-width="160"
-      :disabled="!store.loaded || store.saving"
+      :disabled="!store.loaded || store.saving || retrying"
     >
       <n-form-item :label="t('config.time_enabled')">
         <n-select v-model:value="store.enabled" :options="options" />

@@ -1,10 +1,10 @@
 use std::{collections::HashMap, sync::Arc};
 
 use landscape_common::{
+    database::controller::{ConfigStoreController, ConfigStoreFlowController},
     database::store::Change,
-    dns::redirect::{DNSRedirectRule, DynamicDnsRedirectBatch, DynamicDnsRedirectScope},
+    domain::dns::redirect::{DNSRedirectRule, DynamicDnsRedirectBatch, DynamicDnsRedirectScope},
     event::dns::DnsEvent,
-    service::controller::{ConfigStoreController, ConfigStoreFlowController},
 };
 use landscape_database::{
     dns_redirect::repository::DNSRedirectRuleRepository, provider::LandscapeDBServiceProvider,
@@ -128,6 +128,10 @@ impl ConfigStoreController for DNSRedirectService {
 
     fn get_store(&self) -> &Self::Store {
         &self.store
+    }
+
+    fn not_found(id: Self::Id) -> landscape_common::database::ServiceConfigError {
+        landscape_common::domain::dns::redirect::DnsRedirectError::NotFound(id).into()
     }
 
     async fn notify_changed(&self, _changes: Vec<Change<Self::Config>>) {

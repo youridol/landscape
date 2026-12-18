@@ -11,28 +11,30 @@ use instant_acme::{
     Account, ChallengeType as AcmeChallengeType, Identifier, NewOrder, OrderStatus, RetryPolicy,
     RevocationRequest,
 };
-use landscape_common::cert::CertError;
-use landscape_common::cert::CertIssuePhase;
-use landscape_common::cert::CertTaskProgress;
-use landscape_common::cert::account::AccountStatus;
-use landscape_common::cert::order::{
+use landscape_common::concurrency::task_label;
+use landscape_common::database::controller::ConfigStoreController;
+use landscape_common::database::store::{Change, ConfigStore};
+use landscape_common::domain::cert::CertIssuePhase;
+use landscape_common::domain::cert::CertTaskProgress;
+use landscape_common::domain::cert::account::AccountStatus;
+use landscape_common::domain::cert::order::{
     AcmeCertConfig, CertConfig, CertParsedInfo, CertStatus, CertType, ChallengeType,
 };
-use landscape_common::concurrency::task_label;
-use landscape_common::database::store::{Change, ConfigStore};
-use landscape_common::dns::provider_profile::DnsProviderProfile;
-use landscape_common::dns::redirect::{
+use landscape_common::domain::cert::{CertConfigError, CertError, CertServiceError};
+use landscape_common::domain::dns::provider_profile::DnsProviderProfile;
+use landscape_common::domain::dns::redirect::{
     DEFAULT_BLOCK_METADATA_QUERIES, DEFAULT_STATIC_DNS_REDIRECT_TTL_SECS, DnsRedirectAnswerMode,
     DynamicDnsMatch, DynamicDnsRedirectBatch, DynamicDnsRedirectRecord, DynamicDnsRedirectScope,
 };
 use landscape_common::memtrack::{TaggedFuture, subsystem_from_task_label};
-use landscape_common::service::controller::ConfigStoreController;
 use landscape_common::utils::time::get_f64_timestamp;
 use landscape_core::cert::{
     CertSnapshotProvider, CertUsage, SharedSniResolver, build_certified_key_from_pem,
     extract_cert_dns_names_from_pem, reload_tls_resolver, validate_certified_key_from_pem,
 };
-use landscape_database::cert::repository::CertRepository;
+use landscape_database::cert::repository::{
+    CertIssuanceOutcome, CertRepository, CertTransitionReject,
+};
 use landscape_database::dns_provider_profile::repository::DnsProviderProfileRepository;
 use landscape_database::provider::LandscapeDBServiceProvider;
 use rcgen::{
@@ -69,7 +71,7 @@ pub struct CertService {
 #[derive(Clone)]
 struct CertTaskEntry {
     cancel: CancellationToken,
-    progress: CertTaskProgress,
+    progress: Option<CertTaskProgress>,
 }
 
 #[derive(Clone, Default)]
@@ -79,6 +81,21 @@ struct CertTaskRegistry {
 
 impl CertTaskRegistry {
     fn insert(&self, id: Uuid) -> Result<CancellationToken, CertError> {
+        self.insert_inner(id, Some(CertTaskProgress::new(id)))
+    }
+
+    /// Claims mutual exclusion for `id` without exposing a fake issuance
+    /// progress entry in `progress_snapshot` (used by synchronous operations
+    /// such as `revoke_cert`).
+    fn insert_exclusive(&self, id: Uuid) -> Result<(), CertError> {
+        self.insert_inner(id, None).map(|_| ())
+    }
+
+    fn insert_inner(
+        &self,
+        id: Uuid,
+        progress: Option<CertTaskProgress>,
+    ) -> Result<CancellationToken, CertError> {
         let cancel = CancellationToken::new();
         let mut duplicate = false;
         self.entries.rcu(|current| {
@@ -88,19 +105,13 @@ impl CertTaskRegistry {
             }
             duplicate = false;
             let mut next = HashMap::clone(current);
-            next.insert(
-                id,
-                CertTaskEntry {
-                    cancel: cancel.clone(),
-                    progress: CertTaskProgress::new(id),
-                },
-            );
+            next.insert(id, CertTaskEntry { cancel: cancel.clone(), progress: progress.clone() });
             Arc::new(next)
         });
         if duplicate {
-            return Err(CertError::InvalidStatusTransition(
-                "issuance task is already running; cancel it first".to_string(),
-            ));
+            return Err(CertError::Service(CertServiceError::InvalidStatusTransition(
+                "certificate task is already running; cancel it first".to_string(),
+            )));
         }
         Ok(cancel)
     }
@@ -127,10 +138,18 @@ impl CertTaskRegistry {
             let Some(entry) = current.get(&id) else {
                 return current.clone();
             };
+            let Some(mut progress) = entry.progress.clone() else {
+                return current.clone();
+            };
             let mut next = HashMap::clone(current);
-            let mut progress = entry.progress.clone();
             progress.advance(phase, detail.clone(), deadline);
-            next.insert(id, CertTaskEntry { cancel: entry.cancel.clone(), progress });
+            next.insert(
+                id,
+                CertTaskEntry {
+                    cancel: entry.cancel.clone(),
+                    progress: Some(progress),
+                },
+            );
             Arc::new(next)
         });
     }
@@ -151,7 +170,31 @@ impl CertTaskRegistry {
     }
 
     fn progress_snapshot(&self) -> Vec<CertTaskProgress> {
-        self.entries.load().values().map(|entry| entry.progress.clone()).collect()
+        self.entries.load().values().filter_map(|entry| entry.progress.clone()).collect()
+    }
+}
+
+struct CertTaskGuard {
+    tasks: CertTaskRegistry,
+    id: Uuid,
+    armed: bool,
+}
+
+impl CertTaskGuard {
+    fn new(tasks: CertTaskRegistry, id: Uuid) -> Self {
+        Self { tasks, id, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CertTaskGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tasks.remove(self.id);
+        }
     }
 }
 
@@ -167,9 +210,27 @@ struct GeneratedCertMaterial {
     expires_at: f64,
 }
 
-impl CertService {
-    const ACCOUNT_STATUS_HINT_PREFIX: &'static str = "ACME account status:";
+fn is_already_revoked_error(err: &instant_acme::Error) -> bool {
+    if let instant_acme::Error::Api(problem) = err
+        && let Some(ref t) = problem.r#type
+    {
+        return t == "urn:ietf:params:acme:error:alreadyRevoked";
+    }
+    false
+}
 
+fn map_transition_reject(reject: CertTransitionReject) -> CertError {
+    match reject {
+        CertTransitionReject::NotAcme => CertError::Service(
+            CertServiceError::InvalidStatusTransition("not an ACME certificate".to_string()),
+        ),
+        CertTransitionReject::InvalidStatus(status) => {
+            CertError::Service(CertServiceError::InvalidStatusTransition(format!("{status:?}")))
+        }
+    }
+}
+
+impl CertService {
     pub async fn new(
         store_provider: LandscapeDBServiceProvider,
         account_service: CertAccountService,
@@ -263,21 +324,24 @@ impl CertService {
     }
 
     pub async fn reload_api_tls_mapping(&self) -> Result<usize, CertError> {
-        let fallback_cert =
-            ensure_auto_api_fallback_cert(self).await.map_err(CertError::IssuanceFailed)?;
+        let fallback_cert = ensure_auto_api_fallback_cert(self)
+            .await
+            .map_err(|e| CertError::Service(CertServiceError::IssuanceFailed(e)))?;
         let fallback_ck = build_certified_key_from_pem(
             fallback_cert.certificate.as_deref().unwrap_or_default(),
             fallback_cert.certificate_chain.as_deref(),
             fallback_cert.private_key.as_deref().unwrap_or_default(),
         )
         .map_err(|e| {
-            CertError::IssuanceFailed(format!("failed to build fallback API TLS cert: {e}"))
+            CertError::Service(CertServiceError::IssuanceFailed(format!(
+                "failed to build fallback API TLS cert: {e}"
+            )))
         })?;
 
         let inserted_count =
             reload_tls_resolver(self, &self.api_tls_resolver, CertUsage::Api, Some(fallback_ck))
                 .await
-                .map_err(CertError::IssuanceFailed)?;
+                .map_err(|e| CertError::Service(CertServiceError::IssuanceFailed(e)))?;
         self.sync_api_dynamic_dns_redirects().await;
         Ok(inserted_count)
     }
@@ -285,21 +349,11 @@ impl CertService {
     pub async fn reload_gateway_tls_mapping(&self) -> Result<usize, CertError> {
         reload_tls_resolver(self, &self.gateway_tls_resolver, CertUsage::Gateway, None)
             .await
-            .map_err(CertError::IssuanceFailed)
+            .map_err(|e| CertError::Service(CertServiceError::IssuanceFailed(e)))
     }
 
-    /// Server-authoritative persist (state-machine transitions) followed by the
-    /// same notification the controller trait dispatches on client writes.
-    async fn set_and_notify(&self, config: CertConfig) -> Result<CertConfig, CertError> {
-        let change = self.store.upsert(config).await?;
-        let saved = change.new.clone();
-        ConfigStoreController::notify_changed(self, vec![change]).await;
-        Ok(saved)
-    }
-
-    pub async fn delete_with_notify(&self, id: Uuid) -> Result<(), CertError> {
-        self.delete(id).await?;
-        Ok(())
+    async fn notify_tls_mappings_changed(&self) {
+        ConfigStoreController::notify_changed(self, Vec::new()).await;
     }
 
     async fn sync_api_dynamic_dns_redirects(&self) {
@@ -339,20 +393,21 @@ impl CertService {
             };
             let renew_threshold = expires_at - (acme.renew_before_days as f64 * 86400.0);
             if now >= renew_threshold {
+                let Ok(cancel) = self.tasks.insert(cert.id) else {
+                    tracing::debug!(cert_id = %cert.id, "Auto-renewal skipped: task already active");
+                    continue;
+                };
+                let mut guard = CertTaskGuard::new(self.tasks.clone(), cert.id);
                 tracing::info!("Auto-renewing cert {}", cert.id);
-                // Reset to Processing and enqueue
-                let mut config = cert;
-                config.status = CertStatus::Processing;
-                config.status_message = None;
-                match self.set_and_notify(config).await {
-                    Ok(saved) => {
-                        let svc = self.clone();
-                        let id = saved.id;
-                        self.spawn_tracked(task_label::task::CERT_ORDER_REFRESH, async move {
-                            if let Err(e) = svc.enqueue_issuance_task(id).await {
-                                tracing::error!("Auto-renewal failed for cert {id}: {e}");
-                            }
-                        });
+                // Atomically transition Valid -> Processing and enqueue
+                match self.store.begin_processing(cert.id, &[CertStatus::Valid]).await {
+                    Ok(Ok(saved)) => {
+                        self.notify_tls_mappings_changed().await;
+                        guard.disarm();
+                        self.spawn_claimed_issuance_task(saved.id, cancel);
+                    }
+                    Ok(Err(reason)) => {
+                        tracing::debug!(cert_id = %cert.id, ?reason, "Auto-renewal skipped");
                     }
                     Err(e) => tracing::error!("Auto-renewal persist failed: {e}"),
                 }
@@ -366,33 +421,14 @@ impl CertService {
         &self,
         mut config: CertConfig,
     ) -> Result<CertConfig, CertError> {
+        use landscape_common::domain::cert::order::normalize_cert_domains;
+
+        config.validate_pure()?;
         let existing = self.find_by_id(config.id).await?;
-
-        if let Some(existing) = existing.as_ref()
-            && let (CertType::Acme(existing_acme), CertType::Acme(new_acme)) =
-                (&existing.cert_type, &config.cert_type)
-        {
-            let has_valid_certificate = matches!(existing.status, CertStatus::Valid)
-                && existing.certificate.as_deref().is_some_and(|pem| !pem.trim().is_empty());
-
-            if existing_acme.account_id != new_acme.account_id && has_valid_certificate {
-                return Err(CertError::AcmeAccountChangeRequiresRevocation);
-            }
-        }
 
         match &config.cert_type {
             CertType::Generated(generated) => {
                 config.domains = normalize_cert_domains(&config.domains);
-                if config.domains.is_empty() {
-                    return Err(CertError::InvalidStatusTransition(
-                        "generated certificate requires at least one domain".to_string(),
-                    ));
-                }
-                if generated.validity_days == 0 {
-                    return Err(CertError::InvalidStatusTransition(
-                        "generated certificate validity_days must be greater than zero".to_string(),
-                    ));
-                }
 
                 let should_regenerate = existing.as_ref().is_none_or(|current| {
                     generated_cert_needs_regeneration(
@@ -426,13 +462,6 @@ impl CertService {
                 let cert_pem_opt = config.certificate.as_deref().map(str::trim);
                 let key_pem_opt = config.private_key.as_deref().map(str::trim);
                 let has_cert = cert_pem_opt.is_some_and(|v| !v.is_empty());
-                let has_key = key_pem_opt.is_some_and(|v| !v.is_empty());
-
-                if has_cert != has_key {
-                    return Err(CertError::InvalidStatusTransition(
-                        "manual certificate and private key must be provided together".to_string(),
-                    ));
-                }
 
                 if has_cert {
                     let cert_pem = cert_pem_opt.unwrap_or_default();
@@ -444,14 +473,10 @@ impl CertService {
                         .as_secs_f64();
 
                     if now < not_before {
-                        return Err(CertError::InvalidStatusTransition(
-                            "manual certificate is not valid yet".to_string(),
-                        ));
+                        return Err(CertError::Config(CertConfigError::ManualNotYetValid));
                     }
                     if now > not_after {
-                        return Err(CertError::InvalidStatusTransition(
-                            "manual certificate is expired".to_string(),
-                        ));
+                        return Err(CertError::Config(CertConfigError::ManualExpired));
                     }
 
                     validate_certified_key_from_pem(
@@ -460,9 +485,7 @@ impl CertService {
                         key_pem,
                     )
                     .map_err(|e| {
-                        CertError::InvalidStatusTransition(format!(
-                            "manual certificate/private key validation failed: {e}"
-                        ))
+                        CertError::Config(CertConfigError::InvalidManualKeyPair(e.to_string()))
                     })?;
 
                     if config.domains.is_empty() {
@@ -475,64 +498,11 @@ impl CertService {
             }
             CertType::Acme(acme) => {
                 config.domains = normalize_cert_domains(&config.domains);
-                if config.domains.is_empty() {
-                    return Err(CertError::InvalidStatusTransition(
-                        "ACME certificate requires at least one domain".to_string(),
-                    ));
-                }
                 self.validate_acme_dns_access(acme, &config.domains).await?;
             }
         }
 
-        self.validate_for_api_domain_conflicts(&config).await?;
-
-        let saved = self.set_and_notify(config).await?;
-        Ok(saved)
-    }
-
-    async fn validate_for_api_domain_conflicts(
-        &self,
-        config: &CertConfig,
-    ) -> Result<(), CertError> {
-        if !config.for_api {
-            return Ok(());
-        }
-
-        let normalized_domains: HashSet<String> = config
-            .domains
-            .iter()
-            .map(|d| d.trim().to_ascii_lowercase())
-            .filter(|d| !d.is_empty())
-            .collect();
-
-        if normalized_domains.is_empty() {
-            return Ok(());
-        }
-
-        let certs = self.list().await?;
-        let mut conflicts: HashSet<String> = HashSet::new();
-        for cert in certs {
-            if cert.id == config.id || !cert.for_api {
-                continue;
-            }
-            for domain in cert.domains {
-                let candidate = domain.trim().to_ascii_lowercase();
-                if normalized_domains.contains(&candidate) {
-                    conflicts.insert(candidate);
-                }
-            }
-        }
-
-        if conflicts.is_empty() {
-            return Ok(());
-        }
-
-        let mut conflict_list: Vec<String> = conflicts.into_iter().collect();
-        conflict_list.sort_unstable();
-        Err(CertError::InvalidStatusTransition(format!(
-            "for_api domain conflict: {}",
-            conflict_list.join(", ")
-        )))
+        Ok(self.checked_set(config).await?)
     }
 
     async fn resolve_dns_provider_profile(
@@ -542,8 +512,12 @@ impl CertService {
         self.profile_store
             .find_by_id(provider_profile_id)
             .await
-            .map_err(|e| CertError::DnsChallengeSetupFailed(e.to_string()))?
-            .ok_or(CertError::DnsProviderProfileNotFound(provider_profile_id))
+            .map_err(|e| {
+                CertError::Service(CertServiceError::DnsChallengeSetupFailed(e.to_string()))
+            })?
+            .ok_or(CertError::Config(CertConfigError::DnsProviderProfileNotFound(
+                provider_profile_id,
+            )))
     }
 
     async fn validate_acme_dns_access(
@@ -565,71 +539,29 @@ impl CertService {
         }
     }
 
-    async fn enqueue_issuance_task(&self, id: Uuid) -> Result<(), CertError> {
-        let cancel = self.tasks.insert(id)?;
-
+    fn spawn_claimed_issuance_task(&self, id: Uuid, cancel: CancellationToken) {
         let svc = self.clone();
         self.spawn_tracked(task_label::task::CERT_ORDER_REFRESH, async move {
             if let Err(e) = svc.run_issue_task(id, cancel).await {
                 tracing::error!("Issue task failed for cert {id}: {e}");
             }
         });
+    }
+
+    async fn enqueue_issuance_task(&self, id: Uuid) -> Result<(), CertError> {
+        let cancel = self.tasks.insert(id)?;
+        self.spawn_claimed_issuance_task(id, cancel);
         Ok(())
     }
 
-    pub async fn ensure_account_mutation_allowed(&self, account_id: Uuid) -> Result<(), CertError> {
-        let certs = self.list().await?;
-        let mut blockers = Vec::new();
-
-        for cert in certs {
-            let CertType::Acme(acme) = &cert.cert_type else {
-                continue;
-            };
-            if acme.account_id != account_id {
-                continue;
-            }
-
-            if matches!(
-                cert.status,
-                CertStatus::Processing
-                    | CertStatus::Ready
-                    | CertStatus::Valid
-                    | CertStatus::Expired
-            ) {
-                blockers.push(format!("{}({:?})", cert.id, cert.status));
-            }
-        }
-
-        if blockers.is_empty() {
-            return Ok(());
-        }
-
-        blockers.sort_unstable();
-        Err(CertError::AccountHasActiveCertificates(blockers.join(", ")))
-    }
-
-    pub async fn sync_account_status_hint(&self, account_id: Uuid, account_status: &AccountStatus) {
-        let tx_result = match self
-            .store
-            .sync_account_status_hint_tx(
-                account_id,
-                account_status,
-                Self::ACCOUNT_STATUS_HINT_PREFIX,
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(e) => {
-                tracing::warn!("Failed to sync cert/account status hint in transaction: {e}");
-                return;
-            }
-        };
-
-        for cert_id in &tx_result.cancelled_cert_ids {
+    /// Applies post-commit runtime side effects after an atomic account status
+    /// transition cancelled in-flight certificates in the database.
+    pub async fn apply_account_status_sync(&self, cancelled_cert_ids: Vec<Uuid>) {
+        for cert_id in &cancelled_cert_ids {
             self.tasks.cancel_task(*cert_id);
         }
 
-        if !tx_result.changed_cert_ids.is_empty() && self.reload_api_tls_mapping().await.is_err() {
+        if !cancelled_cert_ids.is_empty() && self.reload_api_tls_mapping().await.is_err() {
             tracing::warn!("Failed to reload API TLS mapping after account status sync");
         }
     }
@@ -643,7 +575,11 @@ impl CertService {
     /// Validate, set status to Processing, enqueue to background worker.
     /// Returns immediately with the Processing config.
     pub async fn issue_cert(&self, id: Uuid) -> Result<CertConfig, CertError> {
-        let mut config = self.find_by_id(id).await?.ok_or(CertError::CertNotFound(id))?;
+        // Mutual exclusion: only one active cert task per cert_id at a time
+        let cancel = self.tasks.insert(id)?;
+        let mut guard = CertTaskGuard::new(self.tasks.clone(), id);
+
+        let config = self.find_or_err(id).await?;
 
         // Guard: must be ACME type
         match &config.cert_type {
@@ -651,53 +587,44 @@ impl CertService {
                 self.validate_acme_dns_access(acme, &config.domains).await?;
             }
             _ => {
-                return Err(CertError::InvalidStatusTransition(
+                return Err(CertError::Service(CertServiceError::InvalidStatusTransition(
                     "not an ACME certificate".to_string(),
-                ));
+                )));
             }
         };
 
-        // Status guard
-        match config.status {
-            CertStatus::Pending
-            | CertStatus::Invalid
-            | CertStatus::Expired
-            | CertStatus::Revoked
-            | CertStatus::Cancelled => {}
-            ref s => {
-                return Err(CertError::InvalidStatusTransition(format!("{s:?}")));
-            }
-        }
+        // Atomically claim Processing from an issuable status
+        let saved = self
+            .store
+            .begin_processing(
+                id,
+                &[
+                    CertStatus::Pending,
+                    CertStatus::Invalid,
+                    CertStatus::Expired,
+                    CertStatus::Revoked,
+                    CertStatus::Cancelled,
+                ],
+            )
+            .await?
+            .map_err(map_transition_reject)?;
+        self.notify_tls_mappings_changed().await;
 
-        // Set to Processing and return immediately
-        config.status = CertStatus::Processing;
-        config.status_message = None;
-        let saved = self.set_and_notify(config).await?;
-
-        self.enqueue_issuance_task(id).await?;
+        guard.disarm();
+        self.spawn_claimed_issuance_task(id, cancel);
 
         Ok(saved)
     }
 
     pub async fn cancel_cert(&self, id: Uuid) -> Result<CertConfig, CertError> {
-        let mut config = self.find_by_id(id).await?.ok_or(CertError::CertNotFound(id))?;
-        match &config.cert_type {
-            CertType::Acme(_) => {}
-            _ => {
-                return Err(CertError::InvalidStatusTransition(
-                    "not an ACME certificate".to_string(),
-                ));
-            }
-        }
-        if !matches!(config.status, CertStatus::Processing) {
-            return Err(CertError::InvalidStatusTransition(format!("{:?}", config.status)));
-        }
+        let saved = self
+            .store
+            .cancel_processing(id, "cancelled by user".to_string())
+            .await?
+            .map_err(map_transition_reject)?;
 
         self.tasks.cancel_task(id);
-
-        config.status = CertStatus::Cancelled;
-        config.status_message = Some("cancelled by user".to_string());
-        let saved = self.set_and_notify(config).await?;
+        self.notify_tls_mappings_changed().await;
         Ok(saved)
     }
 
@@ -707,7 +634,7 @@ impl CertService {
 
     /// The actual ACME issuance logic (runs in background worker).
     async fn do_issue_cert(&self, id: Uuid, cancel: &CancellationToken) -> Result<(), CertError> {
-        let mut config = self.find_by_id(id).await?.ok_or(CertError::CertNotFound(id))?;
+        let config = self.find_or_err(id).await?;
 
         let acme = match &config.cert_type {
             CertType::Acme(a) => a.clone(),
@@ -728,9 +655,9 @@ impl CertService {
                     )?
                 }
                 ChallengeType::Http { .. } => {
-                    return Err(CertError::DnsChallengeSetupFailed(
+                    return Err(CertError::Service(CertServiceError::DnsChallengeSetupFailed(
                         "only DNS-01 challenge is supported".to_string(),
-                    ));
+                    )));
                 }
             };
 
@@ -738,27 +665,31 @@ impl CertService {
                 .account_service
                 .find_by_id(acme.account_id)
                 .await?
-                .ok_or(CertError::AccountNotFound(acme.account_id))?;
+                .ok_or(CertError::Config(CertConfigError::AccountNotFound(acme.account_id)))?;
 
             if !matches!(account_config.status, AccountStatus::Registered) {
-                return Err(CertError::IssuanceFailed(format!(
+                return Err(CertError::Service(CertServiceError::IssuanceFailed(format!(
                     "ACME account is not registered: {:?}",
                     account_config.status
-                )));
+                ))));
             }
 
-            let verified_account = self.account_service.verify_account(acme.account_id).await?;
+            let verify_outcome = self.account_service.verify_account(acme.account_id).await?;
+            self.apply_account_status_sync(verify_outcome.cancelled_cert_ids).await;
+            let verified_account = verify_outcome.account;
 
             if !matches!(verified_account.status, AccountStatus::Registered) {
-                return Err(CertError::IssuanceFailed(format!(
+                return Err(CertError::Service(CertServiceError::IssuanceFailed(format!(
                     "ACME account verification failed, current status: {:?}",
                     verified_account.status
-                )));
+                ))));
             }
 
             let credentials_json =
                 verified_account.account_private_key.as_ref().ok_or_else(|| {
-                    CertError::IssuanceFailed("Account has no credentials".to_string())
+                    CertError::Service(CertServiceError::IssuanceFailed(
+                        "Account has no credentials".to_string(),
+                    ))
                 })?;
 
             let mut dns_records: Vec<(String, String)> = Vec::new();
@@ -778,36 +709,36 @@ impl CertService {
         }
         .await;
 
-        match result {
+        let outcome = match result {
             Ok(DoIssueResult::Issued { private_key_pem, cert_chain_pem, expires_at }) => {
                 let (certificate, certificate_chain) = split_cert_chain(&cert_chain_pem);
-
-                config.status = CertStatus::Valid;
-                config.status_message = None;
-                config.private_key = Some(private_key_pem);
-                config.certificate = Some(certificate);
-                config.certificate_chain =
-                    if certificate_chain.is_empty() { None } else { Some(certificate_chain) };
-                config.expires_at = Some(expires_at);
-                config.issued_at = Some(
-                    std::time::SystemTime::now()
+                CertIssuanceOutcome::Issued {
+                    private_key: private_key_pem,
+                    certificate,
+                    certificate_chain: if certificate_chain.is_empty() {
+                        None
+                    } else {
+                        Some(certificate_chain)
+                    },
+                    issued_at: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs() as f64,
-                );
+                    expires_at,
+                }
             }
             Ok(DoIssueResult::Cancelled) => {
-                config.status = CertStatus::Cancelled;
-                config.status_message = Some("cancelled by user".to_string());
+                CertIssuanceOutcome::Cancelled { message: "cancelled by user".to_string() }
             }
             Err(e) => {
-                config.status = CertStatus::Invalid;
-                config.status_message = Some(e.to_string());
                 tracing::error!("Certificate issuance failed for cert {id}: {e}");
+                CertIssuanceOutcome::Failed { message: e.to_string() }
             }
-        }
+        };
 
-        self.set_and_notify(config).await?;
+        if self.store.finish_issuance(id, outcome).await?.is_some() {
+            self.notify_tls_mappings_changed().await;
+        }
         Ok(())
     }
 
@@ -824,24 +755,27 @@ impl CertService {
         }
         let credentials: instant_acme::AccountCredentials = serde_json::from_str(credentials_json)
             .map_err(|e| {
-                CertError::IssuanceFailed(format!("Failed to parse account credentials: {e}"))
+                CertError::Service(CertServiceError::IssuanceFailed(format!(
+                    "Failed to parse account credentials: {e}"
+                )))
             })?;
 
         let account = Account::builder()
-            .map_err(|e| CertError::IssuanceFailed(e.to_string()))?
+            .map_err(|e| CertError::Service(CertServiceError::IssuanceFailed(e.to_string())))?
             .from_credentials(credentials)
             .await
-            .map_err(|e| CertError::IssuanceFailed(e.to_string()))?;
+            .map_err(|e| CertError::Service(CertServiceError::IssuanceFailed(e.to_string())))?;
 
         // Build identifiers
         let identifiers: Vec<Identifier> =
             config.domains.iter().map(|d| Identifier::Dns(d.clone())).collect();
 
         // Create order
-        let mut order = account
-            .new_order(&NewOrder::new(&identifiers))
-            .await
-            .map_err(|e| CertError::IssuanceFailed(format!("Failed to create ACME order: {e}")))?;
+        let mut order = account.new_order(&NewOrder::new(&identifiers)).await.map_err(|e| {
+            CertError::Service(CertServiceError::IssuanceFailed(format!(
+                "Failed to create ACME order: {e}"
+            )))
+        })?;
 
         // Phase 1: create all DNS TXT records
         {
@@ -850,13 +784,15 @@ impl CertService {
             let mut authz_stream = order.authorizations();
             while let Some(result) = authz_stream.next().await {
                 let mut authz = result.map_err(|e| {
-                    CertError::IssuanceFailed(format!("Failed to get authorization: {e}"))
+                    CertError::Service(CertServiceError::IssuanceFailed(format!(
+                        "Failed to get authorization: {e}"
+                    )))
                 })?;
 
                 let challenge = authz.challenge(AcmeChallengeType::Dns01).ok_or_else(|| {
-                    CertError::DnsChallengeSetupFailed(
+                    CertError::Service(CertServiceError::DnsChallengeSetupFailed(
                         "No DNS-01 challenge available for authorization".to_string(),
-                    )
+                    ))
                 })?;
 
                 // For wildcard certs, DNS-01 record goes on the base domain (RFC 8555 §8.4)
@@ -900,13 +836,15 @@ impl CertService {
             let mut authz_stream = order.authorizations();
             while let Some(result) = authz_stream.next().await {
                 let mut authz = result.map_err(|e| {
-                    CertError::IssuanceFailed(format!("Failed to get authorization: {e}"))
+                    CertError::Service(CertServiceError::IssuanceFailed(format!(
+                        "Failed to get authorization: {e}"
+                    )))
                 })?;
 
                 let mut challenge = authz.challenge(AcmeChallengeType::Dns01).ok_or_else(|| {
-                    CertError::DnsChallengeSetupFailed(
+                    CertError::Service(CertServiceError::DnsChallengeSetupFailed(
                         "No DNS-01 challenge available for authorization".to_string(),
-                    )
+                    ))
                 })?;
 
                 index += 1;
@@ -920,7 +858,7 @@ impl CertService {
                     _ = cancel.cancelled() => return Ok(DoIssueResult::Cancelled),
                     ready_result = challenge.set_ready() => {
                         ready_result.map_err(|e| {
-                            CertError::IssuanceFailed(format!("Challenge set_ready failed: {e}"))
+                            CertError::Service(CertServiceError::IssuanceFailed(format!("Challenge set_ready failed: {e}")))
                         })?;
                     }
                 }
@@ -952,12 +890,16 @@ impl CertService {
             _ = cancel.cancelled() => return Ok(DoIssueResult::Cancelled),
             status = order.poll_ready(&retry_policy) => status
         }
-        .map_err(|e| CertError::IssuanceFailed(format!("Order poll_ready failed: {e}")))?;
+        .map_err(|e| {
+            CertError::Service(CertServiceError::IssuanceFailed(format!(
+                "Order poll_ready failed: {e}"
+            )))
+        })?;
 
         if order_status != OrderStatus::Ready {
-            return Err(CertError::IssuanceFailed(format!(
+            return Err(CertError::Service(CertServiceError::IssuanceFailed(format!(
                 "Order validation failed, status: {order_status:?}"
-            )));
+            ))));
         }
 
         // Finalize: auto-generates CSR, returns private key PEM
@@ -966,7 +908,11 @@ impl CertService {
             _ = cancel.cancelled() => return Ok(DoIssueResult::Cancelled),
             key = order.finalize() => key
         }
-        .map_err(|e| CertError::IssuanceFailed(format!("Order finalize failed: {e}")))?;
+        .map_err(|e| {
+            CertError::Service(CertServiceError::IssuanceFailed(format!(
+                "Order finalize failed: {e}"
+            )))
+        })?;
 
         // Get certificate chain PEM
         self.tasks.update_phase(config.id, CertIssuePhase::FetchingCertificate, None, None);
@@ -974,7 +920,11 @@ impl CertService {
             _ = cancel.cancelled() => return Ok(DoIssueResult::Cancelled),
             chain = order.poll_certificate(&retry_policy) => chain
         }
-        .map_err(|e| CertError::IssuanceFailed(format!("Order poll_certificate failed: {e}")))?;
+        .map_err(|e| {
+            CertError::Service(CertServiceError::IssuanceFailed(format!(
+                "Order poll_certificate failed: {e}"
+            )))
+        })?;
 
         // Parse certificate to extract expiry (not_after)
         let expires_at = parse_cert_expiry(&cert_chain_pem)?;
@@ -983,114 +933,117 @@ impl CertService {
     }
 
     pub async fn revoke_cert(&self, id: Uuid) -> Result<CertConfig, CertError> {
-        let mut config = self.find_by_id(id).await?.ok_or(CertError::CertNotFound(id))?;
+        // Mutual exclusion: block concurrent issuance/renewal/revocation on the same cert
+        self.tasks.insert_exclusive(id)?;
+        let _guard = CertTaskGuard::new(self.tasks.clone(), id);
+
+        let config = self.find_or_err(id).await?;
 
         // Guard: must be ACME type
         let acme = match &config.cert_type {
             CertType::Acme(a) => a.clone(),
             _ => {
-                return Err(CertError::InvalidStatusTransition(
+                return Err(CertError::Service(CertServiceError::InvalidStatusTransition(
                     "not an ACME certificate".to_string(),
-                ));
+                )));
             }
         };
 
         // Status guard: only Valid allowed
         if !matches!(config.status, CertStatus::Valid) {
-            return Err(CertError::InvalidStatusTransition(format!("{:?}", config.status)));
+            return Err(CertError::Service(CertServiceError::InvalidStatusTransition(format!(
+                "{:?}",
+                config.status
+            ))));
         }
 
-        let cert_pem = config
-            .certificate
-            .as_ref()
-            .ok_or_else(|| CertError::RevocationFailed("No certificate to revoke".to_string()))?;
+        let cert_pem = config.certificate.as_ref().ok_or_else(|| {
+            CertError::Service(CertServiceError::RevocationFailed(
+                "No certificate to revoke".to_string(),
+            ))
+        })?;
 
         let account_config = self
             .account_service
             .find_by_id(acme.account_id)
             .await?
-            .ok_or(CertError::AccountNotFound(acme.account_id))?;
+            .ok_or(CertError::Config(CertConfigError::AccountNotFound(acme.account_id)))?;
 
-        let credentials_json = account_config
-            .account_private_key
-            .as_ref()
-            .ok_or_else(|| CertError::RevocationFailed("Account has no credentials".to_string()))?;
+        let credentials_json = account_config.account_private_key.as_ref().ok_or_else(|| {
+            CertError::Service(CertServiceError::RevocationFailed(
+                "Account has no credentials".to_string(),
+            ))
+        })?;
 
         // Parse PEM to DER
         let cert_der = pem_to_der(cert_pem)?;
 
         let credentials: instant_acme::AccountCredentials = serde_json::from_str(credentials_json)
             .map_err(|e| {
-                CertError::RevocationFailed(format!("Failed to parse account credentials: {e}"))
+                CertError::Service(CertServiceError::RevocationFailed(format!(
+                    "Failed to parse account credentials: {e}"
+                )))
             })?;
 
         let account = Account::builder()
-            .map_err(|e| CertError::RevocationFailed(e.to_string()))?
+            .map_err(|e| CertError::Service(CertServiceError::RevocationFailed(e.to_string())))?
             .from_credentials(credentials)
             .await
-            .map_err(|e| CertError::RevocationFailed(e.to_string()))?;
+            .map_err(|e| CertError::Service(CertServiceError::RevocationFailed(e.to_string())))?;
 
         let cert_der_ref = CertificateDer::from(cert_der.as_slice());
         match account.revoke(&RevocationRequest { certificate: &cert_der_ref, reason: None }).await
         {
             Ok(()) => {
-                config.status = CertStatus::Revoked;
-                config.private_key = None;
-                config.certificate = None;
-                config.certificate_chain = None;
-                config.status_message = None;
                 tracing::info!("Certificate revoked for cert {id}");
             }
+            Err(ref e) if is_already_revoked_error(e) => {
+                tracing::warn!("Certificate {id} already revoked on CA, cleaning up locally");
+            }
             Err(e) => {
-                config.status_message = Some(e.to_string());
-                tracing::error!("Certificate revocation failed for cert {id}: {e}");
-                return Err(CertError::RevocationFailed(e.to_string()));
+                let msg = e.to_string();
+                tracing::error!("Certificate revocation failed for cert {id}: {msg}");
+                if let Err(db_err) =
+                    self.store.finish_revocation(id, cert_pem, Err(msg.clone())).await
+                {
+                    tracing::warn!(%db_err, cert_id = %id, "failed to persist revocation error");
+                }
+                return Err(CertError::Service(CertServiceError::RevocationFailed(msg)));
             }
         }
 
-        let saved = self.set_and_notify(config).await?;
+        let saved = self.store.finish_revocation(id, cert_pem, Ok(())).await?;
+        self.notify_tls_mappings_changed().await;
         Ok(saved)
     }
 
     /// Validate, set Processing, enqueue to background worker.
     /// Returns immediately with the Processing config.
     pub async fn renew_cert(&self, id: Uuid) -> Result<CertConfig, CertError> {
-        let mut config = self.find_by_id(id).await?.ok_or(CertError::CertNotFound(id))?;
+        // Mutual exclusion: only one active cert task per cert_id at a time
+        let cancel = self.tasks.insert(id)?;
+        let mut guard = CertTaskGuard::new(self.tasks.clone(), id);
 
-        // Guard: must be ACME type
-        match &config.cert_type {
-            CertType::Acme(_) => {}
-            _ => {
-                return Err(CertError::InvalidStatusTransition(
-                    "not an ACME certificate".to_string(),
-                ));
-            }
-        };
+        let saved = self
+            .store
+            .begin_processing(id, &[CertStatus::Valid, CertStatus::Expired])
+            .await?
+            .map_err(map_transition_reject)?;
+        self.notify_tls_mappings_changed().await;
 
-        // Status guard: only Valid or Expired allowed
-        match config.status {
-            CertStatus::Valid | CertStatus::Expired => {}
-            ref s => {
-                return Err(CertError::InvalidStatusTransition(format!("{s:?}")));
-            }
-        }
-
-        // Set to Processing, keep current cert data until renewal succeeds
-        config.status = CertStatus::Processing;
-        config.status_message = None;
-        let saved = self.set_and_notify(config).await?;
-
-        self.enqueue_issuance_task(id).await?;
+        guard.disarm();
+        self.spawn_claimed_issuance_task(id, cancel);
 
         Ok(saved)
     }
 
     pub async fn get_cert_info(&self, id: Uuid) -> Result<CertParsedInfo, CertError> {
-        let config = self.find_by_id(id).await?.ok_or(CertError::CertNotFound(id))?;
-        let cert_pem = config
-            .certificate
-            .as_ref()
-            .ok_or_else(|| CertError::IssuanceFailed("No certificate content".to_string()))?;
+        let config = self.find_or_err(id).await?;
+        let cert_pem = config.certificate.as_ref().ok_or_else(|| {
+            CertError::Service(CertServiceError::IssuanceFailed(
+                "No certificate content".to_string(),
+            ))
+        })?;
         parse_cert_details(cert_pem)
     }
 }
@@ -1161,6 +1114,10 @@ impl ConfigStoreController for CertService {
         &self.store
     }
 
+    fn not_found(id: Self::Id) -> landscape_common::database::ServiceConfigError {
+        CertConfigError::CertNotFound(id).into()
+    }
+
     async fn notify_changed(&self, _changes: Vec<Change<Self::Config>>) {
         if let Err(e) = self.reload_api_tls_mapping().await {
             tracing::warn!("Failed to reload API TLS mapping after cert update: {e}");
@@ -1180,23 +1137,6 @@ impl ConfigStoreController for CertService {
     }
 }
 
-fn normalize_cert_domains(domains: &[String]) -> Vec<String> {
-    let mut normalized = Vec::new();
-    let mut seen = HashSet::new();
-
-    for domain in domains {
-        let domain = domain.trim().to_ascii_lowercase();
-        if domain.is_empty() {
-            continue;
-        }
-        if seen.insert(domain.clone()) {
-            normalized.push(domain);
-        }
-    }
-
-    normalized
-}
-
 fn generated_cert_needs_regeneration(
     current: &CertConfig,
     normalized_domains: &[String],
@@ -1207,7 +1147,8 @@ fn generated_cert_needs_regeneration(
     };
 
     current_generated.validity_days != validity_days
-        || normalize_cert_domains(&current.domains) != normalized_domains
+        || landscape_common::domain::cert::order::normalize_cert_domains(&current.domains)
+            != normalized_domains
         || !matches!(current.status, CertStatus::Valid)
         || current.certificate.as_deref().is_none_or(|pem| pem.trim().is_empty())
         || current.private_key.as_deref().is_none_or(|pem| pem.trim().is_empty())
@@ -1220,33 +1161,34 @@ fn generate_self_signed_certificate(
     let start_date = Utc::now().date_naive();
     let end_date = start_date
         .checked_add_signed(ChronoDuration::days(validity_days as i64 + 1))
-        .ok_or_else(|| {
-            CertError::InvalidStatusTransition(
-                "generated certificate validity is out of supported range".to_string(),
-            )
-        })?;
+        .ok_or(CertError::Config(CertConfigError::ValidityOutOfRange))?;
 
-    let mut params = CertificateParams::new(domains.to_vec()).map_err(|e| {
-        CertError::InvalidStatusTransition(format!(
-            "generated certificate domain validation failed: {e}"
-        ))
-    })?;
+    let mut params = CertificateParams::new(domains.to_vec())
+        .map_err(|e| CertError::Config(CertConfigError::InvalidDomain(e.to_string())))?;
     let not_before = date_time_ymd(
         start_date.year(),
         start_date.month().try_into().map_err(|_| {
-            CertError::IssuanceFailed("failed to calculate generated cert start month".to_string())
+            CertError::Service(CertServiceError::IssuanceFailed(
+                "failed to calculate generated cert start month".to_string(),
+            ))
         })?,
         start_date.day().try_into().map_err(|_| {
-            CertError::IssuanceFailed("failed to calculate generated cert start day".to_string())
+            CertError::Service(CertServiceError::IssuanceFailed(
+                "failed to calculate generated cert start day".to_string(),
+            ))
         })?,
     );
     let not_after = date_time_ymd(
         end_date.year(),
         end_date.month().try_into().map_err(|_| {
-            CertError::IssuanceFailed("failed to calculate generated cert end month".to_string())
+            CertError::Service(CertServiceError::IssuanceFailed(
+                "failed to calculate generated cert end month".to_string(),
+            ))
         })?,
         end_date.day().try_into().map_err(|_| {
-            CertError::IssuanceFailed("failed to calculate generated cert end day".to_string())
+            CertError::Service(CertServiceError::IssuanceFailed(
+                "failed to calculate generated cert end day".to_string(),
+            ))
         })?,
     );
     let mut distinguished_name = DistinguishedName::new();
@@ -1257,10 +1199,14 @@ fn generate_self_signed_certificate(
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
 
     let signing_key = KeyPair::generate().map_err(|e| {
-        CertError::IssuanceFailed(format!("failed to generate private key for certificate: {e}"))
+        CertError::Service(CertServiceError::IssuanceFailed(format!(
+            "failed to generate private key for certificate: {e}"
+        )))
     })?;
     let certificate = params.self_signed(&signing_key).map_err(|e| {
-        CertError::IssuanceFailed(format!("failed to generate self-signed certificate: {e}"))
+        CertError::Service(CertServiceError::IssuanceFailed(format!(
+            "failed to generate self-signed certificate: {e}"
+        )))
     })?;
 
     Ok(GeneratedCertMaterial {
@@ -1286,11 +1232,16 @@ fn split_cert_chain(pem_chain: &str) -> (String, String) {
 
 /// Parse PEM certificate to extract the not_after timestamp as Unix seconds
 fn parse_cert_expiry(pem_chain: &str) -> Result<f64, CertError> {
-    let pem_obj = pem::parse(pem_chain)
-        .map_err(|e| CertError::IssuanceFailed(format!("Failed to parse certificate PEM: {e}")))?;
+    let pem_obj = pem::parse(pem_chain).map_err(|e| {
+        CertError::Service(CertServiceError::IssuanceFailed(format!(
+            "Failed to parse certificate PEM: {e}"
+        )))
+    })?;
 
     let (_, cert) = x509_parser::parse_x509_certificate(pem_obj.contents()).map_err(|e| {
-        CertError::IssuanceFailed(format!("Failed to parse X.509 certificate: {e}"))
+        CertError::Service(CertServiceError::IssuanceFailed(format!(
+            "Failed to parse X.509 certificate: {e}"
+        )))
     })?;
 
     let not_after = cert.validity().not_after.timestamp();
@@ -1299,29 +1250,41 @@ fn parse_cert_expiry(pem_chain: &str) -> Result<f64, CertError> {
 
 /// Parse PEM certificate to extract domains (SANs), not_before, not_after
 fn parse_cert_info(pem_str: &str) -> Result<(Vec<String>, f64, f64), CertError> {
-    let pem_obj = pem::parse(pem_str)
-        .map_err(|e| CertError::IssuanceFailed(format!("Failed to parse certificate PEM: {e}")))?;
+    let pem_obj = pem::parse(pem_str).map_err(|e| {
+        CertError::Service(CertServiceError::IssuanceFailed(format!(
+            "Failed to parse certificate PEM: {e}"
+        )))
+    })?;
 
     let (_, cert) = x509_parser::parse_x509_certificate(pem_obj.contents()).map_err(|e| {
-        CertError::IssuanceFailed(format!("Failed to parse X.509 certificate: {e}"))
+        CertError::Service(CertServiceError::IssuanceFailed(format!(
+            "Failed to parse X.509 certificate: {e}"
+        )))
     })?;
 
     let not_before = cert.validity().not_before.timestamp() as f64;
     let not_after = cert.validity().not_after.timestamp() as f64;
     let domains = extract_cert_dns_names_from_pem(pem_str).map_err(|e| {
-        CertError::IssuanceFailed(format!("Failed to extract certificate DNS names: {e}"))
+        CertError::Service(CertServiceError::IssuanceFailed(format!(
+            "Failed to extract certificate DNS names: {e}"
+        )))
     })?;
 
     Ok((domains, not_before, not_after))
 }
 
 fn parse_cert_details(pem_str: &str) -> Result<CertParsedInfo, CertError> {
-    let pem_obj = pem::parse(pem_str)
-        .map_err(|e| CertError::IssuanceFailed(format!("Failed to parse certificate PEM: {e}")))?;
+    let pem_obj = pem::parse(pem_str).map_err(|e| {
+        CertError::Service(CertServiceError::IssuanceFailed(format!(
+            "Failed to parse certificate PEM: {e}"
+        )))
+    })?;
 
     let der = pem_obj.contents();
     let (_, cert) = x509_parser::parse_x509_certificate(der).map_err(|e| {
-        CertError::IssuanceFailed(format!("Failed to parse X.509 certificate: {e}"))
+        CertError::Service(CertServiceError::IssuanceFailed(format!(
+            "Failed to parse X.509 certificate: {e}"
+        )))
     })?;
 
     let subject = cert.subject().to_string();
@@ -1381,7 +1344,9 @@ async fn cancellable_sleep(cancel: &CancellationToken, duration: Duration) -> bo
 /// Convert PEM-encoded certificate to DER bytes
 fn pem_to_der(pem_str: &str) -> Result<Vec<u8>, CertError> {
     let pem_obj = pem::parse(pem_str).map_err(|e| {
-        CertError::RevocationFailed(format!("Failed to parse certificate PEM: {e}"))
+        CertError::Service(CertServiceError::RevocationFailed(format!(
+            "Failed to parse certificate PEM: {e}"
+        )))
     })?;
     Ok(pem_obj.into_contents())
 }
@@ -1389,7 +1354,7 @@ fn pem_to_der(pem_str: &str) -> Result<Vec<u8>, CertError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use landscape_common::cert::order::GeneratedCertConfig;
+    use landscape_common::domain::cert::order::GeneratedCertConfig;
 
     #[test]
     fn task_registry_insert_and_duplicate() {

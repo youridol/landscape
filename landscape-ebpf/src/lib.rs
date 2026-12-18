@@ -4,6 +4,7 @@ pub mod bpf_error;
 pub(crate) mod bpf_rs_shared;
 pub mod dao_ns;
 pub mod dns_result_sink;
+pub mod dpi;
 pub mod flow_socket_registrar;
 pub mod landscape;
 pub mod maps;
@@ -15,6 +16,7 @@ mod runtime_impls;
 pub mod skel;
 pub mod stages;
 pub mod tproxy;
+mod wan_policy_route;
 pub mod xdp_attach;
 
 #[cfg(test)]
@@ -53,25 +55,24 @@ pub struct LandscapeMapPath {
 
     pub nat_metric_events: PathBuf,
 
+    /// DPI first-packet sample ringbuf (PoC).
+    pub dpi_sample_events: PathBuf,
+
     /// route - LAN
     pub rt4_lan_map: PathBuf,
-    pub rt4_slot_map: PathBuf,
-    pub rt_conn_policy: PathBuf,
-    pub rt_connections: PathBuf,
+    pub rt4_flow_target_map: PathBuf,
     pub flow4_dns_map: PathBuf,
     pub flow4_ip_map: PathBuf,
+    pub flow_l4_rule_map: PathBuf,
 
     pub rt6_lan_map: PathBuf,
-    pub rt6_slot_map: PathBuf,
+    pub rt6_flow_target_map: PathBuf,
     pub flow6_dns_map: PathBuf,
     pub flow6_ip_map: PathBuf,
 
-    pub rt4_cache_map: PathBuf,
-    pub rt6_cache_map: PathBuf,
-
     // IP MAC
-    pub ip_mac_v4: PathBuf,
-    pub ip_mac_v6: PathBuf,
+    pub ip4_vmac: PathBuf,
+    pub ip6_vmac: PathBuf,
 
     /// DAD NS learning ringbuf
     pub ip6_dao_events: PathBuf,
@@ -111,26 +112,23 @@ impl LandscapeMapPath {
             dns_flow_socks: root.join(dns::DNS_FLOW_SOCKS_PIN),
 
             nat_metric_events: root.join(nat::NAT_METRIC_EVENTS_PIN),
+            dpi_sample_events: root.join(nat::DPI_SAMPLE_EVENTS_PIN),
 
             // route - LAN
             rt4_lan_map: root.join(route::RT4_LAN_MAP_PIN),
-            rt4_slot_map: root.join(route::RT4_SLOT_MAP_PIN),
-            rt_conn_policy: root.join("rt_conn_policy"),
-            rt_connections: root.join("rt_connections"),
+            rt4_flow_target_map: root.join(route::RT4_FLOW_TARGET_MAP_PIN),
             flow4_dns_map: root.join(flow_dns::FLOW4_DNS_MAP_PIN),
             flow4_ip_map: root.join(flow_wanip::FLOW4_IP_MAP_PIN),
+            flow_l4_rule_map: root.join(flow_wanip::FLOW_L4_RULE_MAP_PIN),
 
             rt6_lan_map: root.join(route::RT6_LAN_MAP_PIN),
-            rt6_slot_map: root.join(route::RT6_SLOT_MAP_PIN),
+            rt6_flow_target_map: root.join(route::RT6_FLOW_TARGET_MAP_PIN),
             flow6_dns_map: root.join(flow_dns::FLOW6_DNS_MAP_PIN),
             flow6_ip_map: root.join(flow_wanip::FLOW6_IP_MAP_PIN),
 
-            rt4_cache_map: root.join(route::RT4_CACHE_MAP_PIN),
-            rt6_cache_map: root.join(route::RT6_CACHE_MAP_PIN),
-
             // IP MAC
-            ip_mac_v4: root.join(mac::IP_MAC_V4_PIN),
-            ip_mac_v6: root.join(mac::IP_MAC_V6_PIN),
+            ip4_vmac: root.join(mac::IP4_VMAC_PIN),
+            ip6_vmac: root.join(mac::IP6_VMAC_PIN),
 
             // DAD NS learning ringbuf
             ip6_dao_events: root.join(mac::IP6_DAO_EVENTS_PIN),
@@ -173,7 +171,6 @@ impl LandscapeMapPath {
 }
 
 // LAN ingress TC classifier priorities (smaller runs first)
-pub(crate) const TC_LAN_INGRESS_INTRO_PRIORITY: u32 = 1;
 pub(crate) const TC_LAN_INGRESS_DAO_PRIORITY: u32 = 2;
 
 // const FLOW_EGRESS_PRIORITY: u32 = 4;

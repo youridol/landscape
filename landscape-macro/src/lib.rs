@@ -33,8 +33,8 @@ use syn::{DeriveInput, Lit, parse_macro_input};
 /// inner struct directly instead of producing `{"0": v0.to_string()}`. Useful to
 /// keep a stable named-key JSON shape while keeping the `Result` small.
 ///
-/// Optional variant flag `transparent`: for single-field `#[from]` variants
-/// wrapping an error that itself implements `LdApiErrorInfo` (e.g.
+/// Optional variant flag `transparent`: for single-field variants (optionally
+/// `#[from]`) wrapping an error that itself implements `LdApiErrorInfo` (e.g.
 /// `Internal(#[from] DbError)`). `error_id()`, `http_status_code()`,
 /// `error_args()` and `to_public_message()` all delegate to the wrapped error
 /// via method-call resolution (so an inherent `to_public_message` on the inner
@@ -127,20 +127,17 @@ pub fn derive_ld_api_error(input: TokenStream) -> TokenStream {
                 panic!("Failed to parse #[api_error] on variant `{}`: {}", variant_ident, e)
             });
 
-        // Transparent delegate variant: single #[from] field wrapping an error
+        // Transparent delegate variant: single unnamed field wrapping an error
         // that implements LdApiErrorInfo. All API metadata is delegated.
+        // `#[from]` is optional so callers can supply a custom `From` impl.
         let delegate_pat = if transparent {
-            let field = match &variant.fields {
-                syn::Fields::Unnamed(f) if f.unnamed.len() == 1 => &f.unnamed[0],
+            match &variant.fields {
+                syn::Fields::Unnamed(f) if f.unnamed.len() == 1 => {}
                 _ => panic!(
                     "`transparent` variant `{}` must have exactly one unnamed field",
                     variant_ident
                 ),
             };
-            let is_from = field.attrs.iter().any(|a| a.path().is_ident("from"));
-            if !is_from {
-                panic!("`transparent` variant `{}` field must be marked #[from]", variant_ident);
-            }
             Some(quote! { Self::#variant_ident(v0) })
         } else {
             let error_id = error_id

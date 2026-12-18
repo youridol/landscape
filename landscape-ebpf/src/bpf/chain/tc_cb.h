@@ -16,11 +16,18 @@
  *   cb[1]  b0-b7    l3 offset (stamped by the chain root)
  *          b16-b31   chain id
  *
+ *   LAN member ingress temporarily uses cb[3] for the internal VID (bits 0..11),
+ *   wire tag presence (bit 16) and tagged membership (bit 17). cb[4] holds
+ *   the SVI ifindex. The route worker clears both before returning to the
+ *   bridge or handing off to egress.
+ *
  *   cb[2]  IPv4 neighbour resolution state for the current egress traversal
  *   cb[3]  selected IPv4 next hop (network byte order; zero for kernel route lookup)
  *   cb[4]  egress interface for neighbour resolution
  */
 
+#define TC_LAN_TAG_PRESENT (1U << 16)
+#define TC_LAN_TAGGED_MEMBER (1U << 17)
 #define TC_CB_REROUTED (1U << 1)
 #define TC_CB_NEIGH4_PENDING 0x4e483450U
 #define TC_CB_NEIGH4_REDIRECT 0x4e483452U

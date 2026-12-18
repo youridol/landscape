@@ -1,0 +1,302 @@
+import type {
+  LanNetworkConfig,
+  LanTopology,
+} from "@landscape-router/types/api/schemas";
+import { lanIface } from "./lan";
+import type { NetDev } from "@/lib/network/dev";
+import type { WanLink } from "@/lib/network/wan/wan_link";
+
+export interface PhysicalPppDependent {
+  link: WanLink;
+  pppIfaceName: string;
+  dev?: NetDev;
+}
+
+export interface PhysicalVlanDependent {
+  dev: NetDev;
+  vlanId?: number;
+  parentBridge?: NetDev;
+  ethernetLink?: WanLink;
+  pppDependents: PhysicalPppDependent[];
+}
+
+export interface PhysicalNicEntry {
+  dev: NetDev;
+  parentBridge?: NetDev;
+  ethernetLink?: WanLink;
+  vlanDependents: PhysicalVlanDependent[];
+  pppDependents: PhysicalPppDependent[];
+}
+
+export interface VirtualBridgeEntry {
+  dev: NetDev;
+  members: NetDev[];
+}
+
+export interface LanInventoryEntry {
+  key: string;
+  name: string;
+  iface: string;
+  lan?: LanNetworkConfig;
+  bridge?: VirtualBridgeEntry;
+  memberNames: string[];
+  missing: boolean;
+}
+
+// Join before filtering. LAN display names can coincide with unrelated bridges.
+export function buildLanInventory(
+  topology: LanTopology,
+  bridges: VirtualBridgeEntry[],
+  devices?: NetDev[],
+): LanInventoryEntry[] {
+  // An unavailable inventory is different from a successful empty response.
+  const present =
+    devices &&
+    new Set(devices.filter((d) => d.present && !d.virtual).map((d) => d.name));
+  const unbound = new Map(bridges.map((bridge) => [bridge.dev.name, bridge]));
+  const members = new Map<string, string[]>();
+  for (const { lan_network_id, iface_name } of topology.members) {
+    const names = members.get(lan_network_id) ?? [];
+    names.push(iface_name);
+    members.set(lan_network_id, names);
+  }
+  const rows: LanInventoryEntry[] = topology.networks.map((lan) => {
+    const iface = lanIface(lan);
+    const bridge = lan.mode.t === "interface" ? unbound.get(iface) : undefined;
+    if (bridge) unbound.delete(iface);
+    return {
+      key: "lan:" + (lan.id ?? iface),
+      name: lan.name || iface,
+      iface,
+      lan,
+      bridge,
+      missing: bridge
+        ? !bridge.dev.present
+        : lan.mode.t === "interface" &&
+          !lan.mode.create_bridge &&
+          present?.has(iface) === false,
+      memberNames: lan.id ? (members.get(lan.id) ?? []) : [],
+    };
+  });
+  for (const [iface, bridge] of unbound) {
+    rows.push({
+      key: "br:" + iface,
+      name: iface,
+      iface,
+      bridge,
+      memberNames: [],
+      missing: !bridge.dev.present,
+    });
+  }
+  return rows;
+}
+
+export interface PhysicalInventory {
+  physicalNics: PhysicalNicEntry[];
+  bridges: VirtualBridgeEntry[];
+  orphanWanLinks: WanLink[];
+  otherDevices: NetDev[];
+}
+
+export function isBridge(dev: NetDev): boolean {
+  return (
+    dev.dev_kind === "bridge" ||
+    dev.create_dev_type?.t === "bridge" ||
+    dev.name === "docker0"
+  );
+}
+
+function isVlan(dev: NetDev): boolean {
+  return dev.dev_kind === "vlan" || dev.create_dev_type?.t === "vlan";
+}
+
+function isPpp(dev: NetDev): boolean {
+  return dev.dev_type === "ppp" || dev.virtual;
+}
+
+function isPhysicalNic(dev: NetDev): boolean {
+  return (
+    dev.dev_type === "ethernet" &&
+    (dev.dev_kind === undefined || dev.dev_kind === "unknow")
+  );
+}
+
+// Existing bridges are bound directly to a LAN without creating an iface record.
+export function isAdoptableIface(dev: NetDev): boolean {
+  if (dev.managed || dev.virtual || !dev.present || isBridge(dev)) {
+    return false;
+  }
+  return isVlan(dev) || isPhysicalNic(dev);
+}
+
+function sortByName<T extends { name: string }>(list: T[]): T[] {
+  return [...list].sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, {
+      numeric: true,
+      sensitivity: "base",
+    }),
+  );
+}
+
+/**
+ * Organizes interfaces from a physical-hardware-first perspective:
+ * 1. Physical NICs, each listing what depends on it (bridge membership,
+ *    VLAN sub-interfaces, attached PPPoE links, Ethernet WAN links).
+ * 2. Virtual bridges, each listing which physical/VLAN interfaces it aggregates.
+ * 3. Any remaining virtual/orphan devices so nothing is silently dropped.
+ */
+export function buildPhysicalInventory(
+  devs: NetDev[],
+  wanLinks: WanLink[],
+): PhysicalInventory {
+  const nonLoopback = devs.filter(
+    (d) => d.dev_type?.toLowerCase() !== "loopback",
+  );
+  const devByIndex = new Map(nonLoopback.map((d) => [d.index, d]));
+  const devByName = new Map(nonLoopback.map((d) => [d.name, d]));
+
+  const bridgeDevs = sortByName(nonLoopback.filter(isBridge)).sort((a, b) => {
+    if (a.name === "docker0" && b.name !== "docker0") return 1;
+    if (a.name !== "docker0" && b.name === "docker0") return -1;
+    return 0;
+  });
+
+  const vlanDevs = sortByName(
+    nonLoopback.filter((d) => !isBridge(d) && isVlan(d)),
+  );
+
+  const physicalDevs = sortByName(
+    nonLoopback.filter((d) => !isBridge(d) && !isVlan(d) && !isPpp(d)),
+  );
+  const physicalNameSet = new Set(physicalDevs.map((d) => d.name));
+
+  // Map each VLAN to its parent physical NIC name (if present).
+  const vlansByParentName = new Map<string, NetDev[]>();
+  const coveredVlanNames = new Set<string>();
+  for (const vlan of vlanDevs) {
+    const parentName =
+      vlan.vlan_parent_name ??
+      (vlan.peer_link_id !== undefined
+        ? devByIndex.get(vlan.peer_link_id)?.name
+        : undefined);
+    if (parentName && physicalNameSet.has(parentName)) {
+      const list = vlansByParentName.get(parentName) ?? [];
+      list.push(vlan);
+      vlansByParentName.set(parentName, list);
+      coveredVlanNames.add(vlan.name);
+    }
+  }
+
+  const coveredPppNames = new Set<string>();
+
+  function collectPppDependents(
+    attachIfaceName: string,
+  ): PhysicalPppDependent[] {
+    return wanLinks
+      .filter(
+        (link) =>
+          link.attach_iface_name === attachIfaceName &&
+          link.kind.t === "pppd" &&
+          link.ppp_iface_name,
+      )
+      .map((link) => {
+        const pppIfaceName = link.ppp_iface_name!;
+        coveredPppNames.add(pppIfaceName);
+        return {
+          link,
+          pppIfaceName,
+          dev: devByName.get(pppIfaceName),
+        };
+      });
+  }
+
+  const resolveParentBridge = (dev: NetDev): NetDev | undefined => {
+    if (dev.controller_id !== undefined) {
+      return devByIndex.get(dev.controller_id);
+    }
+    if (!dev.present && dev.controller_name) {
+      return devByName.get(dev.controller_name);
+    }
+    return undefined;
+  };
+
+  const physicalNics: PhysicalNicEntry[] = physicalDevs.map((dev) => {
+    const parentBridge = resolveParentBridge(dev);
+
+    const ethernetLink = wanLinks.find(
+      (link) => link.attach_iface_name === dev.name && link.kind.t !== "pppd",
+    );
+    const pppDependents = collectPppDependents(dev.name);
+
+    const vlanDependents: PhysicalVlanDependent[] = (
+      vlansByParentName.get(dev.name) ?? []
+    ).map((vlanDev) => ({
+      dev: vlanDev,
+      vlanId: vlanDev.vlan_id,
+      parentBridge: resolveParentBridge(vlanDev),
+      ethernetLink: wanLinks.find(
+        (link) =>
+          link.attach_iface_name === vlanDev.name && link.kind.t !== "pppd",
+      ),
+      pppDependents: collectPppDependents(vlanDev.name),
+    }));
+
+    return {
+      dev,
+      parentBridge,
+      ethernetLink,
+      vlanDependents,
+      pppDependents,
+    };
+  });
+
+  const bridges: VirtualBridgeEntry[] = bridgeDevs.map((bridge) => ({
+    dev: bridge,
+    members: sortByName(
+      nonLoopback.filter((d) =>
+        d.controller_id !== undefined
+          ? d.controller_id === bridge.index
+          : !d.present && d.controller_name === bridge.name,
+      ),
+    ),
+  }));
+
+  const existingAttachNames = new Set([
+    ...physicalDevs.map((d) => d.name),
+    ...vlanDevs.map((d) => d.name),
+    ...bridgeDevs.map((d) => d.name),
+  ]);
+
+  const orphanWanLinks = [...wanLinks]
+    .filter((link) => !existingAttachNames.has(link.attach_iface_name))
+    .sort((a, b) => {
+      const aKey = a.name || a.ppp_iface_name || a.attach_iface_name;
+      const bKey = b.name || b.ppp_iface_name || b.attach_iface_name;
+      return aKey.localeCompare(bKey, undefined, {
+        numeric: true,
+        sensitivity: "base",
+      });
+    });
+
+  for (const link of orphanWanLinks) {
+    if (link.ppp_iface_name) {
+      coveredPppNames.add(link.ppp_iface_name);
+    }
+  }
+
+  const otherDevices = sortByName(
+    nonLoopback.filter(
+      (d) =>
+        !isBridge(d) &&
+        ((isPpp(d) && !coveredPppNames.has(d.name)) ||
+          (isVlan(d) && !coveredVlanNames.has(d.name))),
+    ),
+  );
+
+  return {
+    physicalNics,
+    bridges,
+    orphanWanLinks,
+    otherDevices,
+  };
+}

@@ -5,15 +5,17 @@ use std::marker::PhantomData;
 use landscape_common::database::error::DbError;
 use landscape_common::database::repository::LandscapeDBStore;
 use landscape_common::database::store::Change;
+use landscape_common::database::validator::ValidatableConfig;
 use sea_orm::error::RuntimeErr;
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, IntoValueTuple};
 use sea_orm::{
     ActiveModelBehavior, ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction,
     DbErr, EntityTrait, FromQueryResult, IdenStatic, IntoActiveModel, Iterable, PrimaryKeyToColumn,
-    QueryFilter, TransactionTrait,
+    QueryFilter,
 };
 
-use crate::repository::UpdateActiveModel;
+use crate::repository::{TryFromModel, UpdateActiveModel};
+use crate::validator::RepoValidator;
 
 type IdTypeOf<E> = <<E as EntityTrait>::PrimaryKey as sea_orm::PrimaryKeyTrait>::ValueType;
 
@@ -31,9 +33,14 @@ type IdTypeOf<E> = <<E as EntityTrait>::PrimaryKey as sea_orm::PrimaryKeyTrait>:
 /// `$body` takes `&DatabaseTransaction` and returns `Result<T, UpsertErr>`.
 macro_rules! txn_retry_loop {
     ($self:expr, $body:expr) => {{
+        use sea_orm::TransactionTrait as _;
         let mut retries = 0u32;
         loop {
-            let txn = $self.db.begin().await?;
+            let txn = $self
+                .db
+                .begin()
+                .await
+                .map_err(::landscape_common::database::error::DbError::database)?;
             let result = $body(&txn).await;
             match result {
                 Ok(value) => match txn.commit().await {
@@ -48,7 +55,9 @@ macro_rules! txn_retry_loop {
                         }
                         tokio::time::sleep($crate::writer::retry_delay(retries)).await;
                     }
-                    Err(err) => return Err(err.into()),
+                    Err(err) => {
+                        return Err(::landscape_common::database::error::DbError::database(err));
+                    }
                 },
                 Err($crate::writer::UpsertErr::Conflict) => {
                     $crate::writer::rollback_txn(txn).await;
@@ -132,7 +141,24 @@ impl From<DbErr> for UpsertErr {
         if is_retryable_db_error(&err) {
             UpsertErr::Retry(retryable_code(&err).unwrap_or_default())
         } else {
-            UpsertErr::Database(err.into())
+            UpsertErr::Database(DbError::database(err))
+        }
+    }
+}
+
+impl From<DbError> for UpsertErr {
+    fn from(err: DbError) -> Self {
+        match err {
+            DbError::Conflict => UpsertErr::Conflict,
+            DbError::Database(ref inner) => {
+                if let Some(db_err) = inner.downcast_ref::<DbErr>()
+                    && is_retryable_db_error(db_err)
+                {
+                    return UpsertErr::Retry(retryable_code(db_err).unwrap_or_default());
+                }
+                UpsertErr::Database(err)
+            }
+            other => UpsertErr::Database(other),
         }
     }
 }
@@ -144,24 +170,24 @@ impl From<DbErr> for UpsertErr {
 /// SQLite-only: retry classification and WAL semantics assume the SQLite
 /// backend (see `is_retryable_code`). Postgres would need its own handling
 /// (serialization failures etc.).
-pub struct StoreWriter<E, D> {
-    db: DatabaseConnection,
+pub(crate) struct StoreWriter<'a, E, D> {
+    db: &'a DatabaseConnection,
     _marker: PhantomData<(E, D)>,
 }
 
-impl<E, D> StoreWriter<E, D> {
-    pub fn new(db: DatabaseConnection) -> Self {
+impl<'a, E, D> StoreWriter<'a, E, D> {
+    pub(crate) fn new(db: &'a DatabaseConnection) -> Self {
         Self { db, _marker: PhantomData }
     }
 }
 
-impl<E, D> StoreWriter<E, D>
+impl<E, D> StoreWriter<'_, E, D>
 where
     E: EntityTrait,
-    E::Model: Into<D> + FromQueryResult + IntoActiveModel<E::ActiveModel> + Clone + Send,
+    E::Model: FromQueryResult + IntoActiveModel<E::ActiveModel> + Clone + Send,
     E::ActiveModel: ActiveModelTrait<Entity = E> + ActiveModelBehavior + Send,
     D: Into<E::ActiveModel>
-        + From<E::Model>
+        + TryFromModel<E::Model>
         + UpdateActiveModel<E::ActiveModel>
         + LandscapeDBStore<IdTypeOf<E>>
         + Clone
@@ -169,71 +195,152 @@ where
         + Sync
         + Debug,
     IdTypeOf<E>: Clone + Eq + std::hash::Hash + Send + Sync,
-    sea_orm::Value: From<IdTypeOf<E>>,
 {
     /// Lists all rows.
-    pub async fn list(&self) -> Result<Vec<D>, DbError> {
-        let models = <E as EntityTrait>::find().all(&self.db).await?;
-        Ok(models.into_iter().map(Into::into).collect())
+    pub(crate) async fn list(&self) -> Result<Vec<D>, DbError> {
+        let models = <E as EntityTrait>::find().all(self.db).await.map_err(DbError::database)?;
+        models.into_iter().map(D::try_from_model).collect()
     }
 
     /// Reads a single row; `Ok(None)` if the id is missing.
-    pub async fn find_by_id(&self, id: IdTypeOf<E>) -> Result<Option<D>, DbError> {
-        let model = <E as EntityTrait>::find_by_id(id).one(&self.db).await?;
-        Ok(model.map(Into::into))
+    pub(crate) async fn find_by_id(&self, id: IdTypeOf<E>) -> Result<Option<D>, DbError> {
+        let model =
+            <E as EntityTrait>::find_by_id(id).one(self.db).await.map_err(DbError::database)?;
+        model.map(D::try_from_model).transpose()
     }
 
     /// Blind upsert; `update_at` is refreshed to now.
-    pub async fn upsert(&self, config: D) -> Result<Change<D>, DbError> {
-        txn_retry_loop!(self, |txn| self.upsert_inner(txn, config.clone(), false))
+    pub(crate) async fn upsert(&self, config: D) -> Result<Change<D>, DbError> {
+        txn_retry_loop!(self, |txn| Self::upsert_in_tx(txn, config.clone()))
     }
 
-    /// Optimistic-lock write: stored `update_at` must match the incoming one, otherwise `DbError::Conflict`.
-    pub async fn checked_upsert(&self, config: D) -> Result<Change<D>, DbError> {
-        txn_retry_loop!(self, |txn| self.upsert_inner(txn, config.clone(), true))
+    /// Validated optimistic-lock write: pure `ValidatableConfig` runs first,
+    /// then `RepoValidator` (`check_zone` + `validate_cross`) and the
+    /// conditional write execute atomically inside one transaction.
+    pub(crate) async fn checked_upsert<V>(
+        &self,
+        validator: &V,
+        config: D,
+    ) -> Result<Change<D>, DbError>
+    where
+        D: ValidatableConfig,
+        V: RepoValidator<D>,
+    {
+        <D as ValidatableConfig>::validate(&config)?;
+        let config_ref = &config;
+        txn_retry_loop!(self, |txn| {
+            Self::checked_upsert_in_tx(txn, validator, config_ref.clone())
+        })
     }
 
     /// Batch blind upsert; all succeed or all roll back in a single transaction.
-    pub async fn upsert_many(&self, configs: Vec<D>) -> Result<Vec<Change<D>>, DbError> {
+    pub(crate) async fn upsert_many(&self, configs: Vec<D>) -> Result<Vec<Change<D>>, DbError> {
         txn_retry_loop!(self, |txn| self.upsert_many_inner(txn, &configs, false))
     }
 
-    /// Batch optimistic-lock write; all succeed or all roll back in a single transaction.
-    pub async fn checked_upsert_many(&self, configs: Vec<D>) -> Result<Vec<Change<D>>, DbError> {
-        txn_retry_loop!(self, |txn| self.upsert_many_inner(txn, &configs, true))
+    /// Batch validated optimistic-lock write; each item is validated and
+    /// written sequentially inside one transaction so intra-batch conflicts
+    /// are caught and any failure rolls back the entire batch.
+    pub(crate) async fn checked_upsert_many<V>(
+        &self,
+        validator: &V,
+        configs: Vec<D>,
+    ) -> Result<Vec<Change<D>>, DbError>
+    where
+        D: ValidatableConfig,
+        V: RepoValidator<D>,
+    {
+        for config in &configs {
+            <D as ValidatableConfig>::validate(config)?;
+        }
+        let configs_ref = &configs;
+        txn_retry_loop!(self, |txn| async move {
+            let mut changes = Vec::with_capacity(configs_ref.len());
+            for config in configs_ref {
+                changes.push(Self::checked_upsert_in_tx(txn, validator, config.clone()).await?);
+            }
+            Ok(changes)
+        })
     }
 
-    /// Read and delete within a transaction, returning the deleted value.
-    pub async fn delete_and_get(&self, id: IdTypeOf<E>) -> Result<Option<D>, DbError> {
+    /// Read, run [`RepoValidator::before_delete`] (reference checks or cascade
+    /// cleanup), and delete within one transaction.
+    pub(crate) async fn delete_and_get<V>(
+        &self,
+        validator: &V,
+        id: IdTypeOf<E>,
+    ) -> Result<Option<D>, DbError>
+    where
+        V: RepoValidator<D>,
+    {
         let id_ref = &id;
-        txn_retry_loop!(self, |txn| async move {
-            let model = <E as EntityTrait>::find_by_id(id_ref.clone()).one(txn).await?;
-            if let Some(model) = model {
-                <E as EntityTrait>::delete_by_id(id_ref.clone()).exec(txn).await?;
-                Ok::<_, UpsertErr>(Some(model.into()))
-            } else {
-                Ok(None)
-            }
-        })
+        txn_retry_loop!(self, |txn| Self::delete_and_get_in_tx(txn, validator, id_ref.clone()))
+    }
+
+    /// Transaction-scoped blind upsert for composite multi-table operations.
+    pub(crate) async fn upsert_in_tx(
+        txn: &DatabaseTransaction,
+        config: D,
+    ) -> Result<Change<D>, UpsertErr> {
+        Self::upsert_inner(txn, config, false).await
+    }
+
+    /// Transaction-scoped validated optimistic-lock write for composite
+    /// multi-table operations. Callers should run `ValidatableConfig::validate`
+    /// once before entering `txn_retry_loop!`.
+    pub(crate) async fn checked_upsert_in_tx<V>(
+        txn: &DatabaseTransaction,
+        validator: &V,
+        mut config: D,
+    ) -> Result<Change<D>, UpsertErr>
+    where
+        V: RepoValidator<D>,
+    {
+        validator.check_zone(txn, &config).await?;
+        validator.validate_cross(txn, &mut config).await?;
+        Self::upsert_inner(txn, config, true).await
+    }
+
+    /// Transaction-scoped read + `before_delete` + delete for composite
+    /// multi-table operations.
+    pub(crate) async fn delete_and_get_in_tx<V>(
+        txn: &DatabaseTransaction,
+        validator: &V,
+        id: IdTypeOf<E>,
+    ) -> Result<Option<D>, UpsertErr>
+    where
+        V: RepoValidator<D>,
+    {
+        let model = <E as EntityTrait>::find_by_id(id.clone()).one(txn).await?;
+        if let Some(model) = model {
+            let old: D = D::try_from_model(model)?;
+            validator.before_delete(txn, &old).await?;
+            <E as EntityTrait>::delete_by_id(id).exec(txn).await?;
+            Ok(Some(old))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Batch read by id with a single `IN` query; preserves input order and
     /// duplicates, silently skips missing ids.
-    pub async fn find_ids(&self, ids: Vec<IdTypeOf<E>>) -> Result<Vec<D>, DbError> {
+    pub(crate) async fn find_ids(&self, ids: Vec<IdTypeOf<E>>) -> Result<Vec<D>, DbError> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
 
-        let pk =
-            <E as EntityTrait>::PrimaryKey::iter().next().expect("entity must have a primary key");
-        let pk_column = <E as EntityTrait>::PrimaryKey::into_column(pk);
-
-        let models =
-            <E as EntityTrait>::find().filter(pk_column.is_in(ids.clone())).all(&self.db).await?;
+        let columns: Vec<_> = E::PrimaryKey::iter().map(PrimaryKeyToColumn::into_column).collect();
+        let filter = if let [column] = columns.as_slice() {
+            column.is_in(ids.iter().cloned().flat_map(|id| id.into_value_tuple()))
+        } else {
+            Expr::tuple(columns.into_iter().map(|col| Expr::col(col).into()))
+                .in_tuples(ids.iter().cloned())
+        };
+        let models = E::find().filter(filter).all(self.db).await.map_err(DbError::database)?;
 
         let mut by_id: HashMap<IdTypeOf<E>, D> = HashMap::with_capacity(models.len());
         for model in models {
-            let d: D = model.into();
+            let d: D = D::try_from_model(model)?;
             by_id.insert(d.get_id(), d);
         }
 
@@ -242,10 +349,7 @@ where
 
     /// Runs each upsert in `configs` inside one transaction; retry semantics
     /// are those of `txn_retry_loop!`.
-    ///
-    /// `pub(crate)` for repositories that hand-roll a cross-domain txn
-    /// (REPO_DESIGN): their in-txn checks must share the write txn.
-    pub(crate) async fn upsert_many_inner(
+    async fn upsert_many_inner(
         &self,
         txn: &DatabaseTransaction,
         configs: &[D],
@@ -253,21 +357,19 @@ where
     ) -> Result<Vec<Change<D>>, UpsertErr> {
         let mut changes = Vec::with_capacity(configs.len());
         for config in configs {
-            changes.push(self.upsert_inner(txn, config.clone(), checked).await?);
+            changes.push(Self::upsert_inner(txn, config.clone(), checked).await?);
         }
         Ok(changes)
     }
 
-    /// `pub(crate)` counterpart of the above: runs against a caller-provided
-    /// txn so cross-domain checks can join the same write txn (REPO_DESIGN).
-    pub(crate) async fn upsert_inner(
-        &self,
+    async fn upsert_inner(
         txn: &DatabaseTransaction,
         mut config: D,
         checked: bool,
     ) -> Result<Change<D>, UpsertErr> {
         let old_model = <E as EntityTrait>::find_by_id(config.get_id()).one(txn).await?;
-        let old: Option<D> = old_model.as_ref().map(|model| model.clone().into());
+        let old: Option<D> =
+            old_model.as_ref().map(|model| D::try_from_model(model.clone())).transpose()?;
 
         // Client-echoed version, used only for the optimistic-lock comparison.
         let incoming_ts = config.get_update_at();
@@ -289,19 +391,12 @@ where
                 // incoming_ts) closes the read-then-write race; a concurrent
                 // committed write makes it affect zero rows → DbError::Conflict.
                 let update_at_col = update_at_column::<E>();
-                let locked = <E as EntityTrait>::update_many()
-                    .col_expr(update_at_col, Expr::value(new_ts))
-                    .filter(
-                        <E as EntityTrait>::PrimaryKey::into_column(
-                            <E as EntityTrait>::PrimaryKey::iter()
-                                .next()
-                                .expect("entity must have a primary key"),
-                        )
-                        .eq(config.get_id()),
-                    )
-                    .filter(update_at_col.eq(incoming_ts))
-                    .exec(txn)
-                    .await?;
+                // Include every key column so one member cannot lock a sibling row.
+                let mut update = E::update_many().col_expr(update_at_col, Expr::value(new_ts));
+                for (key, value) in E::PrimaryKey::iter().zip(config.get_id().into_value_tuple()) {
+                    update = update.filter(key.into_column().eq(value));
+                }
+                let locked = update.filter(update_at_col.eq(incoming_ts)).exec(txn).await?;
                 if locked.rows_affected == 0 {
                     return Err(UpsertErr::Conflict);
                 }
@@ -309,14 +404,14 @@ where
             let mut active: E::ActiveModel = model.into_active_model();
             config.update(&mut active);
             let saved = active.update(txn).await?;
-            Ok(Change { old, new: saved.into() })
+            Ok(Change { old, new: D::try_from_model(saved)? })
         } else {
             let active: E::ActiveModel = config.into();
             // `?` converts through `From<DbErr>`: a primary-key race or WAL
             // lock/snapshot contention surfaces as `UpsertErr::Retry`, anything
             // else as `UpsertErr::Database`.
             let saved = active.insert(txn).await?;
-            Ok(Change { old: None, new: saved.into() })
+            Ok(Change { old: None, new: D::try_from_model(saved)? })
         }
     }
 }
@@ -341,6 +436,15 @@ fn is_retryable_code(code: Option<&str>) -> bool {
     matches!(code, Some("1555") | Some("5") | Some("517"))
 }
 
+/// Server-allocated unique slots (such as `wan_links.link_chain_id`, assigned
+/// inside `ActiveModel::before_save`) can collide when two concurrent first
+/// inserts read the same free slot; retrying in a fresh txn picks the next slot.
+fn is_server_allocated_unique_conflict(db_err: &dyn sea_orm::sqlx::error::DatabaseError) -> bool {
+    db_err.code().as_deref() == Some("2067")
+        && (db_err.message().contains("wan_links.link_chain_id")
+            || db_err.message().contains("idx_wan_links_link_chain_id"))
+}
+
 pub(crate) fn is_retryable_db_error(err: &DbErr) -> bool {
     let runtime = match err {
         DbErr::Exec(runtime) | DbErr::Query(runtime) => runtime,
@@ -349,6 +453,7 @@ pub(crate) fn is_retryable_db_error(err: &DbErr) -> bool {
     match runtime {
         RuntimeErr::SqlxError(sea_orm::sqlx::Error::Database(db_err)) => {
             is_retryable_code(db_err.code().as_deref())
+                || is_server_allocated_unique_conflict(db_err.as_ref())
         }
         _ => false,
     }
@@ -369,7 +474,7 @@ pub(crate) fn retryable_code(err: &DbErr) -> Option<String> {
 
 pub(crate) fn upsert_retry_exhausted(code: String) -> DbError {
     tracing::warn!("write retry exhausted after {MAX_RETRIES} attempts (last db code {code})");
-    DbError::Database(DbErr::Custom("concurrent write retry exhausted".to_string()))
+    DbError::database_msg("concurrent write retry exhausted")
 }
 
 pub(crate) async fn rollback_txn(txn: DatabaseTransaction) {
@@ -380,10 +485,10 @@ pub(crate) async fn rollback_txn(txn: DatabaseTransaction) {
 
 #[cfg(test)]
 mod tests {
-    use landscape_common::config_service::iface::{IfaceZoneType, NetworkIfaceConfig};
     use landscape_common::database::error::DbError;
     use landscape_common::database::repository::LandscapeDBStore;
     use landscape_common::database::store::ConfigStore;
+    use landscape_common::domain::iface::{IfaceZoneType, NetworkIfaceConfig};
 
     use crate::iface::repository::NetIfaceRepository;
     use crate::provider::LandscapeDBServiceProvider;

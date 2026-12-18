@@ -14,13 +14,15 @@ use libbpf_rs::{
 };
 
 use crate::skel::xdp_lan_route::XdpLanRouteSkelBuilder;
+use crate::tests::helper::map::insert_route4_lan_entry;
 use crate::tests::helper::net::{
     NetNsGuard, TCAttach, VethPair, build_tcp_pkt, dummy_recv_count, dummy_recv_other, dummy_reset,
     send_raw_packet, settle, wait_for,
 };
 use crate::tests::test_xdp_dummy::TestXdpDummySkelBuilder;
 
-use crate::skel::tc_lan_ingress_route::TcLanIngressRouteSkelBuilder;
+use super::tc_lan_member::{native_member, test_adapter};
+use crate::skel::tc_lan_route::TcLanRouteSkelBuilder;
 
 use crate::skel::tc_wan_pppoe_exit::TcWanPppoeExitSkelBuilder;
 use crate::skel::tc_wan_pppoe_exit::types::pppoe_egress_tmpl;
@@ -74,14 +76,7 @@ fn pppoe_tmpl(session_id: u16) -> pppoe_egress_tmpl {
     }
 }
 
-fn lan_key_v4(dst: [u8; 4]) -> [u8; 8] {
-    let mut k = [0u8; 8];
-    k[0..4].copy_from_slice(&32u32.to_ne_bytes());
-    k[4..8].copy_from_slice(&dst);
-    k
-}
-
-// ── 1: tc_lan_ingress_route on a real veth redirects to the out pair ──
+// ── 1: tc_lan_member on a real veth redirects to the out pair ──
 
 #[test]
 #[ignore = "requires root and veth pairs; run with --include-ignored"]
@@ -89,15 +84,25 @@ fn tc_lan_ingress_redirect() {
     let env = TcEnv::two_pairs("tclin");
     let pin_root = crate::tests::isolated_pin_root("tc-lan-redir");
 
-    let mut b = TcLanIngressRouteSkelBuilder::default();
+    let mut b = TcLanRouteSkelBuilder::default();
     b.object_builder_mut().pin_root_path(&pin_root).unwrap();
     let mut obj = MaybeUninit::uninit();
     let skel = b.open(&mut obj).unwrap().load().unwrap();
 
+    let mut member_obj = MaybeUninit::uninit();
+    let member = native_member(&mut member_obj, &skel, env.h_i);
+
     // LAN route → out-pair host veth (must differ from the ingress device)
-    let mut lan_val = [0u8; 16];
-    lan_val[8..12].copy_from_slice(&env.out_h_i.to_ne_bytes());
-    skel.maps.rt4_lan_map.update(&lan_key_v4([10, 0, 0, 5]), &lan_val, MapFlags::ANY).unwrap();
+    insert_route4_lan_entry(
+        &skel.maps.rt4_lan_map,
+        32,
+        [10, 0, 0, 5].into(),
+        [0; 4].into(),
+        0,
+        env.out_h_i,
+        false,
+        [0; 6],
+    );
 
     // counting dummy on the out-pair peer
     let mut db = TestXdpDummySkelBuilder::default();
@@ -109,7 +114,7 @@ fn tc_lan_ingress_redirect() {
     let _dl;
     {
         let _e = env.test_ns.enter();
-        _attach = TCAttach::attach_ingress(&skel.progs.tc_lan_ingress_route, env.h_i as i32);
+        _attach = TCAttach::attach_ingress(&member.progs.tc_lan_member, env.h_i as i32);
         _dl = dummy.progs.xdp_test_dummy.attach_xdp(env.out_pair.peer_ifindex() as i32).unwrap();
     }
 
@@ -123,11 +128,12 @@ fn tc_lan_ingress_redirect() {
         dummy_recv_count(&dummy.maps.dummy_recv_map, false) == 1
     });
 
-    // the sender MAC/IP was learned (learn_src_ip_mac_v4_tc)
-    let mut mac_key = [0u8; 4];
-    mac_key.copy_from_slice(&[10, 0, 0, 1]);
-    let learned = skel.maps.ip_mac_v4.lookup(&mac_key, MapFlags::ANY).unwrap();
-    let raw = learned.expect("ip_mac_v4 should have learned the sender 10.0.0.1");
+    // the sender MAC/IP was learned (learn_src_ip4_vmac_tc)
+    let mut mac_key = [0u8; size_of::<crate::maps::Vmac4Key>()];
+    mac_key[..4].copy_from_slice(&[10, 0, 0, 1]);
+    mac_key[4..].copy_from_slice(&env.h_i.to_ne_bytes());
+    let learned = skel.maps.ip4_vmac.lookup(&mac_key, MapFlags::ANY).unwrap();
+    let raw = learned.expect("ip4_vmac should have learned the sender 10.0.0.1");
     assert_eq!(&raw[4..10], &[0x02, 0, 0, 0, 0, 0x01], "learned sender MAC");
 
     drop(dummy);
@@ -142,24 +148,27 @@ fn tc_handoff_bridge() {
     let env = TcEnv::two_pairs("tchof");
     let pin_root = crate::tests::isolated_pin_root("tc-handoff");
 
-    // XDP lan_route pins the shared maps first; the TC program reuses them.
+    // Only metadata from XDP can select the test adapter redirect.
     let mut xb = XdpLanRouteSkelBuilder::default();
     xb.object_builder_mut().pin_root_path(&pin_root).unwrap();
     let mut xobj = MaybeUninit::uninit();
     let xskel = xb.open(&mut xobj).unwrap().load().unwrap();
 
-    let mut tb = TcLanIngressRouteSkelBuilder::default();
-    tb.object_builder_mut().pin_root_path(&pin_root).unwrap();
     let mut tobj = MaybeUninit::uninit();
-    let mut topen = tb.open(&mut tobj).unwrap();
-    topen.maps.rodata_data.as_deref_mut().unwrap().xdp_handoff_enabled = true;
-    let tskel = topen.load().unwrap();
+    let tskel = test_adapter(&mut tobj, None);
 
     // LAN route → out-pair host veth; xdp_redirect_able stays EMPTY so the
     // XDP program takes the TC-handoff path (writes XDP_HANDOFF_TC_REDIRECT_MAGIC).
-    let mut lan_val = [0u8; 16];
-    lan_val[8..12].copy_from_slice(&env.out_h_i.to_ne_bytes());
-    xskel.maps.rt4_lan_map.update(&lan_key_v4([10, 0, 0, 5]), &lan_val, MapFlags::ANY).unwrap();
+    insert_route4_lan_entry(
+        &xskel.maps.rt4_lan_map,
+        32,
+        [10, 0, 0, 5].into(),
+        [0; 4].into(),
+        0,
+        env.out_h_i,
+        false,
+        [0; 6],
+    );
 
     // counting dummy on the out-pair peer
     let mut db = TestXdpDummySkelBuilder::default();
@@ -172,8 +181,8 @@ fn tc_handoff_bridge() {
     let _dl;
     {
         let _e = env.test_ns.enter();
-        _xl = xskel.progs.xdp_lan_route.attach_xdp(env.h_i as i32).unwrap();
-        _attach = TCAttach::attach_ingress(&tskel.progs.tc_lan_ingress_route, env.h_i as i32);
+        _xl = xskel.progs.xdp_route4_lan_ingress.attach_xdp(env.h_i as i32).unwrap();
+        _attach = TCAttach::attach_ingress(&tskel.progs.test_lan_handoff, env.h_i as i32);
         _dl = dummy.progs.xdp_test_dummy.attach_xdp(env.out_pair.peer_ifindex() as i32).unwrap();
     }
 
@@ -329,11 +338,11 @@ fn tc_wan_root_neighbour_miss_delivers_via_selected_next_hop() {
     use std::sync::Arc;
 
     use landscape_common::net::MacAddr;
-    use landscape_common::sys_service::route_service::{RouteTargetInfo, WanRouteTarget};
+    use landscape_common::route::{RouteTargetInfo, WanRouteTarget};
 
     use crate::LandscapeMapPath;
     use crate::chain::wan_link::WanLinkDataplane;
-    use crate::maps::route::replace_wan_route_slots_v4_with_map;
+    use crate::maps::route::seed_flow_targets_v4;
     use crate::maps::wan_trie::dispatcher::WanTrieDispatcher;
     use crate::route_backbone::{RouteBackbone, pinned_map};
     use crate::skel::tc_wan_egress_route::TcWanEgressRouteSkelBuilder;
@@ -392,8 +401,9 @@ fn tc_wan_root_neighbour_miss_delivers_via_selected_next_hop() {
     let pins = crate::tests::isolated_pin_root("tc-wan-root-neigh");
     let paths = Arc::new(LandscapeMapPath::from_root(&pins));
     crate::maps::init_maps_for_test(&paths);
-    let backbone = RouteBackbone::new(paths.clone(), Arc::new(WanTrieDispatcher::new())).unwrap();
-    let link = WanLinkDataplane::new(Arc::new(backbone), 9, Some(env.h_i), true).unwrap();
+    let backbone =
+        Arc::new(RouteBackbone::new(paths.clone(), Arc::new(WanTrieDispatcher::new())).unwrap());
+    let link = WanLinkDataplane::new(backbone.clone(), 9, Some(env.h_i), true).unwrap();
     link.bind_wan_ipv4(env.h_i, wan, Some(gateway), 24, Some(src_mac));
     let firewall = link.attach_firewall(env.h_i, true).unwrap();
     let mut entry_builder = TcWanEgressRouteSkelBuilder::default();
@@ -402,6 +412,9 @@ fn tc_wan_root_neighbour_miss_delivers_via_selected_next_hop() {
     let mut open = entry_builder.open(&mut entry_obj).unwrap();
     let roots = pinned_map(&paths.tc_wan_egress_roots_path()).unwrap();
     open.maps.tc_wan_egress_roots.reuse_fd(roots.as_fd()).unwrap();
+    backbone
+        .reuse_route_cache(&mut open.maps.rt_cache_ctrl_map, &mut open.maps.rt_cache_arena)
+        .unwrap();
     let entry = open.load().unwrap();
     let target = RouteTargetInfo::new_gateway_v4(
         env.h_i,
@@ -411,8 +424,8 @@ fn tc_wan_root_neighbour_miss_delivers_via_selected_next_hop() {
         gateway,
         true,
     );
-    replace_wan_route_slots_v4_with_map(
-        &entry.maps.rt4_slot_map,
+    seed_flow_targets_v4(
+        &entry.maps.rt4_flow_target_map,
         0,
         &[(WanRouteTarget::link(9, target), 1)],
     );

@@ -7,21 +7,23 @@
 //! boundary as `Box<dyn DataplaneGuard>`: dropping it tears the state
 //! down.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use crate::maps;
 use crate::runtime::EbpfRuntime;
+use landscape_common::domain::flow::dataplane::FlowRuleDataplane;
+use landscape_common::domain::lan::ipv6::dataplane::Ip6DaoFilterDataplane;
+use landscape_common::domain::lan::mac_binding::MacBindingDataplane;
+use landscape_common::domain::lan::route::dataplane::LanRouteDataplane;
+use landscape_common::domain::wan::firewall::dataplane::FirewallDataplane;
+use landscape_common::domain::wan::nat::dataplane::NatDataplane;
+use landscape_common::domain::wan::route::dataplane::WanRouteDataplane;
 use landscape_common::ebpf::DataplaneGuard;
-use landscape_common::flow::dataplane::FlowRuleDataplane;
-use landscape_common::lan_service::lan_ipv6::dataplane::Ip6DaoFilterDataplane;
-use landscape_common::lan_service::lan_route::dataplane::LanRouteDataplane;
-use landscape_common::lan_service::mac_binding::MacBindingDataplane;
 use landscape_common::net::MacAddr;
-use landscape_common::sys_service::route_service::WanRouteTarget;
-use landscape_common::sys_service::route_service::dataplane::RouteTableDataplane;
-use landscape_common::wan_service::firewall::dataplane::FirewallDataplane;
-use landscape_common::wan_service::nat::dataplane::NatDataplane;
-use landscape_common::wan_service::wan_route::dataplane::WanRouteDataplane;
+use landscape_common::route::dataplane::{
+    PublishError, PublishOutcome, RouteTableDataplane, WanTargetBatch,
+};
 
 // ─────────────────────────────────────────────────────────────────────────
 // Guard impls: every attach-style handle is a valid opaque guard.
@@ -32,9 +34,7 @@ impl DataplaneGuard for crate::stages::nat4::Nat4Handle {}
 impl DataplaneGuard for crate::stages::nat6::Nat6Handle {}
 impl DataplaneGuard for crate::stages::mss::MssHandle {}
 impl DataplaneGuard for crate::pppoe::pppoe_handle::PppoeHandle {}
-impl DataplaneGuard for crate::chain::tc_lan_route::TcLanRouteHandle {}
 impl DataplaneGuard for crate::dao_ns::TcLanDaoHandle {}
-impl DataplaneGuard for crate::chain::xdp_lan_route::XdpLanRouteHandle {}
 impl DataplaneGuard for crate::chain::tc_wan_route::TcWanRouteHandle {}
 impl DataplaneGuard for crate::chain::xdp_wan_route::XdpWanRouteHandle {}
 
@@ -55,8 +55,8 @@ impl EbpfFirewallDataplane {
 impl FirewallDataplane for EbpfFirewallDataplane {
     fn sync_blacklist(
         &self,
-        new_ips: Vec<landscape_common::flow::ip_mark::IpConfig>,
-        old_ips: Vec<landscape_common::flow::ip_mark::IpConfig>,
+        new_ips: Vec<landscape_common::domain::flow::ip_mark::IpConfig>,
+        old_ips: Vec<landscape_common::domain::flow::ip_mark::IpConfig>,
     ) {
         maps::firewall::sync_firewall_blacklist(&self.rt.paths, new_ips, old_ips);
     }
@@ -79,7 +79,7 @@ impl EbpfNatDataplane {
 impl NatDataplane for EbpfNatDataplane {
     fn sync_static_nat4(
         &self,
-        _configs: &[landscape_common::config_service::static_nat::config4::RuntimeStaticNatMappingV4Config],
+        _configs: &[landscape_common::domain::static_nat::config4::RuntimeStaticNatMappingV4Config],
     ) {
         // The NAT4 stage reload re-seeds the napt maps from the repository.
         self.rt.notify_static_nat4();
@@ -87,7 +87,7 @@ impl NatDataplane for EbpfNatDataplane {
 
     fn sync_static_nat6(
         &self,
-        configs: &[landscape_common::config_service::static_nat::config6::RuntimeStaticNatMappingV6Config],
+        configs: &[landscape_common::domain::static_nat::config6::RuntimeStaticNatMappingV6Config],
     ) {
         if let Err(e) = maps::nat::reconcile_static_nat6_map(&self.rt.paths, configs) {
             tracing::error!("reconcile static nat6 map error: {e:?}");
@@ -110,38 +110,16 @@ impl EbpfLanRouteDataplane {
 }
 
 impl LanRouteDataplane for EbpfLanRouteDataplane {
-    fn install_xdp_intro(
-        &self,
-        ifindex: u32,
-        has_eth_header: bool,
-    ) -> Result<Box<dyn DataplaneGuard>, String> {
-        crate::chain::xdp_lan_route::init_xdp_lan_route(&self.rt, ifindex, has_eth_header)
-            .map(|handle| Box::new(handle) as Box<dyn DataplaneGuard>)
-            .map_err(|e| e.to_string())
-    }
-
-    fn install_tc_route(
-        &self,
-        ifindex: u32,
-        has_eth_header: bool,
-        xdp_handoff_enabled: bool,
-    ) -> Result<Box<dyn DataplaneGuard>, String> {
-        crate::chain::tc_lan_route::init_tc_lan_route(
-            &self.rt,
-            ifindex,
-            has_eth_header,
-            xdp_handoff_enabled,
-        )
-        .map(|handle| Box::new(handle) as Box<dyn DataplaneGuard>)
-        .map_err(|e| e.to_string())
-    }
-
     fn set_redirect_able(&self, ifindex: u32, able: bool) {
-        maps::redirect_able::set_xdp_redirect_able(&self.rt.paths, ifindex, able);
+        self.rt.route_cache().sync_xdp_redirect_able_with(ifindex, able, || {
+            maps::redirect_able::set_xdp_redirect_able(&self.rt.paths, ifindex, able)
+        });
     }
 
     fn del_redirect_able(&self, ifindex: u32) {
-        maps::redirect_able::del_xdp_redirect_able(&self.rt.paths, ifindex);
+        self.rt.route_cache().sync_xdp_redirect_able_with(ifindex, false, || {
+            maps::redirect_able::del_xdp_redirect_able(&self.rt.paths, ifindex)
+        });
     }
 }
 
@@ -209,11 +187,15 @@ impl WanRouteDataplane for EbpfWanRouteDataplane {
     }
 
     fn set_redirect_able(&self, ifindex: u32, able: bool) {
-        maps::redirect_able::set_xdp_redirect_able(&self.rt.paths, ifindex, able);
+        self.rt.route_cache().sync_xdp_redirect_able_with(ifindex, able, || {
+            maps::redirect_able::set_xdp_redirect_able(&self.rt.paths, ifindex, able)
+        });
     }
 
     fn del_redirect_able(&self, ifindex: u32) {
-        maps::redirect_able::del_xdp_redirect_able(&self.rt.paths, ifindex);
+        self.rt.route_cache().sync_xdp_redirect_able_with(ifindex, false, || {
+            maps::redirect_able::del_xdp_redirect_able(&self.rt.paths, ifindex)
+        });
     }
 }
 
@@ -223,55 +205,38 @@ impl WanRouteDataplane for EbpfWanRouteDataplane {
 
 pub struct EbpfRouteTableDataplane {
     rt: Arc<EbpfRuntime>,
+    last_policy_chains: Mutex<BTreeSet<u16>>,
 }
 
 impl EbpfRouteTableDataplane {
     pub(crate) fn new(rt: Arc<EbpfRuntime>) -> Self {
-        Self { rt }
+        Self {
+            rt,
+            last_policy_chains: Mutex::new(BTreeSet::new()),
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl RouteTableDataplane for EbpfRouteTableDataplane {
-    fn add_lan_route(&self, info: landscape_common::sys_service::route_service::LanRouteInfo) {
-        maps::route::add_lan_route(&self.rt.paths, info);
+    fn add_lan_route(&self, info: landscape_common::route::LanRouteInfo) {
+        maps::route::add_lan_route(&self.rt.paths, self.rt.route_cache(), info);
     }
 
-    fn del_lan_route(&self, info: landscape_common::sys_service::route_service::LanRouteInfo) {
+    fn del_lan_route(&self, info: landscape_common::route::LanRouteInfo) {
         maps::route::del_lan_route(&self.rt.paths, info);
     }
 
-    fn replace_wan_slots_v4(
+    async fn replace_wan_targets(
         &self,
-        flow_id: u32,
-        targets: &[(landscape_common::sys_service::route_service::WanRouteTarget, u32)],
-    ) {
-        maps::route::replace_wan_route_slots_v4(&self.rt.paths, flow_id, targets);
-    }
-
-    fn replace_wan_slots_v6(
-        &self,
-        flow_id: u32,
-        targets: &[(landscape_common::sys_service::route_service::WanRouteTarget, u32)],
-    ) {
-        maps::route::replace_wan_route_slots_v6(&self.rt.paths, flow_id, targets);
-    }
-
-    fn set_connection_generation(&self, flow_id: u32, ipv6: bool, generation: Option<u64>) {
-        maps::route::set_connection_generation(&self.rt.paths, flow_id, ipv6, generation);
-    }
-
-    fn del_wan_slots_v4(&self, flow_id: u32) {
-        maps::route::del_wan_route_slots_v4(&self.rt.paths, flow_id);
-    }
-
-    fn del_wan_slots_v6(&self, flow_id: u32) {
-        maps::route::del_wan_route_slots_v6(&self.rt.paths, flow_id);
+        batch: &WanTargetBatch,
+    ) -> Result<PublishOutcome, PublishError> {
+        maps::route::replace_wan_route_targets(&self.rt.paths, batch).await
     }
 
     async fn sync_kernel_default_ipv4(
         &self,
-        nexthops: &[landscape_common::sys_service::route_service::RouteTargetInfo],
+        nexthops: &[landscape_common::route::RouteTargetInfo],
     ) -> bool {
         // No WAN IPv4 default target: leave the kernel default route (if
         // any) untouched.
@@ -279,48 +244,68 @@ impl RouteTableDataplane for EbpfRouteTableDataplane {
             return true;
         }
 
-        let args = kernel_default_ipv4_args(nexthops);
-        tracing::info!("sync kernel default ipv4 route: {}", args.join(" "));
-        match tokio::process::Command::new("ip").args(&args).output().await {
-            Ok(output) if output.status.success() => true,
-            Ok(output) => {
-                tracing::error!(
-                    "sync kernel default ipv4 route failed: {:?}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                false
-            }
-            Err(e) => {
-                tracing::error!("sync kernel default ipv4 route failed: {e:?}");
-                false
-            }
-        }
+        run_kernel_default_sync("ipv4", &kernel_default_ipv4_args(nexthops)).await
     }
 
-    async fn sync_bound_wan_routes(&self, targets: &[WanRouteTarget]) -> Result<(), String> {
-        maps::route::sync_bound_wan_routes(targets).await
-    }
-
-    async fn sync_router_wan_policy(
+    async fn sync_kernel_default_ipv6(
         &self,
-        policy: Option<&landscape_common::sys_service::route_service::RouterWanPolicy>,
-    ) -> Result<(), String> {
-        maps::route::sync_router_wan_policy(policy).await
+        nexthops: &[landscape_common::route::RouteTargetInfo],
+    ) -> bool {
+        // No WAN IPv6 default target: leave the kernel default route (if
+        // any) untouched.
+        if nexthops.is_empty() {
+            return true;
+        }
+
+        run_kernel_default_sync("ipv6", &kernel_default_ipv6_args(nexthops)).await
+    }
+
+    async fn sync_kernel_wan_policy_ipv4(
+        &self,
+        targets: &[landscape_common::route::WanRouteTarget],
+    ) -> bool {
+        crate::wan_policy_route::sync_kernel_wan_policy_ipv4(targets, &self.last_policy_chains)
+            .await
     }
 
     fn invalidate_lan_cache(&self) {
-        maps::route::cache::recreate_route_lan_cache_inner_map(&self.rt.paths);
+        self.rt.route_cache().invalidate_lan();
     }
 }
 
-/// Build the `ip` arguments for the kernel IPv4 default route:
-/// `route replace default nexthop via G dev I weight W ...`. Point-to-point
-/// nexthops marked `dev_only_nexthop` omit the `via` gateway. The slice is
+/// Run `ip` for one family's kernel default route, logging the command and
+/// any failure. Returns `true` only on success so the caller retries.
+async fn run_kernel_default_sync(family: &str, args: &[String]) -> bool {
+    tracing::info!("sync kernel default {family} route: {}", args.join(" "));
+    match tokio::process::Command::new("ip").args(args).output().await {
+        Ok(output) if output.status.success() => true,
+        Ok(output) => {
+            tracing::error!(
+                "sync kernel default {family} route failed: {:?}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            false
+        }
+        Err(e) => {
+            tracing::error!("sync kernel default {family} route failed: {e:?}");
+            false
+        }
+    }
+}
+
+/// Build the `ip` arguments for a kernel default route:
+/// `<prefix> nexthop via G dev I weight W ...`. Point-to-point nexthops
+/// marked `dev_only_nexthop` omit the `via` gateway. The slice is
 /// non-empty: an empty target set is a no-op handled before this call.
-fn kernel_default_ipv4_args(
-    nexthops: &[landscape_common::sys_service::route_service::RouteTargetInfo],
+fn kernel_default_route_args(
+    prefix: &[&str],
+    nexthops: &[landscape_common::route::RouteTargetInfo],
 ) -> Vec<String> {
-    let mut args = vec!["route".to_string(), "replace".to_string(), "default".to_string()];
+    let mut args: Vec<String> = prefix.iter().map(|arg| (*arg).to_string()).collect();
+    if let Some(mtu) = nexthops.iter().filter_map(|n| n.mtu).filter(|&m| m > 0).min() {
+        args.push("mtu".to_string());
+        args.push(mtu.to_string());
+    }
     for nexthop in nexthops {
         args.push("nexthop".to_string());
         if nexthop.dev_only_nexthop {
@@ -335,6 +320,16 @@ fn kernel_default_ipv4_args(
         args.push(nexthop.weight.to_string());
     }
     args
+}
+
+/// Build the `ip` arguments for the kernel IPv4 default route.
+fn kernel_default_ipv4_args(nexthops: &[landscape_common::route::RouteTargetInfo]) -> Vec<String> {
+    kernel_default_route_args(&["route", "replace", "default"], nexthops)
+}
+
+/// Build the `ip` arguments for the kernel IPv6 default route.
+fn kernel_default_ipv6_args(nexthops: &[landscape_common::route::RouteTargetInfo]) -> Vec<String> {
+    kernel_default_route_args(&["-6", "route", "replace", "default"], nexthops)
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -352,8 +347,10 @@ impl EbpfFlowRuleDataplane {
 }
 
 impl FlowRuleDataplane for EbpfFlowRuleDataplane {
-    fn sync_flow_matches(&self, configs: &[landscape_common::flow::RuntimeFlowConfig]) {
-        if let Err(e) = maps::flow::reconcile_flow_match_map(&self.rt.paths, configs) {
+    fn sync_flow_matches(&self, configs: &[landscape_common::domain::flow::RuntimeFlowConfig]) {
+        if let Err(e) =
+            maps::flow::reconcile_flow_match_map(&self.rt.paths, self.rt.route_cache(), configs)
+        {
             tracing::error!("reconcile flow match map error: {e:?}");
         }
     }
@@ -361,13 +358,21 @@ impl FlowRuleDataplane for EbpfFlowRuleDataplane {
     fn set_dst_ip_marks(
         &self,
         flow_id: u32,
-        ips: Vec<landscape_common::flow::ip_mark::IpMarkInfo>,
+        ips: Vec<landscape_common::domain::flow::ip_mark::IpMarkInfo>,
     ) {
         maps::flow_wanip::add_wan_ip_mark(&self.rt.paths, flow_id, ips);
     }
 
+    fn set_dst_port_marks(
+        &self,
+        flow_id: u32,
+        ports: Vec<landscape_common::domain::flow::ip_mark::PortMarkInfo>,
+    ) {
+        maps::flow_wanip::set_dst_port_marks(&self.rt.paths, flow_id, ports);
+    }
+
     fn invalidate_lan_cache(&self) {
-        maps::route::cache::recreate_route_lan_cache_inner_map(&self.rt.paths);
+        self.rt.route_cache().invalidate_lan();
     }
 }
 
@@ -387,13 +392,13 @@ impl EbpfMacBindingDataplane {
 
 impl MacBindingDataplane for EbpfMacBindingDataplane {
     fn learn_ipv4(&self, ifindex: u32, ip: std::net::Ipv4Addr, mac: MacAddr, dev_mac: MacAddr) {
-        if let Err(e) = maps::mac::upsert_ipv4_ip_mac(&self.rt.paths, ifindex, ip, mac, dev_mac) {
+        if let Err(e) = self.rt.vmac.learn(ifindex, ip.into(), mac, dev_mac) {
             tracing::error!("upsert ipv4 ip_mac binding error: {e:?}");
         }
     }
 
     fn learn_ipv6(&self, ifindex: u32, ip: std::net::Ipv6Addr, mac: MacAddr, dev_mac: MacAddr) {
-        if let Err(e) = maps::mac::upsert_ipv6_ip_mac(&self.rt.paths, ifindex, ip, mac, dev_mac) {
+        if let Err(e) = self.rt.vmac.learn(ifindex, ip.into(), mac, dev_mac) {
             tracing::error!("upsert ipv6 ip_mac binding error: {e:?}");
         }
     }
@@ -402,7 +407,7 @@ impl MacBindingDataplane for EbpfMacBindingDataplane {
 #[cfg(test)]
 mod kernel_default_tests {
     use super::*;
-    use landscape_common::sys_service::route_service::RouteTargetInfo;
+    use landscape_common::route::RouteTargetInfo;
     use std::net::Ipv4Addr;
 
     fn strs(v: &[&str]) -> Vec<String> {
@@ -465,6 +470,38 @@ mod kernel_default_tests {
                 "nexthop",
                 "dev",
                 "ppp0",
+                "weight",
+                "1",
+            ])
+        );
+    }
+
+    #[test]
+    fn route_mtu_uses_minimum_non_zero_target_mtu() {
+        let args = kernel_default_ipv4_args(&[
+            target("eth0", "192.168.1.1", 1, false).with_mtu(Some(1492)),
+            target("eth1", "192.168.2.1", 1, false).with_mtu(Some(1480)),
+        ]);
+        assert_eq!(
+            args,
+            strs(&[
+                "route",
+                "replace",
+                "default",
+                "mtu",
+                "1480",
+                "nexthop",
+                "via",
+                "192.168.1.1",
+                "dev",
+                "eth0",
+                "weight",
+                "1",
+                "nexthop",
+                "via",
+                "192.168.2.1",
+                "dev",
+                "eth1",
                 "weight",
                 "1",
             ])

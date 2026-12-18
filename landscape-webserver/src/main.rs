@@ -15,16 +15,17 @@ use colored::Colorize;
 use landscape::boot::{
     boot_check, log::init_logger, prepare_init_config_import, write_config_toml, write_init_lock,
 };
-use landscape_common::lan_service::lan_route::RouteLanServiceConfig;
 use landscape_common::{
     VERSION,
-    args::{DbAction, LAND_ARGS, LAND_HOME_PATH, LandscapeAction},
+    cli::web::{DbAction, LAND_ARGS, LAND_HOME_PATH, LandscapeAction},
     concurrency::{runtime_thread_name_fn, spawn_task, task_label, thread_name},
     database::error::DbError,
     database::store::ConfigStore,
-    sys_config::RuntimeConfig,
+    system::config::RuntimeConfig,
 };
-use landscape_common::{config::InitConfig, lan_service::lan_dhcpv4::config::DHCPv4ServiceConfig};
+use landscape_common::{
+    domain::init::InitConfig, domain::lan::dhcpv4::config::DHCPv4ServiceConfig,
+};
 use landscape_core::cert::build_tls_server_config_with_shared_resolver;
 use landscape_core::time::SyncTimeService;
 use landscape_database::provider::LandscapeDBServiceProvider;
@@ -38,6 +39,8 @@ mod auth;
 mod behavior;
 mod bootstrap;
 mod cert;
+#[cfg(feature = "container")]
+mod container;
 mod devices;
 mod dns;
 mod docker;
@@ -90,7 +93,7 @@ pub enum StartupError {
     #[error(transparent)]
     Database(#[from] DbError),
     #[error(transparent)]
-    InitConfig(#[from] landscape_common::config::InitConfigError),
+    InitConfig(#[from] landscape_common::domain::init::InitConfigError),
     #[error("{0}")]
     Cert(String),
     #[error("previous metric service is still stopping: {0}")]
@@ -169,6 +172,14 @@ async fn run_system(
 
     landscape_app_status.managed.gateway_rules.sync_dynamic_dns_redirects().await;
 
+    if let Err(error) = landscape_app_status.managed.wan_shaper_service.preflight().await {
+        tracing::error!(error = %error, "wan shaper startup preflight failed");
+    }
+
+    for (iface, error) in landscape_app_status.managed.wan_shaper_service.reconcile_once().await {
+        tracing::warn!(iface = %iface, error = %error, "wan shaper apply failed");
+    }
+
     // 初始化结束
     let tls_config = build_tls_server_config_with_shared_resolver(
         landscape_app_status.managed.cert_service.api_tls_resolver(),
@@ -200,6 +211,8 @@ async fn run_system(
     let (devices_router, _) = openapi::build_devices_openapi_router().split_for_parts();
     let (cert_router, _) = openapi::build_cert_openapi_router().split_for_parts();
     let (docker_router, _) = openapi::build_docker_openapi_router().split_for_parts();
+    #[cfg(feature = "container")]
+    let (container_router, _) = openapi::build_container_openapi_router().split_for_parts();
     let (metrics_router, _) = openapi::build_metrics_openapi_router().split_for_parts();
     let (self_monitor_router, _) = openapi::build_self_monitor_openapi_router().split_for_parts();
     let (gateway_router, _) = openapi::build_gateway_openapi_router().split_for_parts();
@@ -224,7 +237,10 @@ async fn run_system(
         .nest("/geo", geo_router)
         .nest("/devices", devices_router)
         .nest("/cert", cert_router)
-        .nest("/docker", docker_router)
+        .nest("/docker", docker_router);
+    #[cfg(feature = "container")]
+    let v1_route = v1_route.nest("/container", container_router);
+    let v1_route = v1_route
         .nest("/metrics", metrics_router)
         .nest("/self-monitor", self_monitor_router)
         .nest("/gateway", gateway_router)
@@ -235,7 +251,11 @@ async fn run_system(
     // /api/ws — WebSocket routes (query string token auth)
     let ws_route = Router::new()
         .nest("/docker", websocket::docker_task::get_docker_images_socks_paths().await)
-        .nest("/pty", websocket::web_pty::get_web_pty_socks_paths().await)
+        .nest("/pty", websocket::web_pty::get_web_pty_socks_paths().await);
+    #[cfg(feature = "container")]
+    let ws_route = ws_route
+        .nest("/container", websocket::container_task::get_container_images_socks_paths().await);
+    let ws_route = ws_route
         .with_state(landscape_app_status.clone())
         .merge(dump::get_tump_router())
         .route_layer(axum::middleware::from_fn_with_state(
@@ -325,6 +345,14 @@ async fn run_system(
 }
 
 fn main() -> Result<(), StartupError> {
+    // Re-exec entrypoint for the embedded `libcontainer` runtime helper.
+    // Must run BEFORE creating the multi-threaded Tokio runtime so `clone`/`fork`
+    // inside `libcontainer` executes in a clean single-threaded process.
+    #[cfg(feature = "container")]
+    if let Some(exit_code) = landscape::container::try_exec_helper_from_env() {
+        std::process::exit(exit_code);
+    }
+
     let runtime = RuntimeBuilder::new_multi_thread()
         .enable_all()
         .thread_name_fn(runtime_thread_name_fn(thread_name::prefix::CORE_RUNTIME))
@@ -347,7 +375,7 @@ async fn async_main() -> Result<(), StartupError> {
     // touch the database, eBPF or the running system, so handle it before any
     // logging / time-sync side effects.
     if let Some(LandscapeAction::Config(config_args)) = &args.action {
-        landscape_common::config::cli::run_config_cli(config_args)
+        landscape_common::cli::config::run_config_cli(config_args)
             .map_err(|e| StartupError::Config(e.to_string()))?;
         return Ok(());
     }
@@ -448,7 +476,7 @@ async fn do_auto_init(home_path: &PathBuf, config: &RuntimeConfig) -> Result<(),
     let devs = landscape::get_all_devices().await;
     tracing::info!("Discovered {} total interfaces.", devs.len());
     for dev in devs {
-        interface_map.insert(dev.name.clone(), dev);
+        interface_map.insert(dev.iface_name.clone(), dev);
     }
 
     let default_configs = landscape::gen_default_config(&interface_map);
@@ -458,32 +486,46 @@ async fn do_auto_init(home_path: &PathBuf, config: &RuntimeConfig) -> Result<(),
     }
 
     let db_store_provider = LandscapeDBServiceProvider::new(&config.store).await?;
+    // Persist the default network, members and services with the same UUID.
+    use landscape_common::domain::lan::network::{LanNetworkConfig, LanNetworkMemberConfig};
+    let lan_network_id = uuid::Uuid::new_v4();
+    let now = landscape_common::utils::time::get_f64_timestamp();
+    let name = landscape_common::LANDSCAPE_DEFAULT_LAN_NAME.to_string();
     let store = db_store_provider.iface_store();
-    for cfg in default_configs {
-        store.upsert(cfg).await.unwrap();
+    for cfg in &default_configs {
+        store.upsert(cfg.clone()).await?;
     }
-
-    // 创建 lock 文件 避免重复进行初始化
+    db_store_provider
+        .lan_network_store()
+        .checked_upsert(LanNetworkConfig {
+            id: lan_network_id,
+            name: name.clone(),
+            mode: landscape_common::domain::lan::network::LanNetworkMode::Interface {
+                iface_name: name,
+                create_bridge: true,
+            },
+            enable_routing: true,
+            mac: None,
+            update_at: now,
+        })
+        .await?;
+    let members = default_configs
+        .into_iter()
+        .map(|c| LanNetworkMemberConfig {
+            lan_network_id,
+            iface_name: c.name,
+            tagged: false,
+            update_at: now,
+        })
+        .collect();
+    db_store_provider.lan_network_member_store().checked_upsert_many(members).await?;
+    db_store_provider
+        .dhcp_v4_server_store()
+        .checked_upsert(DHCPv4ServiceConfig::new(lan_network_id))
+        .await?;
     write_init_lock(home_path)?;
 
-    // 初始化 br_lan 的服务
-    let dhcp_store = db_store_provider.dhcp_v4_server_store();
-    dhcp_store.upsert(DHCPv4ServiceConfig::default()).await.unwrap();
-
-    let route_lan_store = db_store_provider.route_lan_service_store();
-    route_lan_store
-        .upsert(RouteLanServiceConfig {
-            iface_name: landscape_common::LANDSCAPE_DEFAULT_LAN_NAME.to_string(),
-            enable: true,
-            update_at: landscape_common::utils::time::get_f64_timestamp(),
-            static_routes: None,
-        })
-        .await
-        .unwrap();
-
-    tracing::info!(
-        "Auto init: bridge, IP, DHCP and Route services configuration saved to database."
-    );
+    tracing::info!("Auto init: LAN network and DHCP configuration saved to database.");
     Ok(())
 }
 

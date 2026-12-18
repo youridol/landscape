@@ -6,7 +6,10 @@ use axum::extract::FromRef;
 use landscape_core::lan_device::LanDeviceDirectory;
 use landscape_core::time::SyncTimeService;
 use landscape_ebpf::maps::LandscapeMapPath;
+use landscape_ebpf::maps::route::cache::RouteCache;
 
+#[cfg(feature = "container")]
+use landscape::container::LandscapeContainerService;
 use landscape::{
     cert::{account_service::CertAccountService, order_service::CertService},
     config_service::enrolled_device_service::EnrolledDeviceService,
@@ -24,7 +27,7 @@ use landscape::{
     geo::{ip_service::GeoIpService, site_service::GeoSiteService},
     lan_service::lan_dhcp4_service::DHCPv4ServerManagerService,
     lan_service::lan_ipv6_service::LanIPv6ManagerService,
-    lan_service::lan_route_service::RouteLanServiceManagerService,
+    lan_service::lan_network_service::LanNetworkService,
     metric::MetricService,
     sys_service::gateway::GatewayService,
     sys_service::route::IpRouteService,
@@ -34,10 +37,12 @@ use landscape::{
     },
     wan_link_service::WanLinkServiceManagerService,
     wan_service::wan_route_service::RouteWanServiceManagerService,
+    wan_shaper::WanShaperService,
     wifi::WifiServiceManagerService,
 };
 
 mod iface_lifecycle;
+pub(crate) mod lan_lifecycle;
 mod shutdown;
 pub(crate) mod system_config;
 
@@ -48,11 +53,15 @@ pub struct LandscapeApp {
     // Runtime singletons (not backed by the config store).
     /// eBPF map pin paths (for ad-hoc map introspection endpoints).
     pub(crate) ebpf_paths: Arc<LandscapeMapPath>,
+    /// Shared unpinned eBPF route verdict cache.
+    pub(crate) route_cache: Arc<RouteCache>,
     pub(crate) route_service: IpRouteService,
     /// LAN device directory: authoritative runtime view of LAN devices
     /// (identity + addresses) for API point reads.
     pub(crate) lan_device_directory: Arc<LanDeviceDirectory>,
     pub(crate) docker_service: LandscapeDockerService,
+    #[cfg(feature = "container")]
+    pub(crate) container_service: LandscapeContainerService,
     pub(crate) ebpf_service: LandscapeEbpfService,
 
     /// toml 配置驱动的系统级单例服务。
@@ -110,13 +119,16 @@ pub(crate) struct ManagedServices {
     pub firewall_blacklist_service: FirewallBlacklistService,
 
     pub dhcp_v4_server_service: DHCPv4ServerManagerService,
-    pub route_lan_service: RouteLanServiceManagerService,
+    pub lan_lifecycle: Arc<lan_lifecycle::LanLifecycle>,
+    pub lan_network_service: LanNetworkService,
     pub route_wan_service: RouteWanServiceManagerService,
     /// Iface Config
     pub iface_config_service: IfaceManagerService,
     /// WAN Link Service: owns the per-link WAN service set (v4 / nat / mss /
     /// firewall / pd) that replaced the per-iface service managers.
     pub wan_link_service: WanLinkServiceManagerService,
+    /// WAN egress shaper (HTB dispatcher + per-link cake), tc-backed.
+    pub wan_shaper_service: WanShaperService,
     /// ipv6
     pub lan_ipv6_service: LanIPv6ManagerService,
     // Static NAT Mapping

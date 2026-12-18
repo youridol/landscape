@@ -2,17 +2,16 @@
 import { computed, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import type { ApiFlowConfig as FlowConfig } from "@landscape-router/types/api/schemas";
-import FlowWanStatus from "./FlowWanStatus.vue";
 import FlowEditModal from "@/components/flow/FlowEditModal.vue";
 import DnsRuleDrawer from "@/components/dns/DnsRuleDrawer.vue";
-import { useFrontEndStore } from "@/stores/front_end_config";
+import { useFrontEndStore } from "@/stores/app/front_end_config";
 import { delFlowRule } from "@landscape-router/types/api/flow-rules/flow-rules";
 import FlowEntryRuleExhibit from "@/components/flow/FlowEntryRuleExhibit.vue";
-import { get_all_wan_links } from "@/api/services/wan_link";
-import { link_label } from "@/lib/wan/wan_link";
-import type { WanLink } from "@/lib/wan/wan_link";
+import { get_all_wan_links } from "@/api/network/services/wan_link";
+import { link_label } from "@/lib/network/wan/wan_link";
+import type { WanLink } from "@/lib/network/wan/wan_link";
 
-import { Docker, NetworkWired } from "@vicons/fa";
+import { DockerIcon, WiredIcon } from "@/icons";
 
 const frontEndStore = useFrontEndStore();
 const { t } = useI18n();
@@ -112,14 +111,6 @@ const show_remark = computed(
     </template>
 
     <template #footer>
-      <FlowWanStatus
-        v-if="
-          config.enable &&
-          (config.failover?.enable ||
-            config.failover?.mode === 'primary_backup')
-        "
-        :flow-id="config.flow_id"
-      />
       <!-- <n-flex>
         <n-tag :bordered="false" v-for="rule in config.flow_match_rules">
           {{ `${rule.ip} - ${rule.qos ?? "N/A"} - ${rule.vlan_id ?? "N/A"}` }}
@@ -158,10 +149,10 @@ const show_remark = computed(
       </n-descriptions-item>
       <n-descriptions-item label="分流出口">
 
-        <n-tag v-for="(each, index) in config.flow_targets" :bordered="false">
+        <n-tag v-for="each in config.flow_targets" :bordered="false">
           {{ each.t === "netns" ? each.container_name : each.name }}
           <template #icon>
-            <n-icon :component="each.t === 'netns' ? Docker : NetworkWired" />
+            <n-icon :component="each.t === 'netns' ? DockerIcon : WiredIcon" />
           </template>
         </n-tag>
       </n-descriptions-item>
@@ -191,34 +182,33 @@ const show_remark = computed(
       </n-flex>
     </n-flex>
     <template #action>
-      <n-tag v-for="(each, index) in config.flow_targets" :bordered="false">
-        <span
+      <n-flex align="center" :size="6">
+        <n-tag
           v-if="
-            config.failover?.enable ||
-            config.failover?.mode === 'primary_backup'
+            config.balance_mode?.t === 'five_tuple' ||
+            config.balance_mode?.t === 'failover'
           "
-          >{{
-            index === 0
-              ? t("flow.failover.primary")
-              : t("flow.failover.backup", { index })
-          }}:
-        </span>
-        {{ frontEndStore.MASK_INFO(target_label(each.target)) }}
-        <span
-          v-if="
-            !config.failover?.enable &&
-            config.failover?.mode !== 'primary_backup' &&
-            (each.weight ?? 1) !== 1
-          "
+          type="info"
+          :bordered="false"
+          size="small"
         >
-          ×{{ each.weight ?? 1 }}</span
-        >
-        <template #icon>
-          <n-icon
-            :component="each.target.t === 'netns' ? Docker : NetworkWired"
-          />
-        </template>
-      </n-tag>
+          {{ t(`flow.edit.balance_mode_${config.balance_mode.t}`) }}
+        </n-tag>
+        <n-tag v-for="each in config.flow_targets" :bordered="false">
+          {{ frontEndStore.MASK_INFO(target_label(each.target)) }}
+          <span v-if="config.balance_mode?.t === 'failover'">
+            · {{ t("flow.target_rule.priority") }} {{ each.weight ?? 1 }}
+          </span>
+          <span v-else-if="(each.weight ?? 1) !== 1">
+            ×{{ each.weight ?? 1 }}</span
+          >
+          <template #icon>
+            <n-icon
+              :component="each.target.t === 'netns' ? DockerIcon : WiredIcon"
+            />
+          </template>
+        </n-tag>
+      </n-flex>
     </template>
 
     <!-- {{ config }} -->

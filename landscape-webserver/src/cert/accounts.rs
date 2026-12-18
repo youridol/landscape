@@ -1,9 +1,8 @@
 use axum::extract::{Path, State};
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
-use landscape_common::cert::CertError;
-use landscape_common::cert::account::CertAccountConfig;
-use landscape_common::config::ConfigId;
-use landscape_common::service::controller::ConfigStoreController;
+use landscape_common::database::ConfigId;
+use landscape_common::database::controller::ConfigStoreController;
+use landscape_common::domain::cert::account::CertAccountConfig;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -44,9 +43,6 @@ async fn create_cert_account(
     State(state): State<LandscapeApp>,
     JsonBody(account): JsonBody<CertAccountConfig>,
 ) -> LandscapeApiResult<CertAccountConfig> {
-    if account.id != ConfigId::default() {
-        state.managed.cert_service.ensure_account_mutation_allowed(account.id).await?;
-    }
     let result = state.managed.cert_account_service.checked_set(account).await?;
     LandscapeApiResp::success(result)
 }
@@ -65,12 +61,7 @@ async fn get_cert_account(
     State(state): State<LandscapeApp>,
     Path(id): Path<ConfigId>,
 ) -> LandscapeApiResult<CertAccountConfig> {
-    let result = state.managed.cert_account_service.find_by_id(id).await?;
-    if let Some(config) = result {
-        LandscapeApiResp::success(config)
-    } else {
-        Err(CertError::AccountNotFound(id))?
-    }
+    LandscapeApiResp::success(state.managed.cert_account_service.find_or_err(id).await?)
 }
 
 #[utoipa::path(
@@ -79,15 +70,14 @@ async fn get_cert_account(
     tag = "Certificate Accounts",
     params(("id" = Uuid, Path, description = "Certificate account ID")),
     responses(
-        (status = 200, description = "Success"),
-        (status = 404, description = "Not found")
+        (status = 200, description = "Deleted or already absent"),
+        (status = 409, description = "Account still has active certificates")
     )
 )]
 async fn delete_cert_account(
     State(state): State<LandscapeApp>,
     Path(id): Path<ConfigId>,
 ) -> LandscapeApiResult<()> {
-    state.managed.cert_service.ensure_account_mutation_allowed(id).await?;
     state.managed.cert_account_service.delete(id).await?;
     LandscapeApiResp::success(())
 }
@@ -108,9 +98,9 @@ async fn register_cert_account(
     State(state): State<LandscapeApp>,
     Path(id): Path<ConfigId>,
 ) -> LandscapeApiResult<CertAccountConfig> {
-    let result = state.managed.cert_account_service.register_account(id).await?;
-    state.managed.cert_service.sync_account_status_hint(id, &result.status).await;
-    LandscapeApiResp::success(result)
+    let outcome = state.managed.cert_account_service.register_account(id).await?;
+    state.managed.cert_service.apply_account_status_sync(outcome.cancelled_cert_ids).await;
+    LandscapeApiResp::success(outcome.account)
 }
 
 #[utoipa::path(
@@ -128,9 +118,9 @@ async fn verify_cert_account(
     State(state): State<LandscapeApp>,
     Path(id): Path<ConfigId>,
 ) -> LandscapeApiResult<CertAccountConfig> {
-    let result = state.managed.cert_account_service.verify_account(id).await?;
-    state.managed.cert_service.sync_account_status_hint(id, &result.status).await;
-    LandscapeApiResp::success(result)
+    let outcome = state.managed.cert_account_service.verify_account(id).await?;
+    state.managed.cert_service.apply_account_status_sync(outcome.cancelled_cert_ids).await;
+    LandscapeApiResp::success(outcome.account)
 }
 
 #[utoipa::path(
@@ -148,8 +138,7 @@ async fn deactivate_cert_account(
     State(state): State<LandscapeApp>,
     Path(id): Path<ConfigId>,
 ) -> LandscapeApiResult<CertAccountConfig> {
-    state.managed.cert_service.ensure_account_mutation_allowed(id).await?;
-    let result = state.managed.cert_account_service.deactivate_account(id).await?;
-    state.managed.cert_service.sync_account_status_hint(id, &result.status).await;
-    LandscapeApiResp::success(result)
+    let outcome = state.managed.cert_account_service.deactivate_account(id).await?;
+    state.managed.cert_service.apply_account_status_sync(outcome.cancelled_cert_ids).await;
+    LandscapeApiResp::success(outcome.account)
 }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -6,38 +6,35 @@ use std::time::Duration;
 
 use landscape_common::LAND_ARP_SCAN_INTERVAL;
 use landscape_common::concurrency::{spawn_task, task_label};
+use landscape_common::database::controller::ConfigStoreController;
 use landscape_common::database::store::ConfigStore;
+use landscape_common::domain::lan::dhcpv4::config::DHCPv4ServiceConfig;
 use landscape_common::event::hub::{
-    IfaceEventReader, LanDiscoveryEvent, LanDiscoveryEventSender, LanDiscoverySource,
+    LanDiscoveryEvent, LanDiscoveryEventSender, LanDiscoverySource,
 };
-use landscape_common::lan_service::lan_dhcpv4::DhcpError;
-use landscape_common::lan_service::lan_dhcpv4::config::DHCPv4ServiceConfig;
+use landscape_common::route::LanRouteInfo;
+use landscape_common::route::LanRouteMode;
 use landscape_common::service::ServiceHandle;
 use landscape_common::service::ServiceStatus;
-use landscape_common::service::controller::{ConfigStoreController, ConfigStoreServiceController};
-use landscape_common::sys_service::route_service::LanRouteInfo;
-use landscape_common::sys_service::route_service::LanRouteMode;
-use landscape_common::{
-    event::hub::iface::IfaceObserverAction,
-    service::manager::{ServiceKeyProvider, ServiceManager, ServiceStarterTrait},
-};
+use landscape_common::service::controller::ConfigStoreServiceController;
+use landscape_common::service::manager::{ServiceKeyProvider, ServiceManager, ServiceStarterTrait};
 use landscape_database::dhcp_v4_server::repository::DHCPv4ServerRepository;
 use landscape_database::provider::LandscapeDBServiceProvider;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use landscape_common::sys_config::{DohRuntimeConfig, LanHostnameRuntimeConfig};
+use landscape_common::system::config::{DohRuntimeConfig, LanHostnameRuntimeConfig};
 
 use crate::LandscapeSingleIpInfo;
 use crate::get_iface_by_name;
 use crate::lan_service::lan_dhcp4_server::server::{DHCPv4Server, DhcpV4DnrRuntimeContext};
 use crate::lan_service::lan_dhcp4_server::status::{DhcpV4AssignStatus, StaticBindingEntry};
 use crate::sys_service::route::IpRouteService;
+use landscape_common::domain::lan::mac_binding::MacBindingDataplane;
 use landscape_common::event::hub::{
     EnrolledDeviceEvent, EnrolledDeviceEventReader, IPv4AssignEventSender,
 };
-use landscape_common::lan_service::mac_binding::MacBindingDataplane;
 use landscape_core::cert::SharedSniResolver;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,31 +115,42 @@ impl ServiceStarterTrait for DHCPv4ServerStarter {
 
     async fn start(&self, config: DHCPv4ServiceConfig) -> ServiceHandle {
         let service_status = ServiceHandle::new();
+        let Ok(lan) =
+            self.db_provider.lan_network_store().resolve_interface(config.lan_network_id).await
+        else {
+            tracing::warn!(network = %config.lan_network_id, "LAN network unavailable");
+            service_status.just_change_status(ServiceStatus::Staring);
+            service_status.just_change_status(ServiceStatus::Failed);
+            return service_status;
+        };
+        let iface_name = lan.iface_name;
+        let vid = lan.vid;
 
         if !config.enable {
-            self.route_service.remove_ipv4_lan_route(&config.iface_name).await;
+            self.route_service.remove_ipv4_lan_route(&iface_name).await;
             // 契约:禁用汇报 Disabled(CleanStop),允许持久化
             service_status.just_change_status(ServiceStatus::Disabled);
             return service_status;
         }
 
-        if let Some(iface) = get_iface_by_name(&config.iface_name).await {
+        if let Some(iface) = get_iface_by_name(&iface_name).await {
             service_status.just_change_status(ServiceStatus::Staring);
             let info = LanRouteInfo {
+                vid: (vid != 0).then_some(vid),
                 ifindex: iface.index,
-                iface_name: config.iface_name.clone(),
+                iface_name: iface_name.clone(),
                 mac: iface.mac,
                 iface_ip: std::net::IpAddr::V4(config.config.server_ip_addr),
                 prefix: config.config.network_mask,
                 mode: LanRouteMode::Reachable,
             };
-            self.route_service.insert_ipv4_lan_route(&config.iface_name, info).await;
+            self.route_service.insert_ipv4_lan_route(&iface_name, info).await;
 
             let bindings = self
                 .db_provider
                 .enrolled_device_store()
                 .find_dhcp_bindings(
-                    config.iface_name.clone(),
+                    config.lan_network_id,
                     config.config.server_ip_addr,
                     config.config.network_mask,
                 )
@@ -173,7 +181,7 @@ impl ServiceStarterTrait for DHCPv4ServerStarter {
                 dnr_context,
                 Some(self.lan_domain_state.clone()),
                 status_arc,
-                config.iface_name.clone(),
+                iface_name.clone(),
             );
             let ipv4_sender = self.ipv4_assign_sender.clone();
             let mac_binding = self.mac_binding.clone();
@@ -182,7 +190,7 @@ impl ServiceStarterTrait for DHCPv4ServerStarter {
                 task_label::task::DHCP_V4_SERVICE_OBSERVER,
                 async move {
                     crate::lan_service::lan_dhcp4_server::server::dhcp_v4_server(
-                        config.iface_name,
+                        iface_name,
                         iface_ifindex,
                         iface_mac,
                         server_addr,
@@ -199,7 +207,7 @@ impl ServiceStarterTrait for DHCPv4ServerStarter {
 
             if iface.mac.is_some() {
                 // start arp scan
-                let scan_iface_name = iface.name.clone();
+                let scan_iface_name = iface.iface_name.clone();
                 let lan_discovery_sender = self.lan_discovery_sender.clone();
 
                 let arp_spawn_status = service_status.clone();
@@ -258,7 +266,7 @@ impl ServiceStarterTrait for DHCPv4ServerStarter {
                 );
             }
         } else {
-            tracing::error!("Interface {} not found", config.iface_name);
+            tracing::error!("Interface {} not found", iface_name);
             service_status.just_change_status(ServiceStatus::Staring);
             service_status.just_change_status(ServiceStatus::Failed);
         }
@@ -268,7 +276,6 @@ impl ServiceStarterTrait for DHCPv4ServerStarter {
 }
 
 #[derive(Clone)]
-#[allow(dead_code)]
 pub struct DHCPv4ServerManagerService {
     service: ServiceManager<DHCPv4ServerStarter>,
     store: DHCPv4ServerRepository,
@@ -277,7 +284,7 @@ pub struct DHCPv4ServerManagerService {
 
 #[async_trait::async_trait]
 impl ConfigStoreController for DHCPv4ServerManagerService {
-    type Id = String;
+    type Id = uuid::Uuid;
 
     type Config = DHCPv4ServiceConfig;
 
@@ -287,9 +294,24 @@ impl ConfigStoreController for DHCPv4ServerManagerService {
         &self.store
     }
 
+    fn not_found(id: Self::Id) -> landscape_common::database::ServiceConfigError {
+        landscape_common::domain::lan::dhcpv4::DhcpConfigError::ConfigNotFound {
+            id: id.to_string(),
+        }
+        .into()
+    }
+
     /// 删除服务时同步清理 starter 插入的 LAN 路由(原 legacy delete override 语义)。
     async fn notify_deleted(&self, old: Self::Config) {
-        self.server_starter.route_service.remove_ipv4_lan_route(&old.iface_name).await;
+        if let Ok(name) = self
+            .server_starter
+            .db_provider
+            .lan_network_store()
+            .iface_for_network(old.lan_network_id)
+            .await
+        {
+            self.server_starter.route_service.remove_ipv4_lan_route(&name).await;
+        }
     }
 }
 
@@ -309,7 +331,6 @@ impl DHCPv4ServerManagerService {
         api_tls_resolver: SharedSniResolver,
         advertised_doh: Arc<ArcSwapOption<DohRuntimeConfig>>,
         lan_domain_state: Arc<ArcSwap<LanHostnameRuntimeConfig>>,
-        mut dev_observer: IfaceEventReader,
         ipv4_assign_sender: IPv4AssignEventSender,
         lan_discovery_sender: LanDiscoveryEventSender,
         mut device_reader: EnrolledDeviceEventReader,
@@ -329,99 +350,50 @@ impl DHCPv4ServerManagerService {
         let service =
             ServiceManager::init(store.list().await.unwrap(), server_starter.clone()).await;
 
-        let service_clone = service.clone();
-        spawn_task(task_label::task::DHCP_V4_SERVICE_OBSERVER, async move {
-            while let Ok(msg) = dev_observer.recv().await {
-                let IfaceObserverAction::Up(iface_name) = msg else {
-                    continue;
-                };
-                tracing::info!("restart {iface_name} Firewall service");
-                let Some(service_config) = store.find_by_id(iface_name.clone()).await.unwrap()
-                else {
-                    continue;
-                };
-
-                let _ = service_clone.update_service(service_config).await;
-            }
-        });
-
         let status_map = server_starter.iface_status_map.clone();
         spawn_task(task_label::task::DHCP_V4_SERVICE_OBSERVER, async move {
             while let Ok(event) = device_reader.recv().await {
-                let affected = extract_binding_ifaces(&event);
-                let targets: Vec<String> = {
-                    let guard = status_map.read().await;
-                    if affected.is_empty() {
-                        guard.keys().cloned().collect()
-                    } else {
-                        affected.into_iter().filter(|i| guard.contains_key(i)).collect()
-                    }
+                let (old, new) = match &event {
+                    EnrolledDeviceEvent::Updated { old, new } => (old.as_ref(), Some(new)),
+                    EnrolledDeviceEvent::Deleted { old } => (Some(old), None),
                 };
-                for iface in targets {
-                    let s = {
-                        let guard = status_map.read().await;
-                        guard.get(&iface).cloned()
-                    };
-                    if let Some(s) = s {
-                        let mut status = s.lock().unwrap();
-                        match &event {
-                            EnrolledDeviceEvent::Updated { old, new } => {
-                                if let Some(d) = old.as_ref() {
-                                    status.remove_binding(&d.mac);
-                                }
-                                if let Some(entry) = StaticBindingEntry::from_enrolled(new) {
-                                    status.add_or_update_binding(new.mac, entry);
-                                }
-                            }
-                            EnrolledDeviceEvent::Deleted { old } => {
-                                status.remove_binding(&old.mac);
-                            }
-                        }
-                    }
+                let guard = status_map.read().await;
+                if let Some(device) = old
+                    && let Some(id) = device.lan_network_id
+                    && let Some(status) = guard.get(&id.to_string())
+                {
+                    status.lock().unwrap().remove_binding(&device.mac);
+                }
+                if let Some(device) = new
+                    && let Some(id) = device.lan_network_id
+                    && let Some(status) = guard.get(&id.to_string())
+                    && let Some(entry) = StaticBindingEntry::from_enrolled(device)
+                {
+                    status.lock().unwrap().add_or_update_binding(device.mac, entry);
                 }
             }
         });
 
-        let store = store_service.dhcp_v4_server_store();
         Self { service, store, server_starter }
     }
 
-    pub async fn check_ip_range_conflict(
+    /// The network and its legacy name have already been deleted in one transaction.
+    pub async fn stop_deleted_network(
         &self,
-        new_config: &DHCPv4ServiceConfig,
-    ) -> Result<(), DhcpError> {
-        if let Some(conflict_iface) = self
-            .store
-            .check_ip_range_conflict(
-                new_config.iface_name.clone(),
-                new_config.config.server_ip_addr,
-                new_config.config.network_mask,
-            )
-            .await
-            .map_err(|_| DhcpError::ConfigNotFound { id: new_config.iface_name.clone() })?
-        {
-            let (range_start, range_end) = new_config.config.get_ip_range();
-            return Err(DhcpError::IpConflict { conflict_iface, range_start, range_end });
-        }
-
-        Ok(())
-    }
-
-    pub async fn get_config_by_name(&self, iface_name: String) -> Option<DHCPv4ServiceConfig> {
-        self.find_by_id(iface_name).await.ok().flatten()
-    }
-
-    pub async fn refresh_iface_service(&self, iface_name: String) {
-        let Some(service_config) = self.get_config_by_name(iface_name).await else {
+        id: uuid::Uuid,
+        iface_name: &str,
+        config: Option<&DHCPv4ServiceConfig>,
+    ) {
+        let key = id.to_string();
+        self.service.stop_service(key.clone()).await;
+        let active = self.server_starter.iface_status_map.write().await.remove(&key);
+        let Some(config) = config else { return };
+        self.server_starter.route_service.remove_ipv4_lan_route(iface_name).await;
+        if !config.enable || active.is_none() {
             return;
-        };
-        let _ = self.get_service().update_service(service_config).await;
-    }
-
-    pub async fn cleanup_lingering_iface_addr_if_present(&self, config: &DHCPv4ServiceConfig) {
+        }
         let cleanup = IfaceIpv4Cleanup::from_dhcp_v4_config(config);
-        let iface_name = &config.iface_name;
-        let has_addr = crate::addresses_by_iface_name(iface_name.clone())
+        let has_addr = crate::addresses_by_iface_name(iface_name.to_owned())
             .await
             .into_iter()
             .any(|addr| cleanup.matches(&addr));
@@ -434,7 +406,7 @@ impl DHCPv4ServerManagerService {
         match Command::new("ip").args(&args).output() {
             Ok(output) if output.status.success() => {
                 tracing::info!(
-                    "Removed lingering DHCPv4 address {}/{} from {} during zone change",
+                    "Removed lingering DHCPv4 address {}/{} from {} during LAN deletion",
                     cleanup.addr,
                     cleanup.prefix,
                     iface_name
@@ -461,35 +433,14 @@ impl DHCPv4ServerManagerService {
     }
 }
 
-fn extract_binding_ifaces(event: &EnrolledDeviceEvent) -> HashSet<String> {
-    let mut set = HashSet::new();
-    match event {
-        EnrolledDeviceEvent::Updated { old, new } => {
-            if let Some(d) = old.as_ref()
-                && let Some(ref iface) = d.iface_name
-            {
-                set.insert(iface.clone());
-            }
-            if let Some(ref iface) = new.iface_name {
-                set.insert(iface.clone());
-            }
-        }
-        EnrolledDeviceEvent::Deleted { old } => {
-            if let Some(ref iface) = old.iface_name {
-                set.insert(iface.clone());
-            }
-        }
-    }
-    set
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn iface_ipv4_cleanup_uses_dhcp_server_addr_and_mask() {
-        let cleanup = IfaceIpv4Cleanup::from_dhcp_v4_config(&DHCPv4ServiceConfig::default());
+        let cleanup =
+            IfaceIpv4Cleanup::from_dhcp_v4_config(&DHCPv4ServiceConfig::new(uuid::Uuid::new_v4()));
 
         assert_eq!(cleanup.addr, Ipv4Addr::new(192, 168, 5, 1));
         assert_eq!(cleanup.prefix, 24);

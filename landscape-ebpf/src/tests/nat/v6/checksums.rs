@@ -22,7 +22,7 @@ use crate::{
         tc_nat6::{TcNat6Skel, TcNat6SkelBuilder},
         xdp_nat6::{XdpNat6Skel, XdpNat6SkelBuilder},
     },
-    tests::{isolated_pin_root, pkt::simple_ipv6_udp},
+    tests::{TestSkb, isolated_pin_root, pkt::simple_ipv6_udp},
 };
 
 const WAN_PREFIX: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 1, 0x20, 0, 0, 0, 0);
@@ -35,6 +35,8 @@ const TC_ACT_SHOT: i32 = 2;
 const TC_ACT_UNSPEC: i32 = -1;
 const XDP_DROP: i32 = 1;
 const XDP_PASS: i32 = 2;
+const INGRESS_STATIC_MARK: u32 = 1;
+const INGRESS_CACHE_MASK: u32 = 0x0000_00ff;
 
 fn with_nat6(test: impl FnOnce(&TcNat6Skel<'_>, &XdpNat6Skel<'_>)) {
     with_nat6_config(60, Ethernet2Header::LEN, test);
@@ -115,6 +117,53 @@ fn run(prog: &ProgramMut<'_>, frame: &[u8], verdict: i32, flags: u32) -> Vec<u8>
     } else {
         assert_eq!(data.len(), frame.len(), "unexpected frame length");
         data.to_vec()
+    }
+}
+
+/// Like [`run`], but also reports the ingress mark: TC reads it back from the
+/// test-run context, XDP reads it from the prepended `xdp_pipe_meta`.
+#[track_caller]
+fn run_marked(
+    prog: &ProgramMut<'_>,
+    frame: &[u8],
+    verdict: i32,
+    flags: u32,
+) -> (Vec<u8>, Option<u32>) {
+    if matches!(prog.prog_type(), ProgramType::SchedCls) {
+        let mut ctx = TestSkb::default();
+        let mut ctx_out = TestSkb::default();
+        let mut out = vec![0; frame.len()];
+        let result = prog
+            .test_run(ProgramInput {
+                data_in: Some(frame),
+                context_in: Some(ctx.as_mut_bytes()),
+                context_out: Some(ctx_out.as_mut_bytes()),
+                data_out: Some(&mut out),
+                flags,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(result.return_value as i32, verdict, "{:?} verdict", prog.name());
+        (result.data.unwrap().to_vec(), Some(ctx_out.mark))
+    } else {
+        let mut out = vec![0; frame.len() + XDP_PIPE_META_LEN];
+        let result = prog
+            .test_run(ProgramInput {
+                data_in: Some(frame),
+                data_out: Some(&mut out),
+                flags,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(result.return_value as i32, verdict, "{:?} verdict", prog.name());
+        let data = result.data.unwrap();
+        if data.len() == frame.len() + XDP_PIPE_META_LEN {
+            let mark = u32::from_ne_bytes(data[..4].try_into().unwrap());
+            (data[XDP_PIPE_META_LEN..].to_vec(), Some(mark))
+        } else {
+            assert_eq!(data.len(), frame.len(), "unexpected frame length");
+            (data.to_vec(), None)
+        }
     }
 }
 
@@ -255,6 +304,61 @@ fn static_ingress_fragments_stay_in_their_wan_subnet_across_hooks() {
 }
 
 #[test]
+fn static_ingress_icmp6_error_and_non_initial_fragment_set_static_mark() {
+    with_nat6(|tc, xdp| {
+        map_udp53(tc, LAN_CLIENT);
+
+        // Non-initial fragments translate only the prefix, but the static mark
+        // must still follow the authorized static flow.
+        for (prog, verdict, id) in [
+            (&tc.progs.tc_nat_wan_ingress_v6, TC_ACT_OK, 0x3101),
+            (&xdp.progs.ingress_nat_v6, XDP_PASS, 0x3102),
+        ] {
+            let [first, later, _] = udp_fragments(REMOTE, WAN_CLIENT, id);
+            let [expected_first, expected_later, _] = udp_fragments(REMOTE, LAN_CLIENT, id);
+            for (fragment, expected, which) in
+                [(&first, &expected_first, "first"), (&later, &expected_later, "non-initial")]
+            {
+                let (out, mark) = run_marked(prog, fragment, verdict, 0);
+                assert_eq!(out, *expected, "{:?} {which} fragment", prog.name());
+                assert_eq!(
+                    mark.map(|m| m & INGRESS_CACHE_MASK),
+                    Some(INGRESS_STATIC_MARK),
+                    "{:?} static {which} fragment must set INGRESS_STATIC_MARK",
+                    prog.name()
+                );
+            }
+        }
+
+        // ICMPv6 error quoting an outbound flow that matches the static mapping.
+        let quote = |client: Ipv6Addr| {
+            let mut frame = Vec::new();
+            PacketBuilder::ethernet2([2; 6], [4; 6])
+                .ipv6(client.octets(), REMOTE.octets(), 64)
+                .udp(53, 9999)
+                .write(&mut frame, b"quote")
+                .unwrap();
+            frame[Ethernet2Header::LEN..].to_vec()
+        };
+        let kind = Icmpv6Type::DestinationUnreachable(icmpv6::DestUnreachableCode::NoRoute);
+        let error = icmp6_error(ROUTER, WAN_CLIENT, kind, &quote(WAN_CLIENT));
+        let expected = icmp6_error(ROUTER, LAN_CLIENT, kind, &quote(LAN_CLIENT));
+        for (prog, verdict) in
+            [(&tc.progs.tc_nat_wan_ingress_v6, TC_ACT_OK), (&xdp.progs.ingress_nat_v6, XDP_PASS)]
+        {
+            let (out, mark) = run_marked(prog, &error, verdict, 0);
+            assert_eq!(out, expected, "{:?} static ICMPv6 error", prog.name());
+            assert_eq!(
+                mark.map(|m| m & INGRESS_CACHE_MASK),
+                Some(INGRESS_STATIC_MARK),
+                "{:?} static ICMPv6 error must set INGRESS_STATIC_MARK",
+                prog.name()
+            );
+        }
+    });
+}
+
+#[test]
 fn prefix56_routes_interleaved_replies_to_clients_with_the_same_iid_and_port() {
     let clients = [
         (LAN_CLIENT, "2001:db8:1:5::100".parse().unwrap()),
@@ -325,12 +429,12 @@ fn packet_too_big_quotes_echo_with_destination_options() {
             frame[Ethernet2Header::LEN - l3_offset..].to_vec()
         };
         let echo = Icmpv6Type::EchoRequest(IcmpEchoHeader { id: 0, seq: 7 });
-        let lan = packet(LAN_CLIENT, REMOTE, echo.clone(), &[0x5a; 1461]);
+        let lan = packet(LAN_CLIENT, REMOTE, echo, &[0x5a; 1461]);
         let wan = packet(WAN_CLIENT, REMOTE, echo, &[0x5a; 1461]);
         // Include the options header, the Echo header and one payload byte.
         let quote = l3_offset..l3_offset + Ipv6Header::LEN + 8 + 9;
         let ptb = Icmpv6Type::PacketTooBig { mtu: 1492 };
-        let expected = packet(ROUTER, LAN_CLIENT, ptb.clone(), &lan[quote.clone()]);
+        let expected = packet(ROUTER, LAN_CLIENT, ptb, &lan[quote.clone()]);
         with_nat6_config(60, l3_offset, |tc, xdp| {
             for (egress, out, ingress, back) in [
                 (
@@ -343,7 +447,7 @@ fn packet_too_big_quotes_echo_with_destination_options() {
             ] {
                 let translated = run(egress, &lan, out, 0);
                 assert_eq!(translated, wan);
-                let error = packet(ROUTER, WAN_CLIENT, ptb.clone(), &translated[quote.clone()]);
+                let error = packet(ROUTER, WAN_CLIENT, ptb, &translated[quote.clone()]);
                 for &flag in checksum_test_flags(ingress) {
                     assert_eq!(run(ingress, &error, back, flag), expected);
                 }
@@ -426,8 +530,8 @@ fn icmp6_error_matches_existing_dynamic_flow() {
                 let wire_ip = &wire[Ethernet2Header::LEN..];
                 let lan_ip = &lan[Ethernet2Header::LEN..];
                 for len in [Ipv6Header::LEN + 8, wire_ip.len().min(1232)] {
-                    let input = icmp6_error(ROUTER, WAN_CLIENT, error.clone(), &wire_ip[..len]);
-                    let expected = icmp6_error(ROUTER, LAN_CLIENT, error.clone(), &lan_ip[..len]);
+                    let input = icmp6_error(ROUTER, WAN_CLIENT, error, &wire_ip[..len]);
+                    let expected = icmp6_error(ROUTER, LAN_CLIENT, error, &lan_ip[..len]);
                     for (ingress, verdict) in [
                         (&tc.progs.tc_nat_wan_ingress_v6, TC_ACT_OK),
                         (&xdp.progs.ingress_nat_v6, XDP_PASS),
@@ -589,7 +693,7 @@ fn icmp6_short_tcp_quote() {
                 if tcp_bytes < 18 {
                     quote[Ipv6Header::LEN..].copy_from_slice(&original[Ipv6Header::LEN..end]);
                 }
-                let mut input = icmp6_error(outer_src, outer_dst, kind.clone(), &original[..end]);
+                let mut input = icmp6_error(outer_src, outer_dst, kind, &original[..end]);
                 let mut expected = icmp6_error(new_src, new_dst, kind, &quote);
                 input.resize(input.len() + link_padding, 0xa5);
                 expected.resize(expected.len() + link_padding, 0xa5);
@@ -687,4 +791,234 @@ fn exact_ct_then_static_then_shared_dynamic_mapping_across_hooks() {
         .unwrap();
         assert_eq!(mapping.refs, 2);
     });
+}
+
+fn frag6_key(src: Ipv6Addr, dst: Ipv6Addr, id: u32) -> [u8; 36] {
+    let mut key = [0u8; 36];
+    key[0..16].copy_from_slice(&src.octets());
+    key[16..32].copy_from_slice(&dst.octets());
+    key[32..36].copy_from_slice(&id.to_be_bytes());
+    key
+}
+
+fn icmpv6_echo_fragments(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    id: u32,
+    echo_id: u16,
+    request: bool,
+) -> [Vec<u8>; 2] {
+    let echo = IcmpEchoHeader { id: echo_id, seq: 1 };
+    let ty = if request { Icmpv6Type::EchoRequest(echo) } else { Icmpv6Type::EchoReply(echo) };
+    let mut full = Vec::new();
+    PacketBuilder::ethernet2([2; 6], [4; 6])
+        .ipv6(src.octets(), dst.octets(), 64)
+        .icmpv6(ty)
+        .write(&mut full, &[0x5a; 16])
+        .unwrap();
+    let (eth, ip_packet) = Ethernet2Header::from_slice(&full).unwrap();
+    let (mut ip, icmp) = Ipv6Header::from_slice(ip_packet).unwrap();
+    ip.next_header = ip_number::IPV6_FRAGMENTATION_HEADER;
+    let (head, tail) = icmp.split_at(8);
+    [(0, true, head), (1, false, tail)].map(|(offset, more, bytes)| {
+        let frag = Ipv6FragmentHeader::new(
+            ip_number::IPV6_ICMP,
+            IpFragOffset::try_new(offset).unwrap(),
+            more,
+            id,
+        );
+        ip.set_payload_length(Ipv6FragmentHeader::LEN + bytes.len()).unwrap();
+        let mut frame = eth.to_bytes().to_vec();
+        ip.write(&mut frame).unwrap();
+        frag.write(&mut frame).unwrap();
+        frame.extend_from_slice(bytes);
+        frame
+    })
+}
+
+fn tcp_syn_fragments(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    sport: u16,
+    dport: u16,
+    id: u32,
+) -> [Vec<u8>; 2] {
+    let mut full = Vec::new();
+    PacketBuilder::ethernet2([2; 6], [4; 6])
+        .ipv6(src.octets(), dst.octets(), 64)
+        .tcp(sport, dport, 100, 4096)
+        .syn()
+        .write(&mut full, &[0x33; 16])
+        .unwrap();
+    let (eth, ip_packet) = Ethernet2Header::from_slice(&full).unwrap();
+    let (mut ip, tcp) = Ipv6Header::from_slice(ip_packet).unwrap();
+    ip.next_header = ip_number::IPV6_FRAGMENTATION_HEADER;
+    let (head, tail) = tcp.split_at(24);
+    [(0, true, head), (3, false, tail)].map(|(offset, more, bytes)| {
+        let frag = Ipv6FragmentHeader::new(
+            ip_number::TCP,
+            IpFragOffset::try_new(offset).unwrap(),
+            more,
+            id,
+        );
+        ip.set_payload_length(Ipv6FragmentHeader::LEN + bytes.len()).unwrap();
+        let mut frame = eth.to_bytes().to_vec();
+        ip.write(&mut frame).unwrap();
+        frag.write(&mut frame).unwrap();
+        frame.extend_from_slice(bytes);
+        frame
+    })
+}
+
+#[test]
+fn unauthorized_wan_first_fragments_do_not_pollute_frag6_cache_wan() {
+    with_nat6(|tc, xdp| {
+        let [udp_first, udp_later, _] = udp_fragments(REMOTE, WAN_CLIENT, 0x1001);
+        let [tcp_first, tcp_later] = tcp_syn_fragments(REMOTE, WAN_CLIENT, 55555, 443, 0x1002);
+        let [icmp_first, icmp_later] =
+            icmpv6_echo_fragments(REMOTE, WAN_CLIENT, 0x1003, 0x4242, false);
+
+        for (first, later, id) in [
+            (&udp_first, &udp_later, 0x1001),
+            (&tcp_first, &tcp_later, 0x1002),
+            (&icmp_first, &icmp_later, 0x1003),
+        ] {
+            // TC ingress: unauthorized public first fragment must be dropped and never cached.
+            run(&tc.progs.tc_nat_wan_ingress_v6, first, TC_ACT_SHOT, 0);
+            assert!(
+                tc.maps
+                    .frag6_cache_wan
+                    .lookup(&frag6_key(REMOTE, WAN_CLIENT, id), MapFlags::ANY)
+                    .unwrap()
+                    .is_none(),
+                "TC must not insert frag6_cache_wan entry for unauthorized first fragment id={id:#x}"
+            );
+            run(&tc.progs.tc_nat_wan_ingress_v6, later, TC_ACT_SHOT, 0);
+
+            // XDP ingress: unauthorized public first fragment must be dropped and never cached.
+            run(&xdp.progs.ingress_nat_v6, first, XDP_DROP, 0);
+            assert!(
+                tc.maps
+                    .frag6_cache_wan
+                    .lookup(&frag6_key(REMOTE, WAN_CLIENT, id), MapFlags::ANY)
+                    .unwrap()
+                    .is_none(),
+                "XDP must not insert frag6_cache_wan entry for unauthorized first fragment id={id:#x}"
+            );
+            run(&xdp.progs.ingress_nat_v6, later, XDP_DROP, 0);
+        }
+
+        assert_eq!(
+            tc.maps.frag6_cache_wan.keys().count(),
+            0,
+            "frag6_cache_wan must remain completely empty after spoofed WAN first fragments"
+        );
+    });
+}
+
+#[test]
+fn authorized_static_and_dynamic_first_fragments_populate_frag6_cache_in_tc_and_xdp() {
+    // 1) Static mapping hit (both TC and XDP) stores frag6_cache_wan and forwards later fragment.
+    with_nat6(|tc, xdp| {
+        map_udp53(tc, LAN_CLIENT);
+        for (prog, verdict, id) in [
+            (&tc.progs.tc_nat_wan_ingress_v6, TC_ACT_OK, 0x2001),
+            (&xdp.progs.ingress_nat_v6, XDP_PASS, 0x2002),
+        ] {
+            let [first, later, _] = udp_fragments(REMOTE, WAN_CLIENT, id);
+            let [expected_first, expected_later, _] = udp_fragments(REMOTE, LAN_CLIENT, id);
+            assert_eq!(run(prog, &first, verdict, 0), expected_first);
+            assert!(
+                tc.maps
+                    .frag6_cache_wan
+                    .lookup(&frag6_key(REMOTE, WAN_CLIENT, id), MapFlags::ANY)
+                    .unwrap()
+                    .is_some(),
+                "authorized static first fragment id={id:#x} must populate frag6_cache_wan"
+            );
+            assert_eq!(run(prog, &later, verdict, 0), expected_later);
+        }
+        assert_eq!(tc.maps.frag6_cache_wan.keys().count(), 2);
+    });
+
+    // 1b) Static pass (zero-prefix rule, !trans.replace) in both TC and XDP.
+    with_nat6(|tc, xdp| {
+        map_udp53(tc, "::100".parse().unwrap());
+        for (prog, verdict, id) in [
+            (&tc.progs.tc_nat_wan_ingress_v6, TC_ACT_OK, 0x2101),
+            (&xdp.progs.ingress_nat_v6, XDP_PASS, 0x2102),
+        ] {
+            let [first, later, _] = udp_fragments(REMOTE, WAN_CLIENT, id);
+            assert_eq!(run(prog, &first, verdict, 0), first);
+            assert!(
+                tc.maps
+                    .frag6_cache_wan
+                    .lookup(&frag6_key(REMOTE, WAN_CLIENT, id), MapFlags::ANY)
+                    .unwrap()
+                    .is_some(),
+                "authorized static-pass first fragment id={id:#x} must populate frag6_cache_wan"
+            );
+            assert_eq!(run(prog, &later, verdict, 0), later);
+        }
+        assert_eq!(tc.maps.frag6_cache_wan.keys().count(), 2);
+    });
+
+    // 2) Dynamic CT (LAN egress creates CT + frag6_cache_lan; matching WAN reply populates
+    //    frag6_cache_wan; spoofed third-party remote is dropped without polluting frag6_cache_wan).
+    for use_xdp in [false, true] {
+        with_nat6(|tc, xdp| {
+            let (egress, eg_ok, ingress, in_ok, in_drop) = if use_xdp {
+                (&xdp.progs.egress_nat_v6, XDP_PASS, &xdp.progs.ingress_nat_v6, XDP_PASS, XDP_DROP)
+            } else {
+                (
+                    &tc.progs.tc_nat_wan_egress_v6,
+                    TC_ACT_UNSPEC,
+                    &tc.progs.tc_nat_wan_ingress_v6,
+                    TC_ACT_OK,
+                    TC_ACT_SHOT,
+                )
+            };
+
+            let [lan_first, lan_later] =
+                icmpv6_echo_fragments(LAN_CLIENT, REMOTE, 0x3001, 0x7777, true);
+            let [wan_first, wan_later] =
+                icmpv6_echo_fragments(WAN_CLIENT, REMOTE, 0x3001, 0x7777, true);
+            assert_eq!(run(egress, &lan_first, eg_ok, 0), wan_first);
+            assert!(
+                tc.maps
+                    .frag6_cache_lan
+                    .lookup(&frag6_key(LAN_CLIENT, REMOTE, 0x3001), MapFlags::ANY)
+                    .unwrap()
+                    .is_some(),
+                "authorized LAN egress first fragment must populate frag6_cache_lan"
+            );
+            assert_eq!(run(egress, &lan_later, eg_ok, 0), wan_later);
+
+            // Spoofed public first fragment from ROUTER (no CT with ROUTER) must be dropped and not cached.
+            let [spoof_first, _] = icmpv6_echo_fragments(ROUTER, WAN_CLIENT, 0x3002, 0x8888, false);
+            run(ingress, &spoof_first, in_drop, 0);
+            assert_eq!(
+                tc.maps.frag6_cache_wan.keys().count(),
+                0,
+                "spoofed ingress fragment must not pollute frag6_cache_wan"
+            );
+
+            // Legitimate reply from REMOTE matching the established CT populates frag6_cache_wan.
+            let [reply_first, reply_later] =
+                icmpv6_echo_fragments(REMOTE, WAN_CLIENT, 0x3003, 0x7777, false);
+            let [exp_reply_first, exp_reply_later] =
+                icmpv6_echo_fragments(REMOTE, LAN_CLIENT, 0x3003, 0x7777, false);
+            assert_eq!(run(ingress, &reply_first, in_ok, 0), exp_reply_first);
+            assert!(
+                tc.maps
+                    .frag6_cache_wan
+                    .lookup(&frag6_key(REMOTE, WAN_CLIENT, 0x3003), MapFlags::ANY)
+                    .unwrap()
+                    .is_some(),
+                "established CT reply first fragment must populate frag6_cache_wan"
+            );
+            assert_eq!(run(ingress, &reply_later, in_ok, 0), exp_reply_later);
+            assert_eq!(tc.maps.frag6_cache_wan.keys().count(), 1);
+        });
+    }
 }

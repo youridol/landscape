@@ -1,5 +1,7 @@
 //! 上网行为管理（landscape-behavior）的公共领域类型。
 
+pub use landscape_behavior::audit::{AuditEvent, AuditEventKind};
+pub use landscape_behavior::audit_query::{AuditQueryParams, normalize_audit_query};
 pub use landscape_behavior::conflict::{
     AclL7Conflict, ConflictCandidate, conflict_ids, detect_acl_l7_conflicts, matchset_overlaps,
 };
@@ -7,8 +9,6 @@ pub use landscape_behavior::decision::PerFlowDecisionEntry;
 pub use landscape_behavior::decision_compile::{
     DecisionRule, EnforcementPoint, OnUnclassified, compile_decision_table,
 };
-pub use landscape_behavior::audit::{AuditEvent, AuditEventKind};
-pub use landscape_behavior::audit_query::{AuditQueryParams, normalize_audit_query};
 pub use landscape_behavior::learning::{
     LearnedFeature, LearnedFeatureStatus, ObservationAggregate, ObservationKey, ObservationWindow,
     learned_feature_fingerprint,
@@ -107,14 +107,14 @@ impl crate::database::repository::LandscapeDBStore<Uuid> for AclL7Rule {
 }
 
 impl crate::database::validator::ValidatableConfig for AclL7Rule {
-    fn validate(&self) -> Result<(), crate::service::ServiceConfigError> {
+    fn validate(&self) -> Result<(), crate::database::ServiceConfigError> {
         if self.name.trim().is_empty() {
-            return Err(crate::service::ServiceConfigError::InvalidConfig {
+            return Err(crate::database::ServiceConfigError::InvalidConfig {
                 reason: "acl_l7 rule name must not be empty".into(),
             });
         }
         if let Err(reason) = landscape_behavior::schedule::validate_schedule(&self.schedule) {
-            return Err(crate::service::ServiceConfigError::InvalidConfig { reason });
+            return Err(crate::database::ServiceConfigError::InvalidConfig { reason });
         }
         Ok(())
     }

@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
 use landscape_common::{
+    database::controller::{ConfigStoreController, ConfigStoreFlowController},
     database::error::DbError,
-    database::store::{Change, ConfigStore},
-    dns::rule::{DNSRuleConfig, DnsRuleError},
+    database::store::Change,
+    domain::dns::rule::{DNSRuleConfig, DnsRuleConfigError},
     event::dns::DnsEvent,
-    service::controller::{ConfigStoreController, ConfigStoreFlowController},
 };
 use landscape_database::{
     dns_rule::repository::DNSRuleRepository, provider::LandscapeDBServiceProvider,
@@ -13,36 +13,22 @@ use landscape_database::{
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::dns::upstream_service::DnsUpstreamService;
-
 #[derive(Clone)]
 pub struct DNSRuleService {
     store: DNSRuleRepository,
     dns_events_tx: mpsc::Sender<DnsEvent>,
-    dns_upstream_service: DnsUpstreamService,
 }
 
 impl DNSRuleService {
     pub async fn new(
-        store: LandscapeDBServiceProvider,
+        store_provider: LandscapeDBServiceProvider,
         dns_events_tx: mpsc::Sender<DnsEvent>,
-        dns_upstream_service: DnsUpstreamService,
     ) -> Result<Self, DbError> {
-        let store = store.dns_rule_store();
-        let dns_rule_service = Self { store, dns_events_tx, dns_upstream_service };
+        let store = store_provider.dns_rule_store();
+        let (rule, upstream) = landscape_common::domain::dns::gen_default_dns_rule_and_upstream();
+        store_provider.dns_seed_ops().seed_default_if_empty(rule, upstream).await?;
 
-        let rules = dns_rule_service.list().await?;
-
-        if rules.is_empty() {
-            let (rule, upstream) = landscape_common::dns::gen_default_dns_rule_and_upstream();
-            // Upstream first so a failure can never leave a rule referencing a
-            // missing upstream; an orphan upstream (write succeeded, rule
-            // failed) is harmless and converges on the next boot's re-seed.
-            dns_rule_service.dns_upstream_service.upsert_seed(upstream).await?;
-            dns_rule_service.store.upsert(rule).await?;
-        }
-
-        Ok(dns_rule_service)
+        Ok(Self { store, dns_events_tx })
     }
 
     pub async fn get_flow_hashmap(&self) -> Result<HashMap<u32, Vec<DNSRuleConfig>>, DbError> {
@@ -54,15 +40,6 @@ impl DNSRuleService {
         }
 
         Ok(groups)
-    }
-
-    pub async fn find_required(&self, id: Uuid) -> Result<DNSRuleConfig, DnsRuleError> {
-        self.find_by_id(id).await?.ok_or(DnsRuleError::NotFound(id))
-    }
-
-    pub async fn delete_required(&self, id: Uuid) -> Result<(), DnsRuleError> {
-        self.delete(id).await?.ok_or(DnsRuleError::NotFound(id))?;
-        Ok(())
     }
 }
 
@@ -81,16 +58,8 @@ impl ConfigStoreController for DNSRuleService {
         &self.store
     }
 
-    async fn checked_set(&self, config: DNSRuleConfig) -> Result<DNSRuleConfig, DbError> {
-        let change = self.store.checked_upsert_flow_rule(config).await?;
-        self.notify_changed(vec![change.clone()]).await;
-        Ok(change.new)
-    }
-
-    async fn checked_set_list(&self, configs: Vec<DNSRuleConfig>) -> Result<(), DbError> {
-        let changes = self.store.checked_upsert_flow_rules(configs).await?;
-        self.notify_changed(changes).await;
-        Ok(())
+    fn not_found(id: Self::Id) -> landscape_common::database::ServiceConfigError {
+        DnsRuleConfigError::NotFound(id).into()
     }
 
     async fn notify_changed(&self, changes: Vec<Change<Self::Config>>) {

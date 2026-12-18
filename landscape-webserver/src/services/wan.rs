@@ -2,13 +2,12 @@ use std::collections::HashMap;
 
 use axum::extract::{Path, State};
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
+use landscape_common::database::controller::ConfigStoreController;
+use landscape_common::domain::wan::route::RouteWanServiceConfig;
 use landscape_common::service::ServiceStatus;
-use landscape_common::service::controller::{ConfigStoreController, ConfigStoreServiceController};
-use landscape_common::wan_service::wan_route::RouteWanServiceConfig;
+use landscape_common::service::controller::ConfigStoreServiceController;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
-
-use landscape_common::service::ServiceConfigError;
 
 use crate::LandscapeApp;
 use crate::api::JsonBody;
@@ -47,11 +46,7 @@ async fn get_route_wan_config(
     State(state): State<LandscapeApp>,
     Path(iface_name): Path<String>,
 ) -> LandscapeApiResult<RouteWanServiceConfig> {
-    if let Some(iface_config) = state.managed.route_wan_service.find_by_id(iface_name).await? {
-        LandscapeApiResp::success(iface_config)
-    } else {
-        Err(ServiceConfigError::NotFound { service_name: "Route Wan" })?
-    }
+    LandscapeApiResp::success(state.managed.route_wan_service.find_or_err(iface_name).await?)
 }
 
 #[utoipa::path(

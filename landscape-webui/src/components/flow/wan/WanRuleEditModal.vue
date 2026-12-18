@@ -2,12 +2,13 @@
 import { computed } from "vue";
 import { ref } from "vue";
 import { useMessage } from "naive-ui";
-import { ChangeCatalog } from "@vicons/carbon";
+import { SwitchModeIcon } from "@/icons";
 
 import ConfigModal from "@/components/common/ConfigModal.vue";
+import QosClassSelect from "@/components/common/QosClassSelect.vue";
 import FlowMarkEdit from "@/components/flow/FlowMarkEdit.vue";
 import GeoRuleKeySelect from "@/components/geo/GeoRuleKeySelect.vue";
-import IpEdit from "@/components/IpEdit.vue";
+import IpEdit from "@/components/common/IpEdit.vue";
 import type {
   WanIPRuleSource,
   WanIpRuleConfig,
@@ -18,7 +19,7 @@ import {
   get_dst_ip_rules_rule,
   push_dst_ip_rules_rule,
   update_dst_ip_rules_rule,
-} from "@/api/dst_ip_rule";
+} from "@/api/flow/dst_ip_rule";
 import {
   copy_context_to_clipboard,
   read_context_from_clipboard,
@@ -167,6 +168,10 @@ async function append_import_rules() {
           </n-switch>
         </n-form-item-gi> -->
 
+        <n-form-item-gi :span="5" :label="t('flow.wan_rule_edit.qos')">
+          <QosClassSelect v-model:qos="rule.qos" style="max-width: 320px" />
+        </n-form-item-gi>
+
         <n-form-item-gi
           :span="5"
           :label="t('flow.wan_rule_edit.egress_select')"
@@ -219,7 +224,7 @@ async function append_import_rules() {
             <n-flex style="flex: 1" :wrap="false">
               <n-button @click="changeCurrentRuleType(value, index)">
                 <n-icon>
-                  <ChangeCatalog />
+                  <SwitchModeIcon />
                 </n-icon>
               </n-button>
               <GeoRuleKeySelect

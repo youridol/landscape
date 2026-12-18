@@ -3,6 +3,8 @@ use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use arc_swap::ArcSwap;
 
+#[cfg(feature = "container")]
+use landscape::container::LandscapeContainerService;
 use landscape::{
     cert::{account_service::CertAccountService, order_service::CertService},
     config_service::enrolled_device_service::EnrolledDeviceService,
@@ -20,8 +22,9 @@ use landscape::{
     geo::{ip_service::GeoIpService, site_service::GeoSiteService},
     lan_service::lan_dhcp4_service::DHCPv4ServerManagerService,
     lan_service::lan_ipv6_service::LanIPv6ManagerService,
-    lan_service::lan_route_service::RouteLanServiceManagerService,
+    lan_service::lan_network_service::LanNetworkService,
     metric::MetricService,
+    netlink::NetlinkClient,
     sys_service::route::IpRouteService,
     sys_service::{
         config_service::LandscapeConfigService, dns_service::LandscapeDnsService,
@@ -31,14 +34,15 @@ use landscape::{
     wan_link_service::probe::IcmpV4Probe,
     wan_service::generate_wan_iid,
     wan_service::wan_route_service::RouteWanServiceManagerService,
+    wan_shaper::{TcShaperDataplane, WanShaperService, XdpShaperDataplane},
     wifi::WifiServiceManagerService,
 };
 
 use landscape_common::{
-    args::LAND_ARGS,
+    cli::web::LAND_ARGS,
     database::{error::DbError, store::ConfigStore},
     event::hub::EventHub,
-    sys_config::{AuthRuntimeConfig, RuntimeConfig},
+    system::config::{AuthRuntimeConfig, RuntimeConfig},
 };
 use landscape_core::lan_device::LanDeviceDirectory;
 use landscape_core::pd_prefix::IAPrefixMap;
@@ -114,12 +118,7 @@ pub(crate) async fn build_app(
 
     let dns_rule_service = startup_phase!(
         "dns_rule_service.new",
-        DNSRuleService::new(
-            db_store_provider.clone(),
-            dns_service_tx.clone(),
-            dns_upstream_service.clone(),
-        )
-        .await?
+        DNSRuleService::new(db_store_provider.clone(), dns_service_tx.clone()).await?
     );
 
     let route_service =
@@ -229,6 +228,25 @@ pub(crate) async fn build_app(
         DnsProviderProfileService::new(db_store_provider.clone()).await;
     let prefix_map = IAPrefixMap::new();
 
+    // Subscribe before changing links. Create the SVIs before starting LAN consumers.
+    let lan_events = event_handle.subscribe_iface();
+    let iface_config_service = IfaceManagerService::new(db_store_provider.clone());
+    let lan_network_service = LanNetworkService::new(&db_store_provider);
+    let bridge_mac = landscape::lan_service::lan_network_service::bridge_mac(&home_path)
+        .map_err(|e| StartupError::Config(format!("LAN bridge MAC: {e:#}")))?;
+    let initial = startup_phase!(
+        "lan_network.initialize",
+        lan_network_service
+            .initialize(bridge_mac)
+            .await
+            .map_err(|e| StartupError::Config(format!("LAN topology: {e:#}")))?
+    );
+    // Publish SVI scopes before any lease or neighbour producer starts.
+    if let Some(update) = initial.as_ref() {
+        ebpf_rt
+            .set_vmac_topology(update.state.vmac_topology())
+            .map_err(|e| StartupError::Config(format!("LAN neighbour topology: {e}")))?;
+    }
     let dao_event_source = match Ip6DaoEventSource::spawn(ebpf_paths.clone()) {
         Ok(source) => {
             tracing::info!("ip6_dao_event ringbuf consumer started");
@@ -241,7 +259,6 @@ pub(crate) async fn build_app(
     };
     let lan_ipv6_service = LanIPv6ManagerService::new(
         db_store_provider.clone(),
-        event_handle.subscribe_iface(),
         event_handle.subscribe_device(),
         event_handle.subscribe_ipv6_prefix(),
         route_service.clone(),
@@ -300,13 +317,26 @@ pub(crate) async fn build_app(
     let enrolled_device_service =
         EnrolledDeviceService::new(db_store_provider.clone(), device_sender).await;
 
-    let route_lan_service = RouteLanServiceManagerService::new(
+    // WAN egress shaper: arm conservative fail-safe TC handoff and pre-publish
+    // desired `shaped_chains` BEFORE attaching LAN XDP programs so neither
+    // configured shaped chains nor residual kernel trees from a prior crash can
+    // bypass TC before the initial `reconcile_once()` succeeds.
+    let netlink_client = NetlinkClient::new();
+    let wan_shaper_service = WanShaperService::new(
         db_store_provider.clone(),
-        route_service.clone(),
-        event_handle.subscribe_iface(),
-        ebpf_rt.clone().lan_route(),
-    )
-    .await?;
+        Arc::new(XdpShaperDataplane::new(
+            TcShaperDataplane::with_netlink(netlink_client),
+            ebpf_rt.backbone().shaped_chains.clone(),
+        )),
+    );
+    for (iface, error) in wan_shaper_service.preseed_shaped().await {
+        tracing::warn!(
+            iface = %iface,
+            error = %error,
+            "wan shaper preseed failed; fail-safe TC handoff remains armed until reconcile recovers"
+        );
+    }
+
     let route_wan_service = RouteWanServiceManagerService::new(
         db_store_provider.clone(),
         event_handle.subscribe_iface(),
@@ -315,7 +345,8 @@ pub(crate) async fn build_app(
     .await?;
 
     // WAN link service: replaces the former per-iface WAN service managers
-    // (ipconfig / nat / mss clamp / firewall / ipv6-pd / pppd).
+    // (ipconfig / nat / mss clamp / firewall / ipv6-pd / pppd). It owns a shaper
+    // handle so link writes/deletes reapply the tc tree immediately.
     let wan_link_service = WanLinkServiceManagerService::new(
         db_store_provider.clone(),
         event_handle.subscribe_iface(),
@@ -325,12 +356,16 @@ pub(crate) async fn build_app(
         prefix_map.clone(),
         ipv6_prefix_sender.clone(),
         shared_wan_iid,
+        wan_shaper_service.clone(),
     )
     .await;
 
-    let wifi_service = WifiServiceManagerService::new(db_store_provider.clone()).await?;
+    // A device can appear after boot (notably the pppX interface of a pppd
+    // link); `tc` cannot install a qdisc on a missing device, so reapply on
+    // every iface-up event under a managed observer that drains cleanly on shutdown.
+    wan_shaper_service.start_iface_observer(event_handle.subscribe_iface()).await;
 
-    let iface_config_service = IfaceManagerService::new(db_store_provider.clone()).await;
+    let wifi_service = WifiServiceManagerService::new(db_store_provider.clone()).await?;
 
     let dhcp_v4_server_service = DHCPv4ServerManagerService::new(
         route_service.clone(),
@@ -338,13 +373,25 @@ pub(crate) async fn build_app(
         cert_service.api_tls_resolver(),
         dns_service.advertised_doh(),
         lan_domain_state,
-        event_handle.subscribe_iface(),
         ipv4_assign_sender,
         lan_discovery_sender,
         event_handle.subscribe_device(),
         ebpf_rt.clone().mac_binding(),
     )
     .await;
+
+    // Start member forwarding after the SVI services have begun publishing routes.
+    let lan_lifecycle = Arc::new(
+        crate::app::lan_lifecycle::LanLifecycle::new(
+            ebpf_rt.clone(),
+            bridge_mac,
+            lan_network_service.list().await?,
+            lan_network_service.static_routes().await?,
+            route_service.clone(),
+            initial,
+        )
+        .await,
+    );
 
     let docker_service = LandscapeDockerService::new(home_path.clone(), route_service.clone());
 
@@ -353,13 +400,27 @@ pub(crate) async fn build_app(
         docker_service.start_to_listen_event().await
     );
 
+    #[cfg(feature = "container")]
+    let container_service = LandscapeContainerService::new(
+        home_path.clone(),
+        db_store_provider.container_store(),
+        db_store_provider.container_network_store(),
+    )
+    .map_err(|e| StartupError::Config(format!("failed to initialize container service: {e}")))?;
+
+    #[cfg(feature = "container")]
+    container_service.start_reconciler();
+
     let auth_share = config_service.shared_auth();
     let app = LandscapeApp {
         home_path,
         ebpf_paths: ebpf_paths.clone(),
+        route_cache: ebpf_rt.route_cache().clone(),
         route_service,
         lan_device_directory,
         docker_service,
+        #[cfg(feature = "container")]
+        container_service,
         ebpf_service,
         system: SystemServices::new(config_service, dns_service, time_service, metric_service),
         managed: ManagedServices {
@@ -375,10 +436,12 @@ pub(crate) async fn build_app(
             geo_ip_service,
             firewall_blacklist_service,
             dhcp_v4_server_service,
-            route_lan_service,
+            lan_network_service,
+            lan_lifecycle,
             route_wan_service,
             iface_config_service,
             wan_link_service,
+            wan_shaper_service,
             lan_ipv6_service,
             static_nat4_mapping_service,
             static_nat6_mapping_service,
@@ -391,5 +454,6 @@ pub(crate) async fn build_app(
         },
     };
 
+    app.start_lan_observer(lan_events).await;
     Ok(BootstrappedApp { app, auth: auth_share, ebpf_paths })
 }

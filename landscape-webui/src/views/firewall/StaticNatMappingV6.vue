@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { get_static_nat_mappings_v6 } from "@/api/static_nat_mapping";
+import { get_static_nat_mappings_v6 } from "@/api/firewall/static_nat_mapping";
 import type { StaticNatMappingV6ConfigView as StaticNatMappingV6Config } from "@landscape-router/types/api/schemas";
 import { ref, onMounted } from "vue";
 import { useI18n } from "vue-i18n";
@@ -18,14 +18,14 @@ onMounted(async () => {
 const show_edit_modal = ref(false);
 </script>
 <template>
-  <n-flex vertical style="flex: 1">
+  <div class="page-stack">
     <n-flex>
       <n-button @click="show_edit_modal = true">{{
         t("common.create")
       }}</n-button>
     </n-flex>
     <n-flex>
-      <n-grid x-gap="12" y-gap="10" cols="1 600:2 1200:3 1600:3">
+      <n-grid x-gap="12" y-gap="12" cols="1 600:2 1200:3 1600:3">
         <n-grid-item v-for="rule in mapping_rules" :key="rule.id">
           <StaticMappingV6Card @refresh="refresh_rules()" :rule="rule">
           </StaticMappingV6Card>
@@ -35,5 +35,5 @@ const show_edit_modal = ref(false);
 
     <MappingEditV6Modal @refresh="refresh_rules" v-model:show="show_edit_modal">
     </MappingEditV6Modal>
-  </n-flex>
+  </div>
 </template>

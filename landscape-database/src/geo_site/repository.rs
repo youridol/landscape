@@ -1,6 +1,6 @@
 use landscape_common::{
-    config_service::geo::{GeoSiteSource, GeoSiteSourceConfig, normalize_adguard_key},
     database::{error::DbError, store::ConfigStore},
+    domain::geo::{GeoSiteSource, GeoSiteSourceConfig, normalize_adguard_key},
     utils::time::{MILL_A_DAY, get_f64_timestamp},
 };
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
@@ -27,8 +27,10 @@ impl GeoSiteConfigRepository {
             .filter(Column::Name.contains(name.unwrap_or("".to_string())))
             .order_by_desc(Column::UpdateAt)
             .all(&self.db)
-            .await?;
-        Ok(result.into_iter().map(From::from).collect())
+            .await
+            .map_err(DbError::database)?;
+        use crate::repository::TryFromModel;
+        result.into_iter().map(GeoSiteSourceConfig::try_from_model).collect()
     }
 
     /// Task-only schedule write-back; UPDATE-only, `Ok(false)` when the row
@@ -68,8 +70,8 @@ crate::impl_trivial_validator!(GeoSiteConfigRepository, GeoSiteSourceConfig);
 #[cfg(test)]
 mod tests {
     use landscape_common::{
-        config_service::geo::{GeoSiteSource, GeoSiteSourceConfig},
         database::store::ConfigStore,
+        domain::geo::{GeoSiteSource, GeoSiteSourceConfig},
     };
     use sea_orm::prelude::Uuid;
 

@@ -1,10 +1,10 @@
 use arc_swap::ArcSwap;
 use landscape_common::LANDSCAPE_DEFAULE_DHCP_V4_SERVER_PORT;
-use landscape_common::net_proto::udp::dhcp::DhcpV4Message;
-use landscape_common::service::{ServiceHandle, ServiceStatus};
-use landscape_common::wan_link::{
+use landscape_common::domain::wan::link::{
     LinkStateHandle, SessionIface, V4Runtime, WanV4Lease, swap_if_changed,
 };
+use landscape_common::net_proto::udp::dhcp::DhcpV4Message;
+use landscape_common::service::{ServiceHandle, ServiceStatus};
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -72,8 +72,10 @@ pub(crate) async fn run(
     service_status: ServiceHandle,
 ) {
     let io = AdaptiveDhcpV4Socket::new(
-        &config.iface_name,
+        services.chain_dataplane.ctrl_hub().clone(),
         config.ifindex,
+        services.chain_dataplane.vlan(),
+        config.chain_id,
         config.mac_addr.octets(),
         config.client_port,
         LANDSCAPE_DEFAULE_DHCP_V4_SERVER_PORT,

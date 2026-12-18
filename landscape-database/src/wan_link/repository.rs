@@ -1,18 +1,19 @@
 use std::collections::HashMap;
-use std::time::Duration;
 
 use landscape_common::database::error::DbError;
-use landscape_common::database::store::{Change, ConfigStore};
-use landscape_common::database::validator::StoreValidator;
-use landscape_common::service::ServiceConfigError;
-use landscape_common::wan_link::{RuntimeWanLinkConfig, WanLinkConfig, WanLinkKind};
-use sea_orm::{DatabaseConnection, EntityTrait, TransactionTrait};
+use landscape_common::domain::static_nat::config4::StaticNatMappingV4Config;
+use landscape_common::domain::static_nat::error::StaticNatConfigError;
+use landscape_common::domain::wan::link::{
+    RuntimeWanLinkConfig, WanLinkConfig, WanLinkConfigError, WanLinkKind,
+};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait};
 
 use super::entity::{WanLinkConfigActiveModel, WanLinkConfigEntity, WanLinkConfigModel};
 use crate::DBId;
-
-/// Retries for a concurrent first-insert losing the `link_chain_id` race.
-const CHAIN_ID_ALLOC_RETRIES: u32 = 8;
+use crate::iface::entity::NetIfaceConfigEntity;
+use crate::repository::TryFromModel;
+use crate::static_nat_mapping_v4::entity::StaticNatMappingV4ConfigEntity;
+use crate::validator::{RepoValidator, reject};
 
 #[derive(Clone)]
 pub struct WanLinkRepository {
@@ -23,162 +24,45 @@ impl WanLinkRepository {
     pub fn new(db: DatabaseConnection) -> Self {
         Self { db }
     }
-
-    async fn check_failover_health_transaction(
-        &self,
-        txn: &sea_orm::DatabaseTransaction,
-        configs: &[WanLinkConfig],
-    ) -> Result<(), crate::writer::UpsertErr> {
-        use crate::{flow_rule::entity::FlowConfigEntity, writer::UpsertErr};
-        use landscape_common::flow::{FlowTarget, config::FlowConfig};
-        let flows: Vec<_> =
-            FlowConfigEntity::find().all(txn).await?.into_iter().map(FlowConfig::from).collect();
-        for config in configs {
-            if flows.iter().any(|flow| flow.enable && flow.failover.requires_health_checks() && flow.flow_targets.iter().any(|entry| matches!(entry.target, FlowTarget::Interface { link_id, .. } if link_id == config.id))) {
-                config.validate_failover_health().map_err(|error| UpsertErr::Database(DbError::Validation(error)))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Administrative disabling preserves references. Deleting a WAN does not:
-    /// require callers to move dependent flows and DNS groups first.
-    pub async fn delete_unreferenced(&self, id: DBId) -> Result<Option<WanLinkConfig>, DbError> {
-        use crate::{
-            dns_rule::entity::DNSRuleConfigEntity, dns_upstream::entity::DnsUpstreamConfigEntity,
-            flow_rule::entity::FlowConfigEntity, writer::UpsertErr,
-        };
-        use landscape_common::{
-            dns::{config::DnsUpstreamConfig, rule::DNSRuleConfig},
-            flow::{FlowTarget, config::FlowConfig},
-        };
-        crate::writer::txn_retry_loop!(self, |txn| async move {
-            let Some(link) = WanLinkConfigEntity::find_by_id(id).one(txn).await? else {
-                return Ok::<_, UpsertErr>(None);
-            };
-            let mut references = Vec::new();
-            for flow in FlowConfigEntity::find().all(txn).await?.into_iter().map(FlowConfig::from) {
-                if flow.flow_targets.iter().any(|entry| matches!(entry.target, FlowTarget::Interface { link_id, .. } if link_id == id)) {
-                    references.push(format!("分流 {} “{}”", flow.flow_id, flow.name));
-                }
-            }
-            for rule in
-                DNSRuleConfigEntity::find().all(txn).await?.into_iter().map(DNSRuleConfig::from)
-            {
-                if rule.wan_upstreams.iter().any(|mapping| mapping.link_id == id) {
-                    references.push(format!(
-                        "分流 {} 的 DNS 规则“{}” ({})",
-                        rule.flow_id, rule.name, rule.id
-                    ));
-                }
-            }
-            for upstream in DnsUpstreamConfigEntity::find()
-                .all(txn)
-                .await?
-                .into_iter()
-                .map(DnsUpstreamConfig::from)
-            {
-                if upstream.bind_config.wan_servers.iter().any(|servers| servers.link_id == id) {
-                    references.push(format!(
-                        "DNS 上游“{}” ({})",
-                        upstream.name.as_deref().unwrap_or(&upstream.remark),
-                        upstream.id
-                    ));
-                }
-            }
-            references.sort();
-            if !references.is_empty() {
-                return Err(UpsertErr::Database(DbError::Validation(
-                    ServiceConfigError::WanLinkInUse { references: references.join("、") },
-                )));
-            }
-            WanLinkConfigEntity::delete_by_id(id).exec(txn).await?;
-            Ok(Some(link.into()))
-        })
-    }
-
-    /// Maps every stored link's uuid to its net iface name (see
-    /// [`WanLinkConfig::section_iface_name`]); callers resolve references
-    /// strictly through [`resolve_wan_link_name`].
-    pub async fn net_iface_map(&self) -> Result<HashMap<DBId, String>, DbError> {
-        Ok(self
-            .list()
-            .await?
-            .into_iter()
-            .map(|link| (link.id, link.section_iface_name().to_string()))
-            .collect())
-    }
-
-    /// Keeps `link_chain_id` stable across updates and allocates a free slot
-    /// on insert, retrying on a concurrent-allocation unique-index clash.
-    pub async fn upsert_preserving_chain_id(
-        &self,
-        mut config: WanLinkConfig,
-    ) -> Result<Change<WanLinkConfig>, DbError> {
-        match self.find_by_id(config.id).await? {
-            Some(existing) => {
-                config.link_chain_id = existing.link_chain_id;
-                self.checked_upsert(config).await
-            }
-            None => {
-                config.link_chain_id = 0;
-                retry_on_chain_id_conflict(|| self.checked_upsert(config.clone())).await
-            }
-        }
-    }
 }
 
-async fn retry_on_chain_id_conflict<T, F, Fut>(mut attempt: F) -> Result<T, DbError>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, DbError>>,
-{
-    let mut retries = 0;
-    loop {
-        match attempt().await {
-            Ok(value) => return Ok(value),
-            Err(err) if retries < CHAIN_ID_ALLOC_RETRIES && is_link_chain_id_conflict(&err) => {
-                retries += 1;
-                tokio::time::sleep(Duration::from_millis(5 * u64::from(retries))).await;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-/// True only for the `wan_links.link_chain_id` unique-index violation.
-fn is_link_chain_id_conflict(err: &DbError) -> bool {
-    let DbError::Database(db_err) = err else {
-        return false;
-    };
-    let message = match db_err {
-        sea_orm::DbErr::Exec(error) | sea_orm::DbErr::Query(error) => error.to_string(),
-        _ => return false,
-    };
-    message.contains("wan_links.link_chain_id") || message.contains("idx_wan_links_link_chain_id")
+/// Maps every stored link's uuid to its net iface name (see
+/// [`WanLinkConfig::section_iface_name`]); callers resolve references
+/// strictly through [`resolve_wan_link_name`].
+pub(crate) async fn net_iface_map<C: ConnectionTrait>(
+    db: &C,
+) -> Result<HashMap<DBId, String>, DbError> {
+    let links: Vec<WanLinkConfig> = WanLinkConfigEntity::find()
+        .all(db)
+        .await
+        .map_err(DbError::database)?
+        .into_iter()
+        .map(WanLinkConfig::try_from_model)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(links.into_iter().map(|link| (link.id, link.section_iface_name().to_string())).collect())
 }
 
 /// Strict wan-link reference resolution: the link must exist, otherwise
-/// [`ServiceConfigError::InvalidConfig`] (healing already happened in the
+/// [`WanLinkConfigError::UnknownReference`] (healing already happened in the
 /// migration). Returns the net iface name to mirror back.
 pub(crate) fn resolve_wan_link_name<'a>(
     map: &'a HashMap<DBId, String>,
     link_id: DBId,
-    ref_desc: &str,
-) -> Result<&'a str, ServiceConfigError> {
-    map.get(&link_id).map(String::as_str).ok_or_else(|| ServiceConfigError::InvalidConfig {
-        reason: format!("{ref_desc} references unknown wan link {link_id}"),
-    })
+    _ref_desc: &str,
+) -> Result<&'a str, DbError> {
+    map.get(&link_id)
+        .map(String::as_str)
+        .ok_or_else(|| reject(WanLinkConfigError::UnknownReference { link_id }))
 }
 
 /// Optional-binding variant for the static NAT mappings: resolves
 /// `wan_link_id` and dual-writes the `wan_iface_name` mirror;
 /// `None` = unbound and clears the mirror.
-pub(crate) async fn resolve_wan_link_binding(
-    db: sea_orm::DatabaseConnection,
+pub(crate) async fn resolve_wan_link_binding<C: ConnectionTrait>(
+    db: &C,
     wan_link_id: &mut Option<DBId>,
     wan_iface_name: &mut Option<String>,
-) -> Result<(), ServiceConfigError> {
+) -> Result<(), DbError> {
     match *wan_link_id {
         None => {
             if wan_iface_name.is_some() {
@@ -187,10 +71,7 @@ pub(crate) async fn resolve_wan_link_binding(
             Ok(())
         }
         Some(link_id) => {
-            let links = WanLinkRepository::new(db)
-                .net_iface_map()
-                .await
-                .map_err(ServiceConfigError::internal)?;
+            let links = net_iface_map(db).await?;
             let iface = resolve_wan_link_name(&links, link_id, "static NAT mapping WAN binding")?;
             if wan_iface_name.as_deref() != Some(iface) {
                 *wan_iface_name = Some(iface.to_string());
@@ -206,79 +87,84 @@ crate::impl_repository!(
     WanLinkConfigEntity,
     WanLinkConfigActiveModel,
     WanLinkConfig,
-    DBId,
-    transactional_check = check_failover_health_transaction
+    DBId
 );
 
-fn is_ethernet_class(kind: &WanLinkKind) -> bool {
-    !matches!(kind, WanLinkKind::Pppd { .. })
+fn check_carrier_pair(a: &WanLinkConfig, b: &WanLinkConfig) -> Result<(), DbError> {
+    use WanLinkKind::{Ethernet, Pppd, PppoeNative};
+
+    if a.attach_iface_name != b.attach_iface_name {
+        return Ok(());
+    }
+    match (&a.kind, &b.kind) {
+        (Pppd { .. }, PppoeNative { .. }) | (PppoeNative { .. }, Pppd { .. }) => {
+            Err(reject(WanLinkConfigError::PppoeModeConflict {
+                iface_name: a.attach_iface_name.clone(),
+            }))
+        }
+        // PPPD has its own Linux PPP device. Native PPPoE still needs exclusive
+        // use of the carrier, even across different VLANs.
+        (Pppd { .. }, _) | (_, Pppd { .. }) => Ok(()),
+        (Ethernet, Ethernet) if a.vlan.ingress_vids() != b.vlan.ingress_vids() => Ok(()),
+        _ => Err(reject(WanLinkConfigError::DuplicateEthernetLink {
+            iface_name: a.attach_iface_name.clone(),
+        })),
+    }
+}
+
+pub(crate) fn validate_carrier_bindings(links: &[WanLinkConfig]) -> Result<(), DbError> {
+    for (i, link) in links.iter().enumerate() {
+        for other in &links[..i] {
+            check_carrier_pair(link, other)?;
+        }
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
-impl StoreValidator<WanLinkConfig> for WanLinkRepository {
-    async fn check_zone(&self, config: &WanLinkConfig) -> Result<(), ServiceConfigError> {
-        crate::validator::ZoneChecker::new(self.db.clone()).check(config).await
+impl RepoValidator<WanLinkConfig> for WanLinkRepository {
+    async fn check_zone(
+        &self,
+        txn: &DatabaseTransaction,
+        config: &WanLinkConfig,
+    ) -> Result<(), DbError> {
+        crate::validator::check_zone(txn, config).await
     }
 
-    /// Cross-link rules (same-table old rows + the iface table). The
-    /// netlink-dependent checks (live attach iface / live ppp device) stay
-    /// in the webserver handler; see `validate_wan_link` there.
-    async fn validate_cross(&self, config: &mut WanLinkConfig) -> Result<(), ServiceConfigError> {
-        {
-            let flows = crate::flow_rule::repository::FlowConfigRepository::new(self.db.clone())
-                .list()
-                .await
-                .map_err(ServiceConfigError::internal)?;
-            let referenced_by = flows.iter().find(|flow| {
-                flow.enable && flow.failover.requires_health_checks() && flow.flow_targets.iter().any(|entry| {
-                    matches!(entry.target, landscape_common::flow::FlowTarget::Interface { link_id, .. } if link_id == config.id)
-                })
-            });
-            if let Some(flow) = referenced_by
-                && let Err(error) = config.validate_failover_health()
-            {
-                return Err(ServiceConfigError::InvalidConfig {
-                    reason: format!(
-                        "WAN is used by automatic failover flow {}: {}",
-                        flow.flow_id, error
-                    ),
-                });
+    /// Cross-link rules (same-table old rows + the iface table) and
+    /// `link_chain_id` normalization inside the write transaction.
+    async fn validate_cross(
+        &self,
+        txn: &DatabaseTransaction,
+        config: &mut WanLinkConfig,
+    ) -> Result<(), DbError> {
+        for vid in config.vlan.ingress_vids().into_iter().flatten() {
+            crate::lan_network::repository::check_lan_vid(txn, vid, None).await?;
+        }
+        let all_links: Vec<WanLinkConfig> = WanLinkConfigEntity::find()
+            .all(txn)
+            .await
+            .map_err(DbError::database)?
+            .into_iter()
+            .map(WanLinkConfig::try_from_model)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut existing_self: Option<WanLinkConfig> = None;
+        let mut others = Vec::with_capacity(all_links.len());
+        for link in all_links {
+            if link.id == config.id {
+                existing_self = Some(link);
+            } else {
+                others.push(link);
             }
         }
-        let others: Vec<WanLinkConfig> = self
-            .list()
-            .await
-            .map_err(ServiceConfigError::internal)?
-            .into_iter()
-            .filter(|link| link.id != config.id)
-            .collect();
+
+        // Preserve stored chain_id on update; reset to 0 on insert so
+        // `before_save` allocates a fresh slot (retrying via `txn_retry_loop!`
+        // on concurrent unique-index clash).
+        config.link_chain_id = existing_self.as_ref().map_or(0, |old| old.link_chain_id);
 
         for link in &others {
-            if link.attach_iface_name == config.attach_iface_name {
-                // At most one ethernet-class link (ethernet / pppoe_native) per
-                // attach iface; PPPD links may stack alongside.
-                if is_ethernet_class(&config.kind) && is_ethernet_class(&link.kind) {
-                    return Err(ServiceConfigError::InvalidConfig {
-                        reason: format!(
-                            "attach interface '{}' already has an ethernet-class WAN link",
-                            config.attach_iface_name
-                        ),
-                    });
-                }
-                // Native PPPoE and PPPD cannot share an attach iface (legacy rule).
-                if (matches!(config.kind, WanLinkKind::Pppd { .. })
-                    && matches!(link.kind, WanLinkKind::PppoeNative { .. }))
-                    || (matches!(config.kind, WanLinkKind::PppoeNative { .. })
-                        && matches!(link.kind, WanLinkKind::Pppd { .. }))
-                {
-                    return Err(ServiceConfigError::InvalidConfig {
-                        reason: format!(
-                            "interface '{}' already uses native PPPoE; disable it before enabling PPPD-based PPPoE",
-                            config.attach_iface_name
-                        ),
-                    });
-                }
-            }
+            check_carrier_pair(config, link)?;
 
             if let (
                 WanLinkKind::Pppd { ppp_iface_name, .. },
@@ -286,21 +172,18 @@ impl StoreValidator<WanLinkConfig> for WanLinkRepository {
             ) = (&config.kind, &link.kind)
                 && ppp_iface_name == existing
             {
-                return Err(ServiceConfigError::InvalidConfig {
-                    reason: format!("PPPoE interface name '{ppp_iface_name}' is already in use"),
-                });
+                return Err(reject(WanLinkConfigError::PppIfaceInUse {
+                    ppp_iface_name: ppp_iface_name.clone(),
+                }));
             }
 
             // The attach iface itself must not be another link's ppp device.
             if let WanLinkKind::Pppd { ppp_iface_name, .. } = &link.kind
                 && *ppp_iface_name == config.attach_iface_name
             {
-                return Err(ServiceConfigError::InvalidConfig {
-                    reason: format!(
-                        "attach interface '{}' cannot be an existing PPP interface",
-                        config.attach_iface_name
-                    ),
-                });
+                return Err(reject(WanLinkConfigError::AttachIfaceIsPppDevice {
+                    iface_name: config.attach_iface_name.clone(),
+                }));
             }
         }
 
@@ -308,28 +191,21 @@ impl StoreValidator<WanLinkConfig> for WanLinkRepository {
         // unchanged ppp_iface_name is skipped: the row belongs to the link's
         // own ppp device (the store keeps an iface config row for it).
         if let WanLinkKind::Pppd { ppp_iface_name, .. } = &config.kind {
-            let unchanged_name = self
-                .find_by_id(config.id)
-                .await
-                .map_err(ServiceConfigError::internal)?
-                .is_some_and(|old| {
-                    matches!(&old.kind, WanLinkKind::Pppd { ppp_iface_name: n, .. } if n == ppp_iface_name)
-                });
+            let unchanged_name = existing_self.as_ref().is_some_and(|old| {
+                matches!(&old.kind, WanLinkKind::Pppd { ppp_iface_name: n, .. } if n == ppp_iface_name)
+            });
             let existing_pppd = others.iter().any(|link| {
                 matches!(&link.kind, WanLinkKind::Pppd { ppp_iface_name: n, .. } if n == ppp_iface_name)
             });
-            let managed_iface_exists =
-                crate::iface::repository::NetIfaceRepository::new(self.db.clone())
-                    .find_by_id(ppp_iface_name.clone())
-                    .await
-                    .map_err(ServiceConfigError::internal)?
-                    .is_some();
+            let managed_iface_exists = NetIfaceConfigEntity::find_by_id(ppp_iface_name.clone())
+                .one(txn)
+                .await
+                .map_err(DbError::database)?
+                .is_some();
             if !existing_pppd && !unchanged_name && managed_iface_exists {
-                return Err(ServiceConfigError::InvalidConfig {
-                    reason: format!(
-                        "PPPoE interface '{ppp_iface_name}' conflicts with an existing interface"
-                    ),
-                });
+                return Err(reject(WanLinkConfigError::PppIfaceConflictsWithExisting {
+                    ppp_iface_name: ppp_iface_name.clone(),
+                }));
             }
         }
 
@@ -337,30 +213,30 @@ impl StoreValidator<WanLinkConfig> for WanLinkRepository {
         // enabled static mapping's wan_port.
         if config.nat.enable {
             let nat = RuntimeWanLinkConfig::from_config(config).nat;
-            let mappings =
-                crate::static_nat_mapping_v4::repository::StaticNatMappingV4Repository::new(
-                    self.db.clone(),
-                )
-                .list()
+            let mappings = StaticNatMappingV4ConfigEntity::find()
+                .all(txn)
                 .await
-                .map_err(ServiceConfigError::internal)?
+                .map_err(DbError::database)?
+                .into_iter()
+                .map(StaticNatMappingV4Config::try_from_model)
+                .collect::<Result<Vec<_>, _>>()?
                 .into_iter()
                 .filter(|mapping| mapping.enable)
                 .collect::<Vec<_>>();
             for (proto, range) in [(6u8, &nat.tcp_range), (17u8, &nat.udp_range)] {
-                let proto_name = if proto == 6 { "TCP" } else { "UDP" };
                 for mapping in &mappings {
                     if !mapping.l4_protocols.contains(&proto) {
                         continue;
                     }
                     for pair in &mapping.mapping_pair_ports {
                         if pair.wan_port >= range.start && pair.wan_port <= range.end {
-                            return Err(ServiceConfigError::InvalidConfig {
-                                reason: format!(
-                                    "static NAT mapping {} wan_port {} ({proto_name}) overlaps this link's dynamic {proto_name} range {}..={}",
-                                    mapping.id, pair.wan_port, range.start, range.end
-                                ),
-                            });
+                            return Err(reject(StaticNatConfigError::PortInDynamicRange {
+                                mapping_id: mapping.id,
+                                port: pair.wan_port,
+                                protocol: proto,
+                                start: range.start,
+                                end: range.end,
+                            }));
                         }
                     }
                 }
@@ -369,25 +245,40 @@ impl StoreValidator<WanLinkConfig> for WanLinkRepository {
 
         Ok(())
     }
+
+    async fn before_delete(
+        &self,
+        txn: &DatabaseTransaction,
+        old: &WanLinkConfig,
+    ) -> Result<(), DbError> {
+        if let WanLinkKind::Pppd { ppp_iface_name, .. } = &old.kind {
+            NetIfaceConfigEntity::delete_by_id(ppp_iface_name.clone())
+                .exec(txn)
+                .await
+                .map_err(DbError::database)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use landscape_common::config_service::iface::{
-        CreateDevType, IfaceZoneType, NetworkIfaceConfig, ServiceKind, WifiMode,
-    };
-    use landscape_common::config_service::static_nat::config::StaticMapPair;
-    use landscape_common::config_service::static_nat::config4::{
-        StaticNatMappingV4Config, StaticNatV4Target,
-    };
+    use landscape_common::database::ServiceConfigError;
     use landscape_common::database::error::DbError;
     use landscape_common::database::store::ConfigStore;
-    use landscape_common::service::ServiceConfigError;
-    use landscape_common::wan_link::{WanLinkConfig, WanLinkKind, WanLinkNatConfig};
+    use landscape_common::domain::iface::{
+        CreateDevType, IfaceZoneType, NetworkIfaceConfig, WifiMode,
+    };
+    use landscape_common::domain::static_nat::config::StaticMapPair;
+    use landscape_common::domain::static_nat::config4::{
+        StaticNatMappingV4Config, StaticNatV4Target,
+    };
+    use landscape_common::domain::wan::link::{
+        WanLinkConfig, WanLinkConfigError, WanLinkKind, WanLinkNatConfig,
+    };
     use sea_orm::prelude::Uuid;
     use sea_orm::{ConnectionTrait, Database, DbErr};
 
-    use super::is_link_chain_id_conflict;
     use crate::provider::LandscapeDBServiceProvider;
 
     fn iface(name: &str, zone: IfaceZoneType) -> NetworkIfaceConfig {
@@ -420,6 +311,7 @@ mod tests {
             attach_iface_name: attach.to_string(),
             link_chain_id: 0,
             kind,
+            vlan: Default::default(),
             v4: Default::default(),
             pd: Default::default(),
             nat: Default::default(),
@@ -498,22 +390,46 @@ mod tests {
         assert!(result.is_ok(), "PPPD may stack alongside an ethernet-class link");
     }
 
-    #[tokio::test]
-    async fn pppd_and_native_pppoe_on_same_iface_rejected() {
-        let provider = setup().await;
-        let repo = provider.wan_link_store();
-        let native = WanLinkKind::PppoeNative {
+    fn native_pppoe() -> WanLinkKind {
+        WanLinkKind::PppoeNative {
             username: "u".to_string(),
             password: "p".to_string(),
             requested_mru: 1480,
             ac_name: None,
             lcp_echo_interval: None,
             redial_backoff_base_secs: None,
-        };
-        repo.upsert(link(Uuid::new_v4(), "eth0", native)).await.unwrap();
+        }
+    }
 
-        let result = repo.checked_upsert(link(Uuid::new_v4(), "eth0", pppd("ppp0"))).await;
-        assert!(result.is_err(), "PPPD and native PPPoE cannot share an attach iface");
+    #[tokio::test]
+    async fn native_pppoe_still_requires_an_exclusive_carrier() {
+        use landscape_common::domain::wan::link::WanLinkVlanConfig::Single;
+        let provider = setup().await;
+        let repo = provider.wan_link_store();
+        let mut native = link(Uuid::new_v4(), "eth0", native_pppoe());
+        native.vlan = Single { vid: 41, pcp: 0 };
+        repo.checked_upsert(native).await.unwrap();
+        for kind in [WanLinkKind::Ethernet, native_pppoe()] {
+            let mut other = link(Uuid::new_v4(), "eth0", kind);
+            other.vlan = Single { vid: 42, pcp: 0 };
+            assert!(matches!(
+                repo.checked_upsert(other).await,
+                Err(DbError::Validation(ServiceConfigError::WanLink(
+                    WanLinkConfigError::DuplicateEthernetLink { .. }
+                )))
+            ));
+        }
+        for (iface, kind) in [("eth0", pppd("ppp0")), ("eth1", native_pppoe())] {
+            if iface == "eth1" {
+                repo.checked_upsert(link(Uuid::new_v4(), iface, pppd("ppp1"))).await.unwrap();
+            }
+            assert!(matches!(
+                repo.checked_upsert(link(Uuid::new_v4(), iface, kind)).await,
+                Err(DbError::Validation(ServiceConfigError::WanLink(
+                    WanLinkConfigError::PppoeModeConflict { .. }
+                )))
+            ));
+        }
     }
 
     #[tokio::test]
@@ -524,6 +440,109 @@ mod tests {
 
         let result = repo.checked_upsert(link(Uuid::new_v4(), "eth1", pppd("ppp0"))).await;
         assert!(result.is_err(), "ppp iface names must be unique across links");
+    }
+
+    #[tokio::test]
+    async fn lan_vid_cannot_overlap_either_wan_qinq_tag() {
+        use landscape_common::domain::lan::network::{
+            LanNetworkConfig, error::LanNetworkConfigError,
+        };
+        use landscape_common::domain::wan::link::WanLinkVlanConfig;
+
+        let provider = setup().await;
+        let networks = provider.lan_network_store();
+        let mut wan = link(Uuid::new_v4(), "eth0", WanLinkKind::Ethernet);
+        wan.vlan = WanLinkVlanConfig::QinQ {
+            outer_tpid: 0x88a8,
+            s_vid: 80,
+            c_vid: 90,
+            s_pcp: 0,
+            c_pcp: 0,
+        };
+        let mut wan = provider.wan_link_store().checked_upsert(wan).await.unwrap().new;
+        let network = |vid: u16| -> LanNetworkConfig {
+            serde_json::from_value(serde_json::json!({"mode":{"t":"vlan_filtering","vid":vid}}))
+                .unwrap()
+        };
+        for vid in [80, 90] {
+            assert!(matches!(
+                networks.checked_upsert(network(vid)).await,
+                Err(DbError::Validation(ServiceConfigError::LanNetwork(
+                    LanNetworkConfigError::VidInUse { .. }
+                )))
+            ));
+        }
+        networks.checked_upsert(network(100)).await.unwrap();
+        wan.vlan = WanLinkVlanConfig::Single { vid: 100, pcp: 0 };
+        assert!(matches!(
+            provider.wan_link_store().checked_upsert(wan).await,
+            Err(DbError::Validation(ServiceConfigError::LanNetwork(
+                LanNetworkConfigError::VidInUse { vid: 100, .. }
+            )))
+        ));
+    }
+
+    #[tokio::test]
+    async fn carrier_is_shared_only_across_distinct_ingress_tags() {
+        use landscape_common::domain::wan::link::WanLinkVlanConfig::{
+            None as Untagged, QinQ, Single,
+        };
+        let provider = setup().await;
+        let repo = provider.wan_link_store();
+        let tagged = |vlan| {
+            let mut config = link(Uuid::new_v4(), "eth0", WanLinkKind::Ethernet);
+            config.vlan = vlan;
+            config
+        };
+        let qinq = |s_vid, c_vid| QinQ {
+            outer_tpid: 0x88a8,
+            s_vid,
+            s_pcp: 0,
+            c_vid,
+            c_pcp: 0,
+        };
+        for vlan in [Untagged, Single { vid: 41, pcp: 0 }, Single { vid: 42, pcp: 0 }] {
+            repo.checked_upsert(tagged(vlan)).await.unwrap();
+        }
+        for vlan in [qinq(41, 42), qinq(41, 43), qinq(42, 41)] {
+            repo.checked_upsert(tagged(vlan)).await.unwrap();
+        }
+        for vlan in [
+            Single { vid: 41, pcp: 7 },
+            qinq(41, 42),
+            QinQ {
+                outer_tpid: 0x8100,
+                s_vid: 41,
+                s_pcp: 4,
+                c_vid: 42,
+                c_pcp: 3,
+            },
+        ] {
+            assert!(matches!(
+                repo.checked_upsert(tagged(vlan)).await,
+                Err(DbError::Validation(ServiceConfigError::WanLink(
+                    WanLinkConfigError::DuplicateEthernetLink { .. }
+                )))
+            ));
+        }
+        let saved = repo.list().await.unwrap();
+        let mut changed = saved.iter().find(|l| l.vlan == qinq(42, 41)).unwrap().clone();
+        changed.vlan = qinq(41, 42);
+        assert!(repo.checked_upsert(changed.clone()).await.is_err());
+        assert_eq!(repo.find_by_id(changed.id).await.unwrap().unwrap().vlan, qinq(42, 41));
+        changed.vlan = qinq(41, 44);
+        let updated = repo.checked_upsert(changed.clone()).await.unwrap().new;
+        assert_eq!(updated.link_chain_id, changed.link_chain_id);
+        assert_eq!(repo.list().await.unwrap().len(), 6);
+        let mut snapshot = landscape_common::domain::init::InitConfig {
+            ifaces: vec![iface("eth0", IfaceZoneType::Wan)],
+            wan_links: saved,
+            ..Default::default()
+        };
+        provider.truncate_and_fit_from(Some(snapshot.clone())).await.unwrap();
+        snapshot.wan_links.push(tagged(Single { vid: 42, pcp: 5 }));
+        assert!(provider.truncate_and_fit_from(Some(snapshot)).await.is_err());
+        assert_eq!(repo.list().await.unwrap().len(), 6);
     }
 
     #[tokio::test]
@@ -555,12 +574,14 @@ mod tests {
         assert!(
             matches!(
                 err,
-                DbError::Validation(ServiceConfigError::ZoneMismatch {
-                    service_name: ServiceKind::WanLink,
-                    ..
-                })
+                DbError::Validation(ServiceConfigError::Iface(
+                    landscape_common::domain::iface::IfaceConfigError::ZoneMismatch {
+                        service_name: landscape_common::domain::iface::zone::ServiceKind::WanLink,
+                        ..
+                    }
+                ))
             ),
-            "expected service.zone_mismatch, got {err:?}"
+            "expected iface.zone_mismatch, got {err:?}"
         );
     }
 
@@ -604,6 +625,8 @@ mod tests {
 
     #[tokio::test]
     async fn nat_link_rejected_when_range_covers_enabled_mapping() {
+        use landscape_common::domain::static_nat::error::StaticNatConfigError;
+
         let provider = setup().await;
         insert_enabled_mapping(&provider, 40000, 6).await;
 
@@ -611,11 +634,18 @@ mod tests {
             .wan_link_store()
             .checked_upsert(nat_link(Uuid::new_v4(), true, Some((32768, 65535)), None))
             .await;
-        let err = match result {
-            Err(DbError::Validation(err)) => err.to_string(),
-            other => panic!("expected validation error, got {other:?}"),
-        };
-        assert!(err.contains("static NAT mapping"), "{err}");
+        assert!(matches!(
+            result,
+            Err(DbError::Validation(ServiceConfigError::StaticNat(
+                StaticNatConfigError::PortInDynamicRange {
+                    port: 40000,
+                    protocol: 6,
+                    start: 32768,
+                    end: 65535,
+                    ..
+                }
+            )))
+        ));
     }
 
     #[tokio::test]
@@ -660,12 +690,12 @@ mod tests {
         let repo = provider.wan_link_store();
 
         let a = repo
-            .upsert_preserving_chain_id(link(Uuid::new_v4(), "eth0", WanLinkKind::Ethernet))
+            .checked_upsert(link(Uuid::new_v4(), "eth0", WanLinkKind::Ethernet))
             .await
             .unwrap()
             .new;
         let b = repo
-            .upsert_preserving_chain_id(link(Uuid::new_v4(), "eth1", WanLinkKind::Ethernet))
+            .checked_upsert(link(Uuid::new_v4(), "eth1", WanLinkKind::Ethernet))
             .await
             .unwrap()
             .new;
@@ -681,7 +711,7 @@ mod tests {
         let repo = provider.wan_link_store();
 
         let saved = repo
-            .upsert_preserving_chain_id(link(Uuid::new_v4(), "eth0", WanLinkKind::Ethernet))
+            .checked_upsert(link(Uuid::new_v4(), "eth0", WanLinkKind::Ethernet))
             .await
             .unwrap()
             .new;
@@ -690,7 +720,7 @@ mod tests {
 
         let mut update = saved;
         update.link_chain_id = 0;
-        let updated = repo.upsert_preserving_chain_id(update).await.unwrap().new;
+        let updated = repo.checked_upsert(update).await.unwrap().new;
         assert_eq!(updated.link_chain_id, original, "chain id is immutable after creation");
     }
 
@@ -707,8 +737,8 @@ mod tests {
         let repo_a = provider_a.wan_link_store();
         let repo_b = provider_b.wan_link_store();
         let (a, b) = tokio::join!(
-            repo_a.upsert_preserving_chain_id(link(Uuid::new_v4(), "eth0", WanLinkKind::Ethernet)),
-            repo_b.upsert_preserving_chain_id(link(Uuid::new_v4(), "eth1", WanLinkKind::Ethernet)),
+            repo_a.checked_upsert(link(Uuid::new_v4(), "eth0", WanLinkKind::Ethernet)),
+            repo_b.checked_upsert(link(Uuid::new_v4(), "eth1", WanLinkKind::Ethernet)),
         );
 
         let a = a.unwrap().new;
@@ -758,30 +788,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chain_id_unique_violation_is_recognized() {
+    async fn chain_id_unique_violation_is_retryable() {
         let db = conflict_db().await;
         insert_raw_link(&db, "00000000-0000-0000-0000-000000000001", 1).await.unwrap();
         let err = insert_raw_link(&db, "00000000-0000-0000-0000-000000000002", 1)
             .await
             .expect_err("duplicate link_chain_id must violate the unique index");
-        assert!(is_link_chain_id_conflict(&DbError::from(err)));
-    }
-
-    #[tokio::test]
-    async fn primary_key_violation_is_not_a_chain_id_conflict() {
-        let db = conflict_db().await;
-        insert_raw_link(&db, "00000000-0000-0000-0000-000000000001", 1).await.unwrap();
-        let err = insert_raw_link(&db, "00000000-0000-0000-0000-000000000001", 2)
-            .await
-            .expect_err("duplicate primary key must fail");
-        assert!(!is_link_chain_id_conflict(&DbError::from(err)));
+        assert!(crate::writer::is_retryable_db_error(&err));
     }
 
     #[test]
-    fn non_unique_errors_are_not_chain_id_conflicts() {
-        assert!(!is_link_chain_id_conflict(&DbError::Conflict));
-        assert!(!is_link_chain_id_conflict(&DbError::Database(DbErr::Custom(
+    fn custom_errors_are_not_retryable() {
+        assert!(!crate::writer::is_retryable_db_error(&DbErr::Custom(
             "some other failure".to_string()
-        ))));
+        )));
     }
 }

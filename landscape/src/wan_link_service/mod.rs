@@ -1,16 +1,12 @@
-mod application_probe;
 mod config_updates;
 mod firewall;
 mod gateway_arp;
 mod health_check;
 mod mss;
-mod multi_probe;
 mod nat4;
 mod nat6;
 mod pd;
 pub mod probe;
-#[cfg(test)]
-mod probe_netns_tests;
 mod v4;
 
 use std::collections::HashMap;
@@ -25,32 +21,36 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use landscape_common::concurrency::{spawn_task, spawn_task_with_resource, task_label};
+use landscape_common::database::controller::ConfigStoreController;
 use landscape_common::database::error::DbError;
-use landscape_common::database::store::ConfigStore;
+use landscape_common::database::store::{Change, ConfigStore};
+use landscape_common::domain::lan::ipv6::{PdPrefixContext, PdPrefixContextMap};
+use landscape_common::domain::wan::ipv6_pd::config::DEFAULT_EXPECTED_PD_LEN;
+use landscape_common::domain::wan::ipv6_pd::{IPV6PDPrefixStatus, LDIAPrefix};
+use landscape_common::domain::wan::link::{
+    LinkState, LinkStateHandle, RuntimeWanLinkConfig, SectionKind, SessionIface, SessionPhase,
+    SessionState, V4Runtime, WanHealthProbeConfig, WanLinkConfig, WanLinkKind,
+    WanLinkRuntimeStatusStore, WanLinkSectionsSnapshot, WanLinkSectionsStatus, WanLinkStatus,
+    WanLinkStatusHandle, WanLinkStatusStore, WanLinkV4Config, WanLinkV4Model, WanLinkVlanConfig,
+};
 use landscape_common::event::hub::iface::IfaceObserverAction;
 use landscape_common::event::hub::{IAPrefixEventSender, IfaceEventReader};
-use landscape_common::lan_service::lan_ipv6::{PdPrefixContext, PdPrefixContextMap};
 use landscape_common::service::{
     ServiceHandle, ServiceStatus,
-    controller::{ConfigStoreController, ConfigStoreServiceController},
+    controller::ConfigStoreServiceController,
     manager::{ServiceManager, ServiceStarterTrait},
 };
-use landscape_common::wan_link::{
-    LinkState, LinkStateHandle, RuntimeWanLinkConfig, SectionKind, SessionIface, SessionPhase,
-    SessionState, V4Runtime, WanLinkConfig, WanLinkRuntimeStatusStore, WanLinkSectionsSnapshot,
-    WanLinkSectionsStatus, WanLinkStatus, WanLinkStatusHandle, WanLinkStatusStore,
-};
-use landscape_common::wan_service::ipv6_pd::config::DEFAULT_EXPECTED_PD_LEN;
-use landscape_common::wan_service::ipv6_pd::{IPV6PDPrefixStatus, LDIAPrefix};
 use landscape_core::pd_prefix::IAPrefixMap;
 use landscape_database::provider::LandscapeDBServiceProvider;
 use landscape_database::static_nat_mapping_v4::repository::StaticNatMappingV4Repository;
 use landscape_database::wan_link::repository::WanLinkRepository;
+use landscape_ebpf::chain::wan_ctrl::VlanEncap;
 use landscape_ebpf::chain::wan_link::WanLinkDataplane;
 use landscape_ebpf::runtime::EbpfRuntime;
 
 use crate::get_iface_by_name;
 use crate::sys_service::route::IpRouteService;
+use crate::wan_shaper::WanShaperService;
 
 use self::config_updates::LinkConfigUpdates;
 use self::probe::WanHealthProbe;
@@ -159,6 +159,16 @@ impl WanLinkService {
     }
 }
 
+fn to_vlan_encap(vlan: WanLinkVlanConfig) -> VlanEncap {
+    match vlan {
+        WanLinkVlanConfig::None => VlanEncap::None,
+        WanLinkVlanConfig::Single { vid, pcp } => VlanEncap::Single { vid, pcp },
+        WanLinkVlanConfig::QinQ { outer_tpid, s_vid, s_pcp, c_vid, c_pcp } => {
+            VlanEncap::QinQ { outer_tpid, s_vid, s_pcp, c_vid, c_pcp }
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl ServiceStarterTrait for WanLinkService {
     type Config = WanLinkConfig;
@@ -188,11 +198,12 @@ impl ServiceStarterTrait for WanLinkService {
             None => (None, false),
         };
         let (link_state, state_rx) = LinkStateHandle::new(carrier);
-        let dataplane = match WanLinkDataplane::new(
+        let dataplane = match WanLinkDataplane::new_with_vlan(
             self.ebpf_rt.backbone().clone(),
             config.link_chain_id,
             dp_ifindex,
             dp_has_eth,
+            to_vlan_encap(config.vlan),
         ) {
             Ok(dp) => dp,
             Err(e) => {
@@ -231,8 +242,13 @@ impl ServiceStarterTrait for WanLinkService {
         link_status.spawn_task_with_resource(
             task_label::task::WAN_LINK_GATEWAY_ARP,
             &config.attach_iface_name,
-            gateway_arp::run(dataplane.clone(), link_status.stop_token()),
+            gateway_arp::run(dataplane.clone(), state_rx.clone(), link_status.stop_token()),
         );
+
+        let (initial_v4_default, initial_v6_default) = link_default_intents(&config);
+        self.route_service
+            .set_link_default_intent(config.id, initial_v4_default, initial_v6_default)
+            .await;
 
         {
             let status = link_status.clone();
@@ -244,6 +260,7 @@ impl ServiceStarterTrait for WanLinkService {
             let attach_iface = config.attach_iface_name.clone();
             let env_config = config.clone();
             let board = board.clone();
+            let route_service = self.route_service.clone();
             status.spawn_task_with_resource(
                 task_label::task::WAN_LINK_ENV,
                 attach_iface.clone(),
@@ -255,6 +272,7 @@ impl ServiceStarterTrait for WanLinkService {
                         env_cfg_rx,
                         reconfig_tx,
                         board,
+                        route_service,
                         env_config,
                     )
                     .await;
@@ -490,7 +508,7 @@ impl ServiceStarterTrait for WanLinkService {
             SectionKind::HealthCheck,
             task_label::task::WAN_LINK_HEALTH_CHECK,
             health_check_enabled,
-            |state| state.has_v4_lease() || state.has_v6_prefix(),
+            |state| state.has_v4_lease(),
             SectionScope::SessionAndLease,
             {
                 let probe = self.health_probe.clone();
@@ -503,11 +521,13 @@ impl ServiceStarterTrait for WanLinkService {
                     let link_state = link_state.clone();
                     let health_runtime = health_runtime.clone();
                     Box::pin(async move {
+                        let runtime = RuntimeWanLinkConfig::from_config(&cfg);
                         health_check::run(
-                            cfg.id,
+                            runtime.id,
+                            runtime.link_chain_id,
                             iface,
                             link_state,
-                            RuntimeWanLinkConfig::from_config(&cfg).health_check,
+                            runtime.health_check,
                             status,
                             probe,
                             route_service,
@@ -535,7 +555,7 @@ async fn record_dataplane_failure(
     statuses.insert(
         id,
         WanLinkStatus {
-            state: landscape_common::wan_link::WanLinkState::Failed,
+            state: landscape_common::domain::wan::link::WanLinkState::Failed,
             session: ServiceStatus::Failed,
             ..Default::default()
         },
@@ -544,9 +564,8 @@ async fn record_dataplane_failure(
 
 /// Health check needs something to probe: explicit targets or the gateway.
 fn health_check_enabled(cfg: &WanLinkConfig) -> bool {
-    let health = &cfg.health_check;
-    let (v4, v6) = health.probe_families();
-    health.enable && (health.ipv4_probe_enabled && v4 || health.ipv6_probe_enabled && v6)
+    let WanHealthProbeConfig::Icmp { targets, probe_gateway } = &cfg.health_check.probe;
+    cfg.health_check.enable && (!targets.is_empty() || *probe_gateway)
 }
 
 impl WanLinkService {
@@ -602,7 +621,33 @@ async fn refresh_carrier(link_state: &LinkStateHandle, attach_iface: &str) {
     }
 }
 
+fn v4_default_router(v4: &WanLinkV4Config, kind: &WanLinkKind) -> bool {
+    if !v4.enable {
+        return false;
+    }
+    match (kind, &v4.model) {
+        (WanLinkKind::Ethernet, WanLinkV4Model::Static { default_router, .. })
+        | (WanLinkKind::Ethernet, WanLinkV4Model::DhcpClient { default_router, .. })
+        | (
+            WanLinkKind::Pppd { .. } | WanLinkKind::PppoeNative { .. },
+            WanLinkV4Model::Ipcp { default_router },
+        ) => *default_router,
+        (WanLinkKind::Pppd { .. } | WanLinkKind::PppoeNative { .. }, _)
+        | (WanLinkKind::Ethernet, WanLinkV4Model::Nothing | WanLinkV4Model::Ipcp { .. }) => false,
+    }
+}
+
+fn link_default_intents(cfg: &WanLinkConfig) -> (bool, bool) {
+    if !cfg.active() {
+        return (false, false);
+    }
+    let v4_default = v4_default_router(&cfg.v4, &cfg.kind);
+    let v6_default = cfg.pd.enable && cfg.pd.default_router;
+    (v4_default, v6_default)
+}
+
 /// Maintains the link's carrier and broadcasts `SectionTag`s on config change.
+#[allow(clippy::too_many_arguments)]
 async fn run_environment(
     link_status: ServiceHandle,
     link_state: LinkStateHandle,
@@ -610,9 +655,11 @@ async fn run_environment(
     mut cfg_rx: watch::Receiver<WanLinkConfig>,
     reconfig_tx: broadcast::Sender<SectionTag>,
     board: WanLinkStatusHandle,
+    route_service: IpRouteService,
     initial_config: WanLinkConfig,
 ) {
     let stop = link_status.stop_token();
+    let link_id = initial_config.id;
     let mut applied = initial_config.clone();
     let mut attach_iface = initial_config.attach_iface_name.clone();
 
@@ -663,6 +710,9 @@ async fn run_environment(
                     board.set_active(new.active()).await;
                 }
 
+                let (v4_default, v6_default) = link_default_intents(&new);
+                route_service.set_link_default_intent(link_id, v4_default, v6_default).await;
+
                 for tag in config_change_tags(&applied, &new) {
                     let _ = reconfig_tx.send(tag);
                 }
@@ -670,6 +720,8 @@ async fn run_environment(
             }
         }
     }
+
+    route_service.clear_link_default_intent(link_id).await;
 }
 
 /// Section tags a config change requires.
@@ -681,6 +733,7 @@ fn config_change_tags(applied: &WanLinkConfig, new: &WanLinkConfig) -> Vec<Secti
     let mut tags = Vec::new();
 
     let v4_relevant = new.kind != applied.kind
+        || new.vlan != applied.vlan
         || new.attach_iface_name != applied.attach_iface_name
         || new.v4 != applied.v4
         || new.active() != applied.active();
@@ -841,7 +894,7 @@ async fn run_v4_supervisor(
         let rs = route_service.clone();
         let cd = chain_dataplane.clone();
         let vr = v4_runtime.clone();
-        let resource = iface.name.clone();
+        let resource = iface.iface_name.clone();
         let join = run.spawn_task_with_resource(
             task_label::task::WAN_LINK_V4_SUPERVISOR,
             resource,
@@ -1035,6 +1088,9 @@ pub struct WanLinkServiceManagerService {
     config_updates: Arc<LinkConfigUpdates>,
     status_store: WanLinkStatusStore,
     runtime_status_store: WanLinkRuntimeStatusStore,
+    // Reapplies the per-link tc tree after a WAN link is created, edited, or
+    // deleted (its chain id / egress iface / kind feed the shaper plan).
+    wan_shaper: WanShaperService,
 }
 
 #[async_trait::async_trait]
@@ -1045,6 +1101,18 @@ impl ConfigStoreController for WanLinkServiceManagerService {
 
     fn get_store(&self) -> &Self::Store {
         &self.store
+    }
+
+    fn not_found(id: Self::Id) -> landscape_common::database::ServiceConfigError {
+        landscape_common::domain::wan::link::WanLinkConfigError::NotFound(id).into()
+    }
+
+    async fn notify_changed(&self, _changes: Vec<Change<Self::Config>>) {
+        self.reconcile_shaper("wan link change").await;
+    }
+
+    async fn notify_deleted(&self, _old: Self::Config) {
+        self.reconcile_shaper("wan link delete").await;
     }
 }
 
@@ -1061,7 +1129,7 @@ impl ConfigStoreServiceController for WanLinkServiceManagerService {
         let service = self.clone();
         spawn_task_with_resource(task_label::task::WAN_LINK_CONFIG, config.id, async move {
             let _save = service.config_gate.read().await;
-            let change = service.get_store().upsert_preserving_chain_id(config).await?;
+            let change = service.get_store().checked_upsert(config).await?;
             service.notify_changed(vec![change.clone()]).await;
             service
                 .config_updates
@@ -1071,6 +1139,28 @@ impl ConfigStoreServiceController for WanLinkServiceManagerService {
         })
         .await
         .map_err(|err| DbError::Internal(err.to_string()))?
+    }
+
+    async fn apply_deleted(&self, old: Self::Config) -> Option<ServiceStatus> {
+        let service = self.clone();
+        let id = old.id;
+        match spawn_task_with_resource(task_label::task::WAN_LINK_CONFIG, id, async move {
+            let _delete = service.config_gate.write().await;
+            let status = service.get_service().stop_service(id.to_string()).await;
+            service.status_store.write().await.remove(&id);
+            service.runtime_status_store.remove(&id);
+            service.config_updates.remove(id);
+            service.notify_deleted(old).await;
+            status
+        })
+        .await
+        {
+            Ok(status) => status,
+            Err(err) => {
+                tracing::error!("failed to apply wan link deletion for {id}: {err}");
+                None
+            }
+        }
     }
 
     async fn delete_and_stop_service(
@@ -1104,6 +1194,7 @@ impl WanLinkServiceManagerService {
         prefix_map: IAPrefixMap,
         prefix_sender: IAPrefixEventSender,
         shared_wan_iid: Arc<u64>,
+        wan_shaper: WanShaperService,
     ) -> Self {
         let store = store_service.wan_link_store();
         let static_nat4_store = store_service.static_nat_mapping_v4_store();
@@ -1153,6 +1244,16 @@ impl WanLinkServiceManagerService {
             config_updates,
             status_store,
             runtime_status_store,
+            wan_shaper,
+        }
+    }
+
+    /// Reapply the tc shaper tree after the WAN link store changed. Best-effort:
+    /// failures are logged (a pppX device may not exist yet; the iface-up
+    /// observer retries once it appears).
+    async fn reconcile_shaper(&self, reason: &str) {
+        for (iface, error) in self.wan_shaper.reconcile_once().await {
+            tracing::warn!(iface = %iface, error = %error, reason, "wan shaper apply failed");
         }
     }
 

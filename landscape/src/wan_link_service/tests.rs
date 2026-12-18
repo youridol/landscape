@@ -6,15 +6,18 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use arc_swap::ArcSwap;
-use landscape_common::service::manager::{ServiceManager, ServiceStarterTrait};
-use landscape_common::service::{ServiceHandle, ServiceStatus};
-use landscape_common::wan_link::{
+use landscape_common::domain::wan::link::{
     HealthCheckRuntime, LinkStateHandle, SectionKind, SessionIface, WanLinkConfig, WanLinkKind,
     WanLinkStatusHandle, WanV4Lease,
 };
+use landscape_common::service::manager::{ServiceManager, ServiceStarterTrait};
+use landscape_common::service::{ServiceHandle, ServiceStatus};
 
 use super::config_updates::LinkConfigUpdates;
-use super::{SectionRunner, SectionScope, SectionTag, config_change_tags, run_dependent_section};
+use super::{
+    SectionRunner, SectionScope, SectionTag, config_change_tags, link_default_intents,
+    run_dependent_section,
+};
 
 fn link_config(nat_enable: bool) -> WanLinkConfig {
     serde_json::from_value(serde_json::json!({
@@ -218,7 +221,7 @@ async fn saves_during_failed_setup_start_the_latest_config() {
 
 #[tokio::test]
 async fn failed_dataplane_replaces_both_wan_status_views() {
-    use landscape_common::wan_link::{
+    use landscape_common::domain::wan::link::{
         WanLinkRuntimeStatusStore, WanLinkState, WanLinkStatus, WanLinkStatusStore,
     };
 
@@ -267,6 +270,37 @@ fn pd_toggle_changes_active_and_restarts_v4() {
     let tags = config_change_tags(&applied, &new);
     assert!(tags.contains(&SectionTag::V4));
     assert!(tags.contains(&SectionTag::Pd));
+}
+
+#[test]
+fn pd_default_router_toggle_restarts_pd_only() {
+    let applied: WanLinkConfig = serde_json::from_value(serde_json::json!({
+        "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
+        "attach_iface_name": "eth0",
+        "pd": {
+            "enable": true,
+            "default_router": true,
+            "mac": "00:00:00:00:00:00",
+            "expected_pd_len": 60
+        }
+    }))
+    .unwrap();
+    let new: WanLinkConfig = serde_json::from_value(serde_json::json!({
+        "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
+        "attach_iface_name": "eth0",
+        "pd": {
+            "enable": true,
+            "default_router": false,
+            "mac": "00:00:00:00:00:00",
+            "expected_pd_len": 60
+        }
+    }))
+    .unwrap();
+
+    assert!(applied.active() && new.active());
+    let tags = config_change_tags(&applied, &new);
+    assert!(tags.contains(&SectionTag::Pd));
+    assert!(!tags.contains(&SectionTag::V4));
 }
 
 #[test]
@@ -366,6 +400,58 @@ fn normalized_nat_defaults_do_not_restart() {
     assert!(!tags.contains(&SectionTag::V4));
 }
 
+#[test]
+fn link_default_intents_tracks_active_v4_and_pd_default_router() {
+    let disabled_primary: WanLinkConfig = serde_json::from_value(serde_json::json!({
+        "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
+        "attach_iface_name": "enp1s0",
+        "kind": { "t": "pppoe_native", "username": "u", "password": "p", "requested_mru": 1492 },
+        "v4": { "enable": false, "model": { "t": "ipcp", "default_router": true } },
+        "pd": { "enable": false, "default_router": true, "mac": "02:00:00:00:00:01", "expected_pd_len": 60 }
+    }))
+    .unwrap();
+    assert_eq!(link_default_intents(&disabled_primary), (false, false));
+
+    let active_primary: WanLinkConfig = serde_json::from_value(serde_json::json!({
+        "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0001",
+        "attach_iface_name": "enp1s0.105",
+        "kind": { "t": "pppoe_native", "username": "u", "password": "p", "requested_mru": 1492 },
+        "v4": { "enable": true, "model": { "t": "ipcp", "default_router": true } },
+        "pd": { "enable": true, "default_router": true, "mac": "02:00:00:00:00:01", "expected_pd_len": 60 }
+    }))
+    .unwrap();
+    assert_eq!(link_default_intents(&active_primary), (true, true));
+
+    let active_secondary: WanLinkConfig = serde_json::from_value(serde_json::json!({
+        "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0002",
+        "attach_iface_name": "enp1s0.101",
+        "kind": { "t": "pppoe_native", "username": "u", "password": "p", "requested_mru": 1492 },
+        "v4": { "enable": true, "model": { "t": "ipcp", "default_router": false } },
+        "pd": { "enable": true, "default_router": false, "mac": "02:00:00:00:00:02", "expected_pd_len": 60 }
+    }))
+    .unwrap();
+    assert_eq!(link_default_intents(&active_secondary), (false, false));
+
+    let v4_default_only: WanLinkConfig = serde_json::from_value(serde_json::json!({
+        "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0003",
+        "attach_iface_name": "enp1s0.101",
+        "kind": { "t": "pppoe_native", "username": "u", "password": "p", "requested_mru": 1492 },
+        "v4": { "enable": true, "model": { "t": "ipcp", "default_router": true } },
+        "pd": { "enable": true, "default_router": false, "mac": "02:00:00:00:00:03", "expected_pd_len": 60 }
+    }))
+    .unwrap();
+    assert_eq!(link_default_intents(&v4_default_only), (true, false));
+
+    let v6_only_eth: WanLinkConfig = serde_json::from_value(serde_json::json!({
+        "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0004",
+        "attach_iface_name": "eth0",
+        "v4": { "enable": false, "model": { "t": "nothing" } },
+        "pd": { "enable": true, "default_router": true, "mac": "02:00:00:00:00:04", "expected_pd_len": 60 }
+    }))
+    .unwrap();
+    assert_eq!(link_default_intents(&v6_only_eth), (false, true));
+}
+
 fn board() -> WanLinkStatusHandle {
     WanLinkStatusHandle::new(Uuid::new_v4(), Arc::default(), true)
 }
@@ -374,8 +460,8 @@ fn lease(ip: [u8; 4]) -> WanV4Lease {
     WanV4Lease::new(1, std::net::Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]))
 }
 
-fn v6_prefix() -> landscape_common::wan_link::WanV6Prefix {
-    landscape_common::wan_link::WanV6Prefix {
+fn v6_prefix() -> landscape_common::domain::wan::link::WanV6Prefix {
+    landscape_common::domain::wan::link::WanV6Prefix {
         prefix_ip: std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 0),
         prefix_len: 56,
     }
@@ -607,7 +693,7 @@ async fn health_check_runner_judges_and_cleans_up() {
     use std::net::Ipv4Addr;
     use std::sync::atomic::AtomicBool;
 
-    use landscape_common::wan_link::WanLinkHealthState;
+    use landscape_common::domain::wan::link::WanLinkHealthState;
 
     use super::health_check;
     use super::probe::{FakeProbe, WanHealthProbe};
@@ -631,6 +717,7 @@ async fn health_check_runner_judges_and_cleans_up() {
     link_status.just_change_status(ServiceStatus::Staring);
     let handle = tokio::spawn(health_check::run(
         link_id,
+        3,
         SessionIface::new(1, "eth0", None),
         link_state,
         config,
@@ -680,6 +767,7 @@ async fn health_check_persistently_blind_rounds_fail_the_section() {
     link_status.just_change_status(ServiceStatus::Staring);
     let handle = tokio::spawn(health_check::run(
         link_id,
+        3,
         SessionIface::new(1, "eth0", None),
         link_state,
         config,
@@ -708,7 +796,7 @@ async fn health_check_local_error_target_carries_no_link_evidence() {
     use std::io::ErrorKind;
     use std::net::Ipv4Addr;
 
-    use landscape_common::wan_link::WanLinkHealthState;
+    use landscape_common::domain::wan::link::WanLinkHealthState;
 
     use super::health_check;
     use super::probe::{FakeProbe, ProbeError, WanHealthProbe};
@@ -735,6 +823,7 @@ async fn health_check_local_error_target_carries_no_link_evidence() {
     link_status.just_change_status(ServiceStatus::Staring);
     let handle = tokio::spawn(health_check::run(
         link_id,
+        3,
         SessionIface::new(1, "eth0", None),
         link_state,
         config,
@@ -762,7 +851,7 @@ async fn health_check_local_error_target_does_not_block_recovery() {
     use std::io::ErrorKind;
     use std::net::Ipv4Addr;
 
-    use landscape_common::wan_link::WanLinkHealthState;
+    use landscape_common::domain::wan::link::WanLinkHealthState;
 
     use super::health_check;
     use super::probe::{FakeProbe, ProbeError, WanHealthProbe};
@@ -789,6 +878,7 @@ async fn health_check_local_error_target_does_not_block_recovery() {
     link_status.just_change_status(ServiceStatus::Staring);
     let handle = tokio::spawn(health_check::run(
         link_id,
+        3,
         SessionIface::new(1, "eth0", None),
         link_state,
         config,
@@ -817,7 +907,7 @@ async fn health_check_local_error_target_does_not_wedge_full_reliability() {
     use std::io::ErrorKind;
     use std::net::Ipv4Addr;
 
-    use landscape_common::wan_link::WanLinkHealthState;
+    use landscape_common::domain::wan::link::WanLinkHealthState;
 
     use super::health_check;
     use super::probe::{FakeProbe, ProbeError, WanHealthProbe};
@@ -847,6 +937,7 @@ async fn health_check_local_error_target_does_not_wedge_full_reliability() {
     link_status.just_change_status(ServiceStatus::Staring);
     let handle = tokio::spawn(health_check::run(
         link_id,
+        3,
         SessionIface::new(1, "eth0", None),
         link_state,
         config,
@@ -870,21 +961,106 @@ async fn health_check_local_error_target_does_not_wedge_full_reliability() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn health_check_runner_forwards_chain_id_dev_and_src_to_probe() {
+    use std::net::Ipv4Addr;
+    use std::sync::Mutex;
+
+    use landscape_common::domain::wan::link::WanLinkHealthState;
+
+    use super::health_check;
+    use super::probe::{ProbeError, WanHealthProbe};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ProbeCall {
+        dev: String,
+        src: Ipv4Addr,
+        chain_id: u16,
+        target: Ipv4Addr,
+    }
+
+    struct CaptureProbe {
+        seen: Arc<Mutex<Vec<ProbeCall>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl WanHealthProbe for CaptureProbe {
+        async fn ping_v4(
+            &self,
+            dev: &str,
+            src: Ipv4Addr,
+            chain_id: u16,
+            target: Ipv4Addr,
+            _timeout: Duration,
+        ) -> Result<Option<Duration>, ProbeError> {
+            self.seen.lock().unwrap().push(ProbeCall {
+                dev: dev.to_string(),
+                src,
+                chain_id,
+                target,
+            });
+            Ok(Some(Duration::from_millis(4)))
+        }
+    }
+
+    let route_service = landscape_core::route::test_used_ip_route();
+    let link_id = Uuid::new_v4();
+    let chain_id = 3u16;
+    let src = Ipv4Addr::new(100, 65, 247, 59);
+    let target = Ipv4Addr::new(223, 5, 5, 5);
+
+    let (link_state, _state_rx) = LinkStateHandle::new(None);
+    link_state
+        .session_up(SessionIface::new(37, "enp1s0.101", None), Some(WanV4Lease::new(37, src)));
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let probe: Arc<dyn WanHealthProbe> = Arc::new(CaptureProbe { seen: seen.clone() });
+    let config = health_config(vec![target]);
+
+    let link_status = ServiceHandle::new();
+    link_status.just_change_status(ServiceStatus::Staring);
+    let handle = tokio::spawn(health_check::run(
+        link_id,
+        chain_id,
+        SessionIface::new(37, "enp1s0.101", None),
+        link_state,
+        config,
+        link_status.clone(),
+        probe,
+        route_service.clone(),
+        runtime_slot(),
+    ));
+
+    wait_health(&route_service, link_id, WanLinkHealthState::Healthy).await;
+    {
+        let calls = seen.lock().unwrap();
+        let expected = ProbeCall {
+            dev: "enp1s0.101".to_string(),
+            src,
+            chain_id,
+            target,
+        };
+        assert!(!calls.is_empty(), "probe must have been invoked");
+        assert!(calls.iter().all(|c| c == &expected), "unexpected probe arguments: {calls:?}");
+    }
+
+    link_status.just_change_status(ServiceStatus::Stopping);
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("runner did not stop")
+        .unwrap();
+}
+
 fn runtime_slot() -> Arc<ArcSwap<HealthCheckRuntime>> {
     Arc::new(ArcSwap::from_pointee(HealthCheckRuntime::Idle))
 }
 
 fn health_config(
     targets: Vec<std::net::Ipv4Addr>,
-) -> landscape_common::wan_link::RuntimeWanLinkHealthCheckConfig {
-    landscape_common::wan_link::RuntimeWanLinkHealthCheckConfig {
-        socket_mark: 0,
+) -> landscape_common::domain::wan::link::RuntimeWanLinkHealthCheckConfig {
+    landscape_common::domain::wan::link::RuntimeWanLinkHealthCheckConfig {
         enable: true,
-        ipv4_enabled: true,
-        ipv6_enabled: false,
-        ipv4_probe_enabled: true,
-        ipv6_probe_enabled: true,
-        probe: landscape_common::wan_link::RuntimeWanHealthProbe::Icmp {
+        probe: landscape_common::domain::wan::link::RuntimeWanHealthProbe::Icmp {
             targets,
             probe_gateway: false,
         },
@@ -896,48 +1072,10 @@ fn health_config(
     }
 }
 
-#[test]
-fn health_runtime_reports_probe_source_and_missing_enabled_family() {
-    use landscape_common::wan_link::{HealthEvaluator, TargetProbe, WanLinkHealthState};
-    let mut cfg = health_config(vec![]);
-    cfg.ipv6_enabled = true;
-    let mut evaluator = HealthEvaluator::new(Uuid::new_v4(), 1, 1, 1);
-    evaluator.apply_round(&[TargetProbe {
-        target: "192.0.2.1".parse().unwrap(),
-        rtt: Some(Duration::from_millis(7)),
-    }]);
-    let info = Some(evaluator.info());
-    let own_v4 = super::health_check::runtime_snapshot(&cfg, info, None, vec![]);
-    assert!(matches!(own_v4, HealthCheckRuntime::Running {
-        state: WanLinkHealthState::Unknown, ipv6: Some(ref v6), ..
-    } if v6.probe_enabled && v6.state == WanLinkHealthState::Unknown));
-
-    cfg.ipv6_probe_enabled = false;
-    let following_v6 = super::health_check::runtime_snapshot(&cfg, info, None, vec![]);
-    assert!(matches!(following_v6, HealthCheckRuntime::Running {
-        state: WanLinkHealthState::Healthy, ipv6: Some(ref v6), ..
-    } if !v6.probe_enabled && v6.state == WanLinkHealthState::Healthy && v6.rtt_ewma_ms == Some(7.0)));
-
-    cfg.ipv4_probe_enabled = false;
-    cfg.ipv6_probe_enabled = true;
-    let following_v4 = super::health_check::runtime_snapshot(&cfg, None, info, vec![]);
-    assert!(matches!(following_v4, HealthCheckRuntime::Running {
-        state: WanLinkHealthState::Healthy, ipv4: Some(ref v4), ..
-    } if !v4.probe_enabled && v4.state == WanLinkHealthState::Healthy));
-
-    cfg.ipv4_probe_enabled = true;
-    cfg.ipv6_enabled = false;
-    let ipv4_only = super::health_check::runtime_snapshot(&cfg, info, None, vec![]);
-    assert!(matches!(
-        ipv4_only,
-        HealthCheckRuntime::Running { state: WanLinkHealthState::Healthy, ipv6: None, .. }
-    ));
-}
-
 async fn wait_health(
     route_service: &landscape_core::route::IpRouteService,
     link_id: Uuid,
-    want: landscape_common::wan_link::WanLinkHealthState,
+    want: landscape_common::domain::wan::link::WanLinkHealthState,
 ) {
     for _ in 0..900 {
         if route_service.get_link_health(link_id).await.is_some_and(|info| info.state == want) {
@@ -956,286 +1094,4 @@ async fn wait_status(handle: &ServiceHandle, want: ServiceStatus) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     panic!("section status did not reach {want:?} in time");
-}
-
-#[test]
-fn probe_family_toggle_only_restarts_health_section() {
-    let old = link_config(false);
-    let mut new = old.clone();
-    new.health_check.ipv6_probe_enabled = false;
-    assert_eq!(config_change_tags(&old, &new), vec![SectionTag::HealthCheck]);
-}
-
-#[tokio::test]
-async fn disabled_probe_family_inherits_faults_recovery_and_unknown_in_both_directions() {
-    use landscape_common::wan_link::{HealthEvaluator, WanLinkHealthState};
-    let routes = landscape_core::route::test_used_ip_route();
-    let id = Uuid::new_v4();
-    for source_v6 in [false, true] {
-        let mut cfg = health_config(vec!["223.5.5.5".parse().unwrap()]);
-        cfg.ipv4_probe_enabled = !source_v6;
-        cfg.ipv6_probe_enabled = source_v6;
-        for state in [
-            WanLinkHealthState::Healthy,
-            WanLinkHealthState::Unhealthy,
-            WanLinkHealthState::Healthy,
-            WanLinkHealthState::Unknown,
-        ] {
-            let mut info = HealthEvaluator::new(id, 1, 1, 1).info().clone();
-            info.state = state;
-            routes.update_link_health_for_family(info.clone(), source_v6).await;
-            super::health_check::sync_followed_family(&routes, id, &cfg).await;
-            assert_eq!(routes.get_link_health_for_family(id, !source_v6).await, Some(info));
-        }
-        routes.clear_link_health_for_family(id, source_v6).await;
-        super::health_check::sync_followed_family(&routes, id, &cfg).await;
-        assert!(routes.get_link_health_for_family(id, !source_v6).await.is_none());
-    }
-    let cfg = health_config(vec![]); // both switches on: independent verdicts
-    let mut info = HealthEvaluator::new(id, 1, 1, 1).info().clone();
-    info.state = WanLinkHealthState::Healthy;
-    routes.update_link_health(info).await;
-    super::health_check::sync_followed_family(&routes, id, &cfg).await;
-    assert!(routes.get_link_health_for_family(id, true).await.is_none());
-}
-
-#[tokio::test]
-async fn legacy_probe_runner_publishes_and_clears_the_disabled_family() {
-    use super::probe::{FakeProbe, WanHealthProbe};
-    use landscape_common::wan_link::WanLinkHealthState;
-    let routes = landscape_core::route::test_used_ip_route();
-    let id = Uuid::new_v4();
-    let (state, _rx) = LinkStateHandle::new(None);
-    state.session_up(SessionIface::new(1, "eth0", None), Some(lease([10, 0, 0, 2])));
-    let probe: Arc<dyn WanHealthProbe> =
-        Arc::new(FakeProbe(|_| Ok(Some(Duration::from_millis(1)))));
-    let mut cfg = health_config(vec!["223.5.5.5".parse().unwrap()]);
-    cfg.ipv6_probe_enabled = false;
-    let status = ServiceHandle::new();
-    status.just_change_status(ServiceStatus::Staring);
-    let runner = tokio::spawn(super::health_check::run(
-        id,
-        SessionIface::new(1, "eth0", None),
-        state,
-        cfg,
-        status.clone(),
-        probe,
-        routes.clone(),
-        runtime_slot(),
-    ));
-    wait_health(&routes, id, WanLinkHealthState::Healthy).await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if routes
-                .get_link_health_for_family(id, true)
-                .await
-                .is_some_and(|h| h.state == WanLinkHealthState::Healthy)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    status.just_change_status(ServiceStatus::Stopping);
-    tokio::time::timeout(Duration::from_secs(2), runner).await.unwrap().unwrap();
-    assert!(routes.get_link_health_for_family(id, true).await.is_none());
-}
-
-/// A controlled dual-stack probe lets the real section supervisor and multi
-/// runner process lease/prefix changes without touching the host network.
-struct ControlledProbe {
-    requests: tokio::sync::mpsc::UnboundedSender<ProbeRequest>,
-    run_id: usize,
-}
-#[derive(Debug)]
-struct ProbeRequest {
-    dev: String,
-    src: std::net::IpAddr,
-    mark: u32,
-    run_id: usize,
-    reply: tokio::sync::oneshot::Sender<Result<Option<Duration>, super::probe::ProbeError>>,
-}
-#[async_trait::async_trait]
-impl super::probe::WanHealthProbe for ControlledProbe {
-    async fn probe_target(
-        &self,
-        dev: &str,
-        src: std::net::IpAddr,
-        _target: &landscape_common::wan_link::WanProbeTarget,
-        _timeout: Duration,
-        mark: u32,
-    ) -> Result<Option<Duration>, super::probe::ProbeError> {
-        let (reply, result) = tokio::sync::oneshot::channel();
-        self.requests
-            .send(ProbeRequest {
-                dev: dev.into(),
-                src,
-                mark,
-                run_id: self.run_id,
-                reply,
-            })
-            .unwrap();
-        result.await.unwrap_or(Ok(None))
-    }
-
-    async fn ping_v4(
-        &self,
-        _dev: &str,
-        _src: std::net::Ipv4Addr,
-        _target: std::net::Ipv4Addr,
-        _timeout: Duration,
-    ) -> Result<Option<Duration>, super::probe::ProbeError> {
-        panic!("grouped probes must use the dual-stack injection point")
-    }
-}
-
-#[tokio::test]
-async fn running_health_rebinds_on_ipv4_renewal_and_ipv6_pd_address_change() {
-    use landscape_common::wan_link::{
-        RuntimeWanLinkConfig, WanHealthProbeConfig, WanLinkHealthState, WanProbeGroup,
-        WanProbeTarget, WanV6Prefix,
-    };
-    use std::net::IpAddr;
-    for ipv6_change in [false, true] {
-        let routes = landscape_core::route::test_used_ip_route();
-        let mut config = link_config(false);
-        config.link_chain_id = 7;
-        config.v4.enable = true;
-        config.pd.enable = true;
-        config.health_check.enable = true;
-        config.health_check.interval_secs = Some(600);
-        config.health_check.probe = WanHealthProbeConfig::Multi {
-            groups: ["192.0.2.1", "2001:db8::1"]
-                .into_iter()
-                .map(|address| WanProbeGroup {
-                    name: address.into(),
-                    quorum: 1,
-                    targets: vec![WanProbeTarget::Icmp { address: address.parse().unwrap() }],
-                })
-                .collect(),
-        };
-        let id = config.id;
-        let (state, state_rx) = LinkStateHandle::new(None);
-        state.session_up(SessionIface::new(1, "eth0", None), Some(lease([10, 0, 0, 2])));
-        state.set_v6_prefix(v6_prefix(), Some(v6_addr()));
-        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
-        let starts = Arc::new(AtomicUsize::new(0));
-        let runtime = runtime_slot();
-        let runner: SectionRunner = {
-            let routes = routes.clone();
-            let state = state.clone();
-            let starts = starts.clone();
-            Arc::new(move |iface, config, status| {
-                let routes = routes.clone();
-                let state = state.clone();
-                let runtime = runtime.clone();
-                let run_id = starts.fetch_add(1, Ordering::SeqCst) + 1;
-                let probe: Arc<dyn super::probe::WanHealthProbe> =
-                    Arc::new(ControlledProbe { requests: requests.clone(), run_id });
-                Box::pin(super::health_check::run(
-                    id,
-                    iface,
-                    state,
-                    RuntimeWanLinkConfig::from_config(&config).health_check,
-                    status,
-                    probe,
-                    routes,
-                    runtime,
-                ))
-            })
-        };
-        let (_cfg_tx, cfg_rx) = watch::channel(config);
-        let (_reconfig_tx, reconfig_rx) = broadcast::channel(8);
-        let link_status = ServiceHandle::new();
-        // Match the production link lifecycle: Stop -> Running is rejected,
-        // and would leave the later Stopping transition unable to cancel.
-        link_status.just_change_status(ServiceStatus::Staring);
-        link_status.just_change_status(ServiceStatus::Running);
-        assert!(link_status.is_running());
-        let supervisor = tokio::spawn(run_dependent_section(
-            link_status.clone(),
-            board(),
-            state_rx,
-            cfg_rx,
-            reconfig_rx,
-            SectionTag::HealthCheck,
-            SectionKind::HealthCheck,
-            "health-lease-regression",
-            |cfg| cfg.health_check.enable,
-            |state| state.has_v4_lease() || state.has_v6_prefix(),
-            SectionScope::SessionAndLease,
-            runner,
-            Duration::from_millis(1),
-        ));
-        for _ in 0..2 {
-            let request = tokio::time::timeout(Duration::from_secs(2), received.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(request.dev, "eth0");
-            assert_eq!(request.mark, 0x0400_0007);
-            request.reply.send(Ok(Some(Duration::from_millis(1)))).unwrap();
-        }
-        let wait_healthy = || async {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    let v4 = routes.get_link_health_for_family(id, false).await;
-                    let v6 = routes.get_link_health_for_family(id, true).await;
-                    if [v4, v6]
-                        .iter()
-                        .all(|h| h.as_ref().is_some_and(|h| h.state == WanLinkHealthState::Healthy))
-                    {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-        };
-        wait_healthy().await;
-        let new_source: IpAddr = if ipv6_change {
-            let address = "2001:db8:2::1234".parse().unwrap();
-            state.set_v6_prefix(
-                WanV6Prefix {
-                    prefix_ip: "2001:db8:2::".parse().unwrap(),
-                    prefix_len: 56,
-                },
-                Some(address),
-            );
-            address.into()
-        } else {
-            state.session_up(SessionIface::new(1, "eth0", None), Some(lease([10, 0, 0, 3])));
-            "10.0.0.3".parse().unwrap()
-        };
-        // Hold the new-source result pending: the old healthy verdict must
-        // already have been removed, rather than surviving the lease change.
-        let changed_request = loop {
-            let request = tokio::time::timeout(Duration::from_secs(2), received.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(request.dev, "eth0");
-            assert_eq!(request.mark, 0x0400_0007);
-            if request.src == new_source && request.run_id == if ipv6_change { 1 } else { 2 } {
-                break request;
-            }
-            let _ = request.reply.send(Ok(Some(Duration::from_millis(1))));
-        };
-        assert!(routes.get_link_health_for_family(id, ipv6_change).await.is_none());
-        changed_request.reply.send(Ok(Some(Duration::from_millis(2)))).unwrap();
-        // The unchanged family may still be queued behind the changed one.
-        while let Ok(request) = received.try_recv() {
-            let _ = request.reply.send(Ok(Some(Duration::from_millis(1))));
-        }
-        wait_healthy().await;
-        assert_eq!(starts.load(Ordering::SeqCst), if ipv6_change { 1 } else { 2 });
-        link_status.just_change_status(ServiceStatus::Stopping);
-        assert!(link_status.stop_token().is_cancelled());
-        tokio::time::timeout(Duration::from_secs(2), supervisor).await.unwrap().unwrap();
-        assert!(routes.get_link_health_for_family(id, false).await.is_none());
-        assert!(routes.get_link_health_for_family(id, true).await.is_none());
-    }
 }

@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { Warning } from "@vicons/carbon";
+import { WarningIcon } from "@/icons";
 import FirewallBlacklistEditModal from "./FirewallBlacklistEditModal.vue";
 import BlacklistSourceExhibit from "./BlacklistSourceExhibit.vue";
-import { delete_firewall_blacklist } from "@/api/firewall_blacklist";
+import { delete_firewall_blacklist } from "@/api/firewall/blacklist";
 import type { FirewallBlacklistConfig } from "@landscape-router/types/api/schemas";
 import { useI18n } from "vue-i18n";
 
@@ -51,7 +51,7 @@ const title_name = computed(
         >
           <template #icon>
             <n-icon>
-              <Warning />
+              <WarningIcon />
             </n-icon>
           </template>
         </n-empty>

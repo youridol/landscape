@@ -1,5 +1,8 @@
 export default {
   dashboard: "Dashboard",
+  topology: "Network Topology",
+  "topology-logical": "Logical Topology",
+  "topology-physical": "Physical Interfaces",
   status: "Service Status",
   "network-status": "Network Status",
   dns: "DNS",
@@ -30,6 +33,7 @@ export default {
   "behavior-module-url_class": "URL Classification",
   "behavior-module-value_added": "Value-added Services",
   docker: "Docker Management",
+  container: "Containers",
   firewall: "Firewall",
   geo: "Geo Databases",
   "geo-domain": "GeoSite Data",

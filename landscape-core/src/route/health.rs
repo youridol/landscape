@@ -3,7 +3,10 @@
 
 use std::collections::HashMap;
 
-use landscape_common::wan_link::{WanLinkHealthInfo, WanLinkHealthState};
+use landscape_common::{
+    domain::wan::link::{WanLinkHealthInfo, WanLinkHealthState},
+    route::RouteOwner,
+};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -15,7 +18,6 @@ use super::{IpRouteService, clone_locked_state};
 #[derive(Debug, Clone, PartialEq)]
 pub struct WanLinkHealthEvent {
     pub link_id: Uuid,
-    pub ipv6: bool,
     pub from: WanLinkHealthState,
     pub to: WanLinkHealthState,
     /// Snapshot at the moment of the transition.
@@ -24,91 +26,89 @@ pub struct WanLinkHealthEvent {
 
 pub type LinkHealths = HashMap<Uuid, WanLinkHealthInfo>;
 
+/// Whether a WAN link is eligible for routing decisions.
+///
+/// Links without a health-check entry or still in `Unknown` (just started or
+/// health check disabled) are always treated as available so startup/unmonitored
+/// links are never evicted.
+pub(crate) fn is_link_available(healths: &LinkHealths, link_id: Uuid) -> bool {
+    healths.get(&link_id).is_none_or(|info| info.state != WanLinkHealthState::Unhealthy)
+}
+
+/// Whether a route owner is eligible for routing decisions. Non-link owners
+/// (Docker/Netns) are not subject to WAN link health probing.
+pub(crate) fn is_owner_available(healths: &LinkHealths, owner: &RouteOwner) -> bool {
+    match owner {
+        RouteOwner::Link(link_id) => is_link_available(healths, *link_id),
+        RouteOwner::Netns(_) => true,
+    }
+}
+
+/// True only when a link has an active `Healthy` verdict (used to prefer a
+/// verified-healthy backup over an unmonitored `Unknown` backup).
+pub(crate) fn is_owner_verified_healthy(healths: &LinkHealths, owner: &RouteOwner) -> bool {
+    match owner {
+        RouteOwner::Link(link_id) => {
+            healths.get(link_id).is_some_and(|info| info.state == WanLinkHealthState::Healthy)
+        }
+        RouteOwner::Netns(_) => false,
+    }
+}
+
 impl IpRouteService {
     pub(crate) async fn clone_link_healths(&self) -> LinkHealths {
         clone_locked_state(&self.link_healths).await
     }
 
-    /// Upsert a link's health snapshot; broadcasts only on state flips.
+    /// Upsert a link's health snapshot; refreshes Flow 0 default routing and
+    /// broadcasts only on state flips.
     pub async fn update_link_health(&self, info: WanLinkHealthInfo) {
-        self.update_link_health_for_family(info, false).await;
-    }
-
-    pub async fn update_link_health_for_family(&self, info: WanLinkHealthInfo, ipv6: bool) {
         let flip = {
-            let mut lock = if ipv6 {
-                self.link_healths_v6.write().await
-            } else {
-                self.link_healths.write().await
-            };
+            let mut lock = self.link_healths.write().await;
             let from = lock.get(&info.link_id).map_or(WanLinkHealthState::Unknown, |old| old.state);
             let to = info.state;
             lock.insert(info.link_id, info.clone());
-            (from != to).then_some(WanLinkHealthEvent {
-                link_id: info.link_id,
-                ipv6,
-                from,
-                to,
-                info,
-            })
+            (from != to).then_some(WanLinkHealthEvent { link_id: info.link_id, from, to, info })
         };
         if let Some(event) = flip {
+            self.refresh_default_router().await;
             let _ = self.health_events.send(event);
         }
     }
 
-    /// Drop a link's entry (session gone / section stopped), broadcasting
-    /// the removal as a flip to `Unknown`; silent when nothing is stored.
-    pub async fn clear_link_health(&self, link_id: Uuid) {
-        self.clear_link_health_for_family(link_id, false).await;
-        self.clear_link_health_for_family(link_id, true).await;
-    }
-
-    pub async fn clear_link_health_for_family(&self, link_id: Uuid, ipv6: bool) {
-        let removed = if ipv6 {
-            self.link_healths_v6.write().await.remove(&link_id)
-        } else {
-            self.link_healths.write().await.remove(&link_id)
-        };
-        if let Some(old) = removed
-            && old.state != WanLinkHealthState::Unknown
-        {
-            let _ = self.health_events.send(WanLinkHealthEvent {
+    /// Remove a link's health entry without refreshing or broadcasting; returns
+    /// the flip-to-`Unknown` event when a real verdict existed.
+    pub(crate) async fn clear_link_health_inner(
+        &self,
+        link_id: Uuid,
+    ) -> Option<WanLinkHealthEvent> {
+        let removed = self.link_healths.write().await.remove(&link_id);
+        removed.and_then(|old| {
+            (old.state != WanLinkHealthState::Unknown).then_some(WanLinkHealthEvent {
                 link_id,
-                ipv6,
                 from: old.state,
                 to: WanLinkHealthState::Unknown,
                 info: old,
-            });
+            })
+        })
+    }
+
+    /// Drop a link's entry (session gone / section stopped), refreshing Flow 0
+    /// and broadcasting the removal as a flip to `Unknown`; silent when nothing
+    /// is stored.
+    pub async fn clear_link_health(&self, link_id: Uuid) {
+        if let Some(event) = self.clear_link_health_inner(link_id).await {
+            self.refresh_default_router().await;
+            let _ = self.health_events.send(event);
         }
     }
 
     pub async fn get_link_health(&self, link_id: Uuid) -> Option<WanLinkHealthInfo> {
-        self.get_link_health_for_family(link_id, false).await
-    }
-
-    pub async fn get_link_health_for_family(
-        &self,
-        link_id: Uuid,
-        ipv6: bool,
-    ) -> Option<WanLinkHealthInfo> {
-        if ipv6 {
-            self.link_healths_v6.read().await.get(&link_id).cloned()
-        } else {
-            self.link_healths.read().await.get(&link_id).cloned()
-        }
+        self.link_healths.read().await.get(&link_id).cloned()
     }
 
     pub async fn get_link_healths(&self) -> LinkHealths {
         self.clone_link_healths().await
-    }
-
-    pub async fn get_link_healths_for_family(&self, ipv6: bool) -> LinkHealths {
-        if ipv6 {
-            clone_locked_state(&self.link_healths_v6).await
-        } else {
-            self.clone_link_healths().await
-        }
     }
 
     pub fn subscribe_health_events(&self) -> broadcast::Receiver<WanLinkHealthEvent> {
@@ -121,8 +121,8 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use landscape_common::{
-        sys_service::route_service::{RouteTargetInfo, WanRouteTarget},
-        wan_link::{TargetHealthStat, WanLinkHealthState},
+        domain::wan::link::{TargetHealthStat, WanLinkHealthState},
+        route::{RouteTargetInfo, WanRouteTarget},
     };
 
     use super::*;
@@ -133,7 +133,7 @@ mod tests {
             state,
             consecutive_failures: 0,
             targets: vec![TargetHealthStat {
-                target: Ipv4Addr::new(1, 1, 1, 1).into(),
+                target: Ipv4Addr::new(1, 1, 1, 1),
                 last_rtt_ms: Some(20),
                 rtt_ewma_ms: Some(20.0),
             }],
@@ -187,23 +187,6 @@ mod tests {
             (WanLinkHealthState::Healthy, WanLinkHealthState::Unhealthy)
         );
         assert!(events.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn v4_failure_does_not_change_v6_health() {
-        let service = service();
-        let link = Uuid::new_v4();
-        service.update_link_health_for_family(info(link, WanLinkHealthState::Healthy), true).await;
-        service.update_link_health(info(link, WanLinkHealthState::Unhealthy)).await;
-        assert_eq!(
-            service.get_link_healths_for_family(true).await[&link].state,
-            WanLinkHealthState::Healthy
-        );
-        service.remove_ipv4_link_route(link).await;
-        assert_eq!(
-            service.get_link_healths_for_family(true).await[&link].state,
-            WanLinkHealthState::Healthy
-        );
     }
 
     #[tokio::test]
@@ -262,9 +245,7 @@ mod tests {
         service.update_link_health(info(link, WanLinkHealthState::Healthy)).await;
 
         service
-            .remove_ipv4_wan_route(
-                &landscape_common::sys_service::route_service::RouteOwner::Netns("web".to_string()),
-            )
+            .remove_ipv4_wan_route(&landscape_common::route::RouteOwner::Netns("web".to_string()))
             .await;
 
         assert!(

@@ -20,6 +20,7 @@ pub mod geo;
 pub mod route;
 
 pub mod cert;
+pub mod container;
 pub mod ddns;
 pub mod dns_provider_profile;
 pub mod enrolled_device;
@@ -27,8 +28,10 @@ pub mod firewall_blacklist;
 pub mod gateway;
 pub mod lan_ipv6;
 pub mod lan_ipv6_v2;
+pub mod lan_network;
 
 pub mod acl_l7_rule;
 pub mod behavior_terminal;
 pub mod learned_feature;
 pub mod wan_link;
+pub mod wan_link_shaper;

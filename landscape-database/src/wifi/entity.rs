@@ -1,5 +1,6 @@
-use crate::repository::UpdateActiveModel;
-use landscape_common::lan_service::ap::WifiServiceConfig;
+use crate::repository::{TryFromModel, UpdateActiveModel};
+use landscape_common::database::error::DbError;
+use landscape_common::domain::lan::wifi::WifiServiceConfig;
 use sea_orm::{ActiveValue::Set, entity::prelude::*};
 use serde::{Deserialize, Serialize};
 
@@ -30,14 +31,14 @@ pub enum Relation {}
 #[async_trait::async_trait]
 impl ActiveModelBehavior for ActiveModel {}
 
-impl From<Model> for WifiServiceConfig {
-    fn from(entity: Model) -> Self {
-        WifiServiceConfig {
+impl TryFromModel<Model> for WifiServiceConfig {
+    fn try_from_model(entity: Model) -> Result<Self, DbError> {
+        Ok(WifiServiceConfig {
             iface_name: entity.iface_name,
             enable: entity.enable,
             config: entity.config,
             update_at: entity.update_at,
-        }
+        })
     }
 }
 

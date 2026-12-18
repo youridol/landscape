@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+anyhow = { workspace = true }
 landscape = { path = "../landscape", default-features = false }
 landscape-common = { path = "../landscape-common", features = ["openapi"] }
 landscape-core = { path = "../landscape-core" }
@@ -69,15 +70,13 @@ utoipa-scalar = { workspace = true }
 # logs
 tracing = { workspace = true }
 
-[dev-dependencies]
-sea-orm = { workspace = true }
-
 [features]
 # Optional additional drivers; the application storage remains SQLite-based.
 postgres-driver = ["landscape-database/postgres-driver"]
 mysql-driver = ["landscape-database/mysql-driver"]
 e2e-acme = ["landscape/e2e-acme"]
-default = ["gateway", "metric-persistent"]
+default = ["gateway", "metric-persistent", "container"]
+container = ["landscape/container"]
 gateway = ["landscape/gateway"]
 static = ["landscape-ebpf/static"]
 metric-persistent = ["landscape/metric-persistent"]

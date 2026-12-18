@@ -1,13 +1,14 @@
+use landscape_common::database::controller::ConfigStoreController;
 use landscape_common::database::error::DbError;
 use landscape_common::database::store::ConfigStore;
 use landscape_common::{
     LANDSCAPE_HOSTAPD_TMP_DIR,
-    args::LAND_HOME_PATH,
+    cli::web::LAND_HOME_PATH,
     concurrency::{short_thread_name, spawn_named_thread, task_label, thread_name},
-    lan_service::ap::WifiServiceConfig,
+    domain::lan::wifi::WifiServiceConfig,
     service::{
         ServiceHandle, ServiceStatus,
-        controller::{ConfigStoreController, ConfigStoreServiceController},
+        controller::ConfigStoreServiceController,
         manager::{ServiceManager, ServiceStarterTrait},
     },
 };
@@ -203,6 +204,10 @@ impl ConfigStoreController for WifiServiceManagerService {
 
     fn get_store(&self) -> &Self::Store {
         &self.store
+    }
+
+    fn not_found(_id: Self::Id) -> landscape_common::database::ServiceConfigError {
+        landscape_common::database::ServiceConfigError::NotFound { service_name: "Wifi" }
     }
 }
 

@@ -2,13 +2,13 @@ use std::collections::HashMap;
 
 use axum::extract::State;
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
-use landscape_common::flow::trace::{
+use landscape_common::domain::flow::trace::{
     FlowMatchRequest, FlowMatchResult, FlowVerdictRequest, FlowVerdictResult,
 };
-use landscape_common::sys_service::route_service::{
+use landscape_common::domain::wan::link::{WanLinkHealthInfo, WanLinkHealthState};
+use landscape_common::route::{
     Ipv4LanRouteEntry, Ipv6LanRouteEntry, RouteOwner, RouteStatusView, WanRouteEntry,
 };
-use landscape_common::wan_link::{WanLinkHealthInfo, WanLinkHealthState};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use uuid::Uuid;
@@ -23,7 +23,6 @@ pub fn get_route_paths() -> OpenApiRouter<LandscapeApp> {
         .routes(routes!(trace_flow_match))
         .routes(routes!(trace_verdict))
         .routes(routes!(get_routing_status))
-        .routes(routes!(get_flow_wan_status))
 }
 
 fn link_health(
@@ -43,8 +42,7 @@ fn link_health(
     responses((status = 200, description = "Success"))
 )]
 async fn reset_cache(State(state): State<LandscapeApp>) -> LandscapeApiResult<()> {
-    landscape_ebpf::maps::route::cache::recreate_route_lan_cache_inner_map(&state.ebpf_paths);
-    // landscape_ebpf::maps::route::cache::recreate_route_wan_cache_inner_map();
+    state.route_cache.invalidate_lan();
     LandscapeApiResp::success(())
 }
 
@@ -63,6 +61,44 @@ async fn trace_flow_match(
     LandscapeApiResp::success(result)
 }
 
+async fn build_ifindex_names(state: &LandscapeApp) -> HashMap<u32, String> {
+    let mut names = HashMap::new();
+    for target in state.route_service.get_all_ipv4_wan_routes().await.into_values() {
+        names.entry(target.info.ifindex).or_insert(target.info.iface_name);
+    }
+    for target in state.route_service.get_all_ipv6_wan_routes().await.into_values() {
+        names.entry(target.info.ifindex).or_insert(target.info.iface_name);
+    }
+    for infos in state.route_service.get_all_ipv4_lan_routes().await.into_values() {
+        for info in infos {
+            names.entry(info.ifindex).or_insert(info.iface_name);
+        }
+    }
+    for info in state.route_service.get_all_ipv6_lan_routes().await.into_values() {
+        names.entry(info.ifindex).or_insert(info.iface_name);
+    }
+    names
+}
+
+fn enrich_verdict_iface_names(result: &mut FlowVerdictResult, names: &HashMap<u32, String>) {
+    for verdict in &mut result.verdicts {
+        if let Some(lan) = &mut verdict.lan_route {
+            lan.iface_name = names.get(&lan.ifindex).cloned();
+        }
+        if let Some(egress) = &mut verdict.egress {
+            for cand in &mut egress.candidates {
+                cand.iface_name = names.get(&cand.ifindex).cloned();
+            }
+            if let Some(sel) = &mut egress.selected_target {
+                sel.iface_name = names.get(&sel.ifindex).cloned();
+            }
+        }
+        for entry in &mut verdict.cache.entries {
+            entry.iface_name = names.get(&entry.ifindex).cloned();
+        }
+    }
+}
+
 #[utoipa::path(
     post,
     path = "/routing/trace/verdict",
@@ -74,7 +110,10 @@ async fn trace_verdict(
     State(state): State<LandscapeApp>,
     JsonBody(req): JsonBody<FlowVerdictRequest>,
 ) -> LandscapeApiResult<FlowVerdictResult> {
-    let result = landscape_ebpf::maps::route::trace_flow_verdict(&state.ebpf_paths, req);
+    let mut result =
+        landscape_ebpf::maps::route::trace_flow_verdict(&state.ebpf_paths, &state.route_cache, req);
+    let iface_names = build_ifindex_names(&state).await;
+    enrich_verdict_iface_names(&mut result, &iface_names);
     LandscapeApiResp::success(result)
 }
 
@@ -92,7 +131,6 @@ async fn get_routing_status(
     let ipv4_lan = state.route_service.get_all_ipv4_lan_routes().await;
     let ipv6_lan = state.route_service.get_all_ipv6_lan_routes().await;
     let link_healths = state.route_service.get_link_healths().await;
-    let healths_v6 = state.route_service.get_link_healths_for_family(true).await;
 
     let mut ipv4_wan: Vec<WanRouteEntry> = ipv4_wan
         .into_iter()
@@ -104,7 +142,7 @@ async fn get_routing_status(
     let mut ipv6_wan: Vec<WanRouteEntry> = ipv6_wan
         .into_iter()
         .map(|(owner, target)| {
-            let health = link_health(&healths_v6, &owner);
+            let health = link_health(&link_healths, &owner);
             WanRouteEntry { owner, info: target.info, health }
         })
         .collect();
@@ -130,12 +168,4 @@ async fn get_routing_status(
     });
 
     LandscapeApiResp::success(RouteStatusView { ipv4_wan, ipv6_wan, ipv4_lan, ipv6_lan })
-}
-
-#[utoipa::path(get, path = "/routing/failover/status", tag = "Route",
-    responses((status = 200, description = "Active WAN, candidates and recent switches per flow/address family", body = CommonApiResp<Vec<landscape_common::flow::failover::FlowWanStatus>>)))]
-async fn get_flow_wan_status(
-    State(state): State<LandscapeApp>,
-) -> LandscapeApiResult<Vec<landscape_common::flow::failover::FlowWanStatus>> {
-    LandscapeApiResp::success(state.route_service.get_flow_wan_statuses().await)
 }

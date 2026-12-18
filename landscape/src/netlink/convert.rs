@@ -1,10 +1,10 @@
 use std::path::Path;
 
-pub use landscape_common::dev::{DevState, DeviceKind, DeviceType, LandscapeInterface};
+pub use landscape_common::domain::iface::{DevState, DeviceKind, DeviceType, SysIface};
 use landscape_common::net::MacAddr;
 use netlink_packet_route::link::{LinkAttribute, LinkMessage};
 
-pub fn parse_link_message(msg: LinkMessage) -> Option<LandscapeInterface> {
+pub fn parse_link_message(msg: LinkMessage) -> Option<SysIface> {
     let mut name = None;
     let mut mac = None;
     let mut perm_mac = None;
@@ -15,6 +15,7 @@ pub fn parse_link_message(msg: LinkMessage) -> Option<LandscapeInterface> {
 
     let mut netns_id = None;
     let mut peer_link_id = None;
+    let mut vlan_id = None;
     // println!("link_layer_type: {:?}", msg.header.link_layer_type);
     // println!("interface_family: {:?}", msg.header.interface_family);
     // println!("flags: {:?}", msg.header.flags);
@@ -65,8 +66,14 @@ pub fn parse_link_message(msg: LinkMessage) -> Option<LandscapeInterface> {
                             // println!("Kind: {k:?}");
                             kind = Some(k)
                         }
-                        netlink_packet_route::link::LinkInfo::Data(_) => {
-                            // data = Some(d);
+                        netlink_packet_route::link::LinkInfo::Data(
+                            netlink_packet_route::link::InfoData::Vlan(vlan_infos),
+                        ) => {
+                            for v in vlan_infos {
+                                if let netlink_packet_route::link::InfoVlan::Id(id) = v {
+                                    vlan_id = Some(id);
+                                }
+                            }
                         }
                         netlink_packet_route::link::LinkInfo::PortKind(_) => {
                             // port_kind = Some(p_k);
@@ -136,8 +143,8 @@ pub fn parse_link_message(msg: LinkMessage) -> Option<LandscapeInterface> {
         Some(name) => {
             let path = format!("/sys/class/net/{}/wireless", name);
             let is_wireless = Path::new(&path).exists();
-            Some(LandscapeInterface {
-                name,
+            Some(SysIface {
+                iface_name: name,
                 index: msg.header.index,
                 mac,
                 dev_type: convert_link_type(msg.header.link_layer_type),
@@ -148,6 +155,7 @@ pub fn parse_link_message(msg: LinkMessage) -> Option<LandscapeInterface> {
                 carrier,
                 netns_id,
                 peer_link_id,
+                vlan_id,
                 is_wireless,
             })
         }

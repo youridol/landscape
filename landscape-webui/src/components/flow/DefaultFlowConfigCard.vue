@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import FlowWanStatus from "./FlowWanStatus.vue";
 import { ref } from "vue";
-import { ModelBuilder } from "@vicons/carbon";
+import { FlowIcon } from "@/icons";
 import DnsRuleDrawer from "@/components/dns/DnsRuleDrawer.vue";
 import RouteTraceDrawer from "@/components/flow/RouteTraceDrawer.vue";
-import { reset_cache } from "@/api/route/cache";
+import { reset_cache } from "@/api/network/route/cache";
 import { useI18n } from "vue-i18n";
 
 const emit = defineEmits(["create-flow"]);
@@ -49,7 +48,7 @@ async function clear_route_cache() {
 
       <template #icon>
         <n-icon>
-          <ModelBuilder />
+          <FlowIcon />
         </n-icon>
       </template>
       <template #extra>
@@ -67,7 +66,6 @@ async function clear_route_cache() {
       </template>
     </n-empty>
 
-    <FlowWanStatus :flow-id="0" style="margin-top: 12px" />
     <DnsRuleDrawer v-model:show="show_dns_rule" :flow_id="0"> </DnsRuleDrawer>
     <WanIpRuleDrawer v-model:show="show_ip_rule" :flow_id="0" />
     <RouteTraceDrawer v-model:show="show_route_trace" />

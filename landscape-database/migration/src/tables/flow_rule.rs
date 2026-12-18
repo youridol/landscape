@@ -8,7 +8,7 @@ pub enum FlowConfigs {
     FlowId,
     FlowMatchRules,
     PacketHandleIfaceName,
-    Failover,
+    BalanceMode,
     Name,
     Remark,
     UpdateAt,

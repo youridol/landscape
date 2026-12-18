@@ -1,12 +1,10 @@
 use axum::extract::{Path, State};
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
-use landscape_common::config::ConfigId;
-use landscape_common::dns::redirect::{DNSRedirectRule, DynamicDnsRedirectBatch};
-use landscape_common::service::controller::ConfigStoreController;
+use landscape_common::database::ConfigId;
+use landscape_common::database::controller::ConfigStoreController;
+use landscape_common::domain::dns::redirect::{DNSRedirectRule, DynamicDnsRedirectBatch};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
-
-use landscape_common::dns::redirect::DnsRedirectError;
 
 use crate::LandscapeApp;
 use crate::api::JsonBody;
@@ -47,12 +45,7 @@ async fn get_dns_redirect(
     State(state): State<LandscapeApp>,
     Path(id): Path<ConfigId>,
 ) -> LandscapeApiResult<DNSRedirectRule> {
-    let result = state.managed.dns_redirect_service.find_by_id(id).await?;
-    if let Some(config) = result {
-        LandscapeApiResp::success(config)
-    } else {
-        Err(DnsRedirectError::NotFound(id))?
-    }
+    LandscapeApiResp::success(state.managed.dns_redirect_service.find_or_err(id).await?)
 }
 
 #[utoipa::path(
@@ -118,10 +111,7 @@ async fn add_dns_redirects(
     path = "/redirects/{id}",
     tag = "DNS Redirects",
     params(("id" = Uuid, Path, description = "DNS redirect rule ID")),
-    responses(
-        (status = 200, description = "Success"),
-        (status = 404, description = "Not found")
-    )
+    responses((status = 200, description = "Deleted or already absent"))
 )]
 async fn del_dns_redirects(
     State(state): State<LandscapeApp>,

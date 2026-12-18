@@ -51,36 +51,61 @@ test("mobile dashboard distinguishes failed samples from zero and retains the la
 test("mobile interface list opens a bridge member and allows switching to the topology", async ({
   page,
 }) => {
-  await page.route("**/api/v1/interfaces/all_old", (route) =>
+  await page.route("**/api/v1/interfaces/all", (route) =>
     route.fulfill({
       json: {
-        data: [
-          {
-            name: "br0",
-            index: 2,
-            dev_kind: "bridge",
-            zone_type: "lan",
-            dev_type: "ether",
-            dev_status: { t: "up" },
-            carrier: true,
-            enable_in_boot: true,
-          },
-          {
-            name: "eth1",
-            index: 3,
-            controller_id: 2,
-            dev_status: { t: "down" },
-            zone_type: "undefined",
-            dev_type: "ether",
-            carrier: false,
-            enable_in_boot: true,
-          },
-        ],
+        data: {
+          managed: [
+            {
+              config: {
+                name: "br0",
+                create_dev_type: { t: "bridge" },
+                zone_type: "lan",
+                enable_in_boot: true,
+                wifi_mode: "undefined",
+              },
+              status: {
+                iface_name: "br0",
+                index: 2,
+                dev_kind: "bridge",
+                dev_type: "ethernet",
+                dev_status: { t: "up" },
+                carrier: true,
+                is_wireless: false,
+              },
+            },
+            {
+              config: {
+                name: "eth1",
+                create_dev_type: { t: "no_need_to_create" },
+                controller_name: "br0",
+                zone_type: "undefined",
+                enable_in_boot: true,
+                wifi_mode: "undefined",
+              },
+              status: {
+                iface_name: "eth1",
+                index: 3,
+                controller_id: 2,
+                dev_kind: "unknow",
+                dev_type: "ethernet",
+                dev_status: { t: "down" },
+                carrier: false,
+                is_wireless: false,
+              },
+            },
+          ],
+          unmanaged: [],
+        },
       },
     }),
   );
-  await page.route("**/api/v1/services/dhcp_v4/status", (route) =>
-    route.fulfill({ json: { data: { br0: { t: "running" } } } }),
+  await page.route("**/api/v1/services/lan-networks/topology", (route) =>
+    route.fulfill({
+      json: {
+        data: { networks: [], members: [] },
+      },
+    }),
   );
   await page.goto("/");
   const member = page.getByRole("button", {
@@ -93,9 +118,12 @@ test("mobile interface list opens a bridge member and allows switching to the to
   await expect(services).toHaveCount(0);
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: /br0.*LAN.*Bridge/ }).click();
-  await expect(
-    services.getByRole("button", { name: /DHCPv4.*Running/ }),
-  ).toBeVisible();
+  // A Linux bridge no longer owns DHCP. Open services from the LAN editor.
+  await expect(page.getByRole("link", { name: "Manage LAN" })).toHaveAttribute(
+    "href",
+    "/topology/physical?iface=br0",
+  );
+  await expect(services.getByRole("button", { name: /DHCPv4/ })).toHaveCount(0);
   await expect(services.getByRole("button", { name: /Firewall/ })).toHaveCount(
     0,
   );
@@ -114,20 +142,32 @@ test("a phone can edit a WAN service from interface details and reopen it from t
   page,
 }) => {
   await page.setViewportSize({ width: 320, height: 670 });
-  await page.route("**/api/v1/interfaces/all_old", (route) =>
+  await page.route("**/api/v1/interfaces/all", (route) =>
     route.fulfill({
       json: {
-        data: [
-          {
-            name: "eth-wan",
-            index: 4,
-            dev_type: "ether",
-            zone_type: "wan",
-            dev_status: { t: "up" },
-            carrier: true,
-            enable_in_boot: true,
-          },
-        ],
+        data: {
+          managed: [
+            {
+              config: {
+                name: "eth-wan",
+                create_dev_type: { t: "no_need_to_create" },
+                zone_type: "wan",
+                enable_in_boot: true,
+                wifi_mode: "undefined",
+              },
+              status: {
+                iface_name: "eth-wan",
+                index: 4,
+                dev_kind: "unknow",
+                dev_type: "ethernet",
+                dev_status: { t: "up" },
+                carrier: true,
+                is_wireless: false,
+              },
+            },
+          ],
+          unmanaged: [],
+        },
       },
     }),
   );
@@ -205,16 +245,25 @@ test("mobile dashboard can scroll to the last interface and back to the overview
   page,
 }) => {
   const interfaces = Array.from({ length: 12 }, (_, index) => ({
-    name: "eth" + index,
-    index: index + 1,
-    dev_type: "ether",
-    dev_status: { t: "up" },
-    zone_type: "lan",
-    carrier: true,
-    enable_in_boot: true,
+    config: {
+      name: "eth" + index,
+      create_dev_type: { t: "no_need_to_create" },
+      zone_type: "lan",
+      enable_in_boot: true,
+      wifi_mode: "undefined",
+    },
+    status: {
+      iface_name: "eth" + index,
+      index: index + 1,
+      dev_kind: "unknow",
+      dev_type: "ethernet",
+      dev_status: { t: "up" },
+      carrier: true,
+      is_wireless: false,
+    },
   }));
-  await page.route("**/api/v1/interfaces/all_old", (route) =>
-    route.fulfill({ json: { data: interfaces } }),
+  await page.route("**/api/v1/interfaces/all", (route) =>
+    route.fulfill({ json: { data: { managed: interfaces, unmanaged: [] } } }),
   );
   await page.goto("/");
   const rows = page

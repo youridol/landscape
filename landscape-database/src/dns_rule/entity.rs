@@ -1,6 +1,8 @@
-use crate::repository::{FlowFilterExpr, UpdateActiveModel};
-use landscape_common::dns::rule::DNSRuleConfig;
-use landscape_common::flow::mark::FlowMark;
+use crate::repository::{FlowFilterExpr, TryFromModel, UpdateActiveModel, decode_json};
+use landscape_common::database::error::DbError;
+use landscape_common::domain::dns::rule::DNSRuleConfig;
+use landscape_common::domain::flow::mark::FlowMark;
+use landscape_common::domain::flow::qos::QosClass;
 use migration::SimpleExpr;
 use sea_orm::{ActiveValue::Set, entity::prelude::*};
 use serde::{Deserialize, Serialize};
@@ -24,7 +26,6 @@ pub struct Model {
     pub enable: bool,
     pub filter: DBJson,
     pub upstream_id: DBId,
-    pub wan_upstreams: DBJson,
     /// Kept in the table for legacy rows; no longer used by the rule model
     /// (source-address binding moved to the upstream config).
     pub bind_config: DBJson,
@@ -33,6 +34,8 @@ pub struct Model {
     #[sea_orm(column_type = "Text")]
     pub source: String,
     pub flow_id: u32,
+    /// CAKE tin minor (`1..=4`); `NULL` = unclassified.
+    pub qos: Option<i16>,
     pub update_at: DBTimestamp,
 }
 
@@ -52,22 +55,23 @@ impl ActiveModelBehavior for ActiveModel {
     }
 }
 
-impl From<Model> for DNSRuleConfig {
-    fn from(entity: Model) -> Self {
-        DNSRuleConfig {
+impl TryFromModel<Model> for DNSRuleConfig {
+    fn try_from_model(entity: Model) -> Result<Self, DbError> {
+        Ok(DNSRuleConfig {
             id: entity.id,
             name: entity.name,
             index: entity.index,
             enable: entity.enable,
-            filter: serde_json::from_value(entity.filter).unwrap(),
+            filter: decode_json(entity.filter, "filter")?,
             upstream_id: entity.upstream_id,
-            wan_upstreams: serde_json::from_value(entity.wan_upstreams).unwrap(),
-            resolved_wan: None,
             mark: FlowMark::from(entity.mark as u16),
-            source: serde_json::from_str(&entity.source).unwrap(),
+            qos: entity.qos.and_then(|v| u8::try_from(v).ok().and_then(QosClass::from_minor)),
+            source: serde_json::from_str(&entity.source).map_err(|e| {
+                DbError::database_msg(format!("failed to decode column 'source': {e}"))
+            })?,
             flow_id: entity.flow_id,
             update_at: entity.update_at,
-        }
+        })
     }
 }
 
@@ -86,16 +90,16 @@ impl UpdateActiveModel<ActiveModel> for DNSRuleConfig {
         active.enable = Set(self.enable);
         active.filter = Set(serde_json::to_value(self.filter).unwrap());
         active.upstream_id = Set(self.upstream_id);
-        active.wan_upstreams = Set(serde_json::to_value(self.wan_upstreams).unwrap());
         active.mark = Set(self.mark.into());
         active.source = Set(serde_json::to_string(&self.source).unwrap());
         active.flow_id = Set(self.flow_id);
+        active.qos = Set(self.qos.map(|q| q.minor() as i16));
         active.update_at = Set(self.update_at);
     }
 }
 
 impl FlowFilterExpr for DNSRuleConfigModel {
-    fn get_flow_filter(id: landscape_common::config::FlowId) -> SimpleExpr {
+    fn get_flow_filter(id: landscape_common::database::FlowId) -> SimpleExpr {
         Column::FlowId.eq(id)
     }
 }

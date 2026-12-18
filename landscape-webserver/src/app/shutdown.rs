@@ -2,8 +2,9 @@ use std::{net::IpAddr, panic::AssertUnwindSafe, time::Duration};
 
 use futures::FutureExt;
 
-use landscape_common::service::controller::{ConfigStoreController, ConfigStoreServiceController};
-use landscape_common::wan_link::WanLinkV4Model;
+use landscape_common::database::controller::ConfigStoreController;
+use landscape_common::domain::wan::link::WanLinkV4Model;
+use landscape_common::service::controller::ConfigStoreServiceController;
 
 use super::LandscapeApp;
 
@@ -11,6 +12,7 @@ impl LandscapeApp {
     pub async fn shutdown(&self) {
         tracing::info!("Shutting down all services...");
 
+        self.managed.lan_lifecycle.shutdown().await;
         run_shutdown_phase("preserve_critical_ips", || async {
             self.preserve_critical_ips().await;
             tracing::info!("Critical IPs preserved");
@@ -21,6 +23,17 @@ impl LandscapeApp {
             match self.managed.gateway_service.shutdown_and_wait(Duration::from_secs(10)).await {
                 Ok(()) => tracing::info!("Gateway service stopped"),
                 Err(error) => tracing::warn!("Gateway shutdown did not complete: {error}"),
+            }
+        })
+        .await;
+
+        #[cfg(feature = "container")]
+        run_shutdown_phase("container_service", || async {
+            let failed = self.container_service.shutdown(Duration::from_secs(5)).await;
+            if failed == 0 {
+                tracing::info!("Container service stopped");
+            } else {
+                tracing::warn!("Container service shutdown completed with {failed} error(s)");
             }
         })
         .await;
@@ -54,12 +67,19 @@ impl LandscapeApp {
             tokio::join!(
                 self.managed.wan_link_service.get_service().stop_all(),
                 self.managed.route_wan_service.get_service().stop_all(),
-                self.managed.route_lan_service.get_service().stop_all(),
                 self.managed.dhcp_v4_server_service.get_service().stop_all(),
                 self.managed.lan_ipv6_service.get_service().stop_all(),
                 self.managed.wifi_service.get_service().stop_all(),
             );
             tracing::info!("All service managers stopped");
+        })
+        .await;
+
+        run_shutdown_phase("wan_shaper_teardown", || async {
+            for (iface, error) in self.managed.wan_shaper_service.shutdown().await {
+                tracing::warn!(iface = %iface, error = %error, "WAN shaper teardown failed");
+            }
+            tracing::info!("WAN shaper torn down");
         })
         .await;
 
@@ -104,13 +124,20 @@ impl LandscapeApp {
 
         for config in &dhcp_configs {
             if config.enable {
+                let Ok(iface_name) = self
+                    .managed
+                    .iface_config_service
+                    .store_service
+                    .lan_network_store()
+                    .iface_for_network(config.lan_network_id)
+                    .await
+                else {
+                    continue;
+                };
                 let ip = IpAddr::V4(config.config.server_ip_addr);
                 let prefix_len = config.config.network_mask;
-                tracing::info!(
-                    "Re-applying DHCPv4 server IP: {ip}/{prefix_len} on {}",
-                    config.iface_name
-                );
-                landscape::netlink::address::set_iface_ip(&config.iface_name, ip, prefix_len).await;
+                tracing::info!("Re-applying DHCPv4 server IP: {ip}/{prefix_len} on {}", iface_name);
+                landscape::netlink::address::set_iface_ip(&iface_name, ip, prefix_len).await;
             }
         }
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { get_init_config, import_init_config } from "@/api/sys/config";
+import { get_init_config, import_init_config } from "@/api/system/config";
 import type { UploadFileInfo } from "naive-ui";
 import { useMessage } from "naive-ui";
 import { ref } from "vue";
@@ -47,7 +47,7 @@ async function import_file() {
     <n-p>
       {{ t("config.backup_desc") }}
     </n-p>
-    <n-button @click="export_file" type="info" ghost>
+    <n-button class="export-button" @click="export_file" type="info" ghost>
       {{ t("config.export_init") }}
     </n-button>
 
@@ -83,3 +83,14 @@ async function import_file() {
     </n-space>
   </n-card>
 </template>
+
+<style scoped>
+.export-button {
+  max-width: 100%;
+  height: auto;
+  min-height: var(--n-height);
+  padding-block: 6px;
+  line-height: 1.4;
+  white-space: normal;
+}
+</style>

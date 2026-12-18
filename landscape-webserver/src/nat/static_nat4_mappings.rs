@@ -1,13 +1,13 @@
 use axum::extract::{Path, Query, State};
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
-use landscape_common::config::ConfigId;
-use landscape_common::config_service::static_nat::config::PortConflictCheckResponse;
-use landscape_common::config_service::static_nat::config4::{
+use landscape_common::database::ConfigId;
+use landscape_common::database::controller::ConfigStoreController;
+use landscape_common::domain::static_nat::config::PortConflictCheckResponse;
+use landscape_common::domain::static_nat::config4::{
     CreateStaticNatMappingV4Config, StaticNatMappingV4Config, StaticNatMappingV4ConfigView,
     UpdateStaticNatMappingV4Config,
 };
-use landscape_common::config_service::static_nat::error::StaticNatError;
-use landscape_common::service::controller::ConfigStoreController;
+use landscape_common::domain::static_nat::error::StaticNatConfigError;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -61,12 +61,9 @@ async fn get_static_nat_mapping_v4(
     State(state): State<LandscapeApp>,
     Path(id): Path<ConfigId>,
 ) -> LandscapeApiResult<StaticNatMappingV4ConfigView> {
-    let result = state.managed.static_nat4_mapping_service.find_by_id(id).await?;
-    if let Some(config) = result {
-        LandscapeApiResp::success(config.into())
-    } else {
-        Err(StaticNatError::NotFound(id))?
-    }
+    LandscapeApiResp::success(
+        state.managed.static_nat4_mapping_service.find_or_err(id).await?.into(),
+    )
 }
 
 #[utoipa::path(
@@ -101,9 +98,7 @@ async fn update_static_nat_mapping_v4(
     Path(id): Path<ConfigId>,
     JsonBody(body): JsonBody<UpdateStaticNatMappingV4Config>,
 ) -> LandscapeApiResult<StaticNatMappingV4ConfigView> {
-    if state.managed.static_nat4_mapping_service.find_by_id(id).await?.is_none() {
-        Err(StaticNatError::NotFound(id))?;
-    }
+    state.managed.static_nat4_mapping_service.find_or_err(id).await?;
     // Path id wins; update_at must echo the client's last-seen version.
     let mut config: StaticNatMappingV4Config = body.into();
     config.id = id;
@@ -132,10 +127,7 @@ async fn add_many_static_nat_mappings_v4(
     path = "/static_mappings/v4/{id}",
     tag = "Static NAT Mappings",
     params(("id" = Uuid, Path, description = "Static NAT mapping v4 ID")),
-    responses(
-        (status = 200, description = "Success"),
-        (status = 404, description = "Not found")
-    )
+    responses((status = 200, description = "Deleted or already absent"))
 )]
 async fn del_static_nat_mapping_v4(
     State(state): State<LandscapeApp>,
@@ -174,7 +166,7 @@ async fn check_static_nat_v4_conflict(
         .check_port_conflict(params.wan_port, &protocols)
         .await?
     {
-        Some(StaticNatError::PortConflict { port, iface_name, protocol, start, end }) => {
+        Some(StaticNatConfigError::PortConflict { port, iface_name, protocol, start, end }) => {
             LandscapeApiResp::success(PortConflictCheckResponse {
                 conflict: true,
                 port: Some(port),

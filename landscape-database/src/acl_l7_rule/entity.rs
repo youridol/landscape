@@ -1,4 +1,4 @@
-use crate::repository::UpdateActiveModel;
+use crate::repository::{TryFromModel, UpdateActiveModel};
 use landscape_common::behavior::{AclL7Action, AclL7Rule};
 use sea_orm::{ActiveValue::Set, entity::prelude::*};
 use serde::{Deserialize, Serialize};
@@ -84,6 +84,12 @@ impl From<Model> for AclL7Rule {
             remark: entity.remark,
             update_at: entity.update_at,
         }
+    }
+}
+
+impl TryFromModel<Model> for AclL7Rule {
+    fn try_from_model(entity: Model) -> Result<Self, landscape_common::database::error::DbError> {
+        Ok(Self::from(entity))
     }
 }
 

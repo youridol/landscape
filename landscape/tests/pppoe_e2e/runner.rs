@@ -102,6 +102,10 @@ pub(super) fn start_client(
                 EbpfRuntime::init(&super::test_bpf_map_space(&scenario), None)
                     .expect("ebpf runtime in client ns"),
             );
+            let _wan_route = landscape_ebpf::chain::tc_wan_route::init_tc_wan_route(
+                &ebpf_rt, cfg.index, true, false,
+            )
+            .expect("attach tc_wan_ingress_intro in client ns");
             let route_service = IpRouteService::new(ebpf_rt.clone().route_table());
             run(
                 cfg,
@@ -116,7 +120,7 @@ pub(super) fn start_client(
                 .expect("wan link dataplane in client ns"),
                 None,
                 std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(
-                    landscape_common::wan_link::V4Runtime::Idle,
+                    landscape_common::domain::wan::link::V4Runtime::Idle,
                 )),
             )
             .await;

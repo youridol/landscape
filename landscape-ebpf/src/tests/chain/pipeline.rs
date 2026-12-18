@@ -5,18 +5,17 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use crate::tests::helper::net::{
-    NetNsGuard, VethPair, build_tcp_pkt, build_tcp6_pkt, dummy_recv_count, dummy_reset, route_slot,
-    route_slot_v6, send_raw_packet, settle, wait_for,
+    NetNsGuard, VethPair, build_tcp_pkt, build_tcp6_pkt, dummy_recv_count, dummy_reset,
+    send_raw_packet, settle, wait_for,
 };
 use libbpf_rs::{
     MapCore, MapFlags,
     skel::{OpenSkel, SkelBuilder as _},
 };
-use zerocopy::IntoBytes;
 
+use crate::maps::route::{seed_flow_targets_v4, seed_flow_targets_v6};
 use crate::maps::wan_trie::arena::mapped_table;
 use crate::maps::wan_trie::builder::{v4_entry, v6_entry, wan_trie_publish};
-use crate::maps::{Route4SlotKey, Route4TargetInfo, Route6SlotKey, Route6TargetInfo};
 use crate::skel::xdp_firewall::XdpFirewallSkelBuilder;
 use crate::skel::xdp_lan_exit::XdpLanExitSkelBuilder;
 use crate::skel::xdp_lan_root::XdpLanRootSkelBuilder;
@@ -25,7 +24,9 @@ use crate::skel::xdp_mss::XdpMssSkelBuilder;
 use crate::skel::xdp_wan_intro::XdpWanIntroSkelBuilder;
 use crate::skel::xdp_wan_root::XdpWanRootSkelBuilder;
 use crate::skel::xdp_wan_route::XdpWanRouteSkelBuilder;
+use crate::tests::helper::map::insert_route4_lan_entry;
 use crate::tests::test_xdp_dummy::TestXdpDummySkelBuilder;
+use landscape_common::route::{RouteTargetInfo, WanRouteTarget};
 #[test]
 #[ignore = "requires root and veth pairs; run with --include-ignored"]
 fn xdp_firewall_pipeline() {
@@ -54,12 +55,32 @@ fn xdp_firewall_pipeline() {
     let mut lr_b = XdpLanRouteSkelBuilder::default();
     lr_b.object_builder_mut().pin_root_path(&share_pin).unwrap();
     let mut lr_obj = std::mem::MaybeUninit::uninit();
-    let lr = lr_b.open(&mut lr_obj).unwrap().load().unwrap();
+    let mut lr_open = lr_b.open(&mut lr_obj).unwrap();
+    maps.reuse_route_cache(&mut lr_open.maps.rt_cache_ctrl_map, &mut lr_open.maps.rt_cache_arena);
+    lr_open.maps.rodata_data.as_deref_mut().unwrap().from_member = true;
+    let lr = lr_open.load().unwrap();
+    let routes = crate::chain::xdp_lan_member::XdpLanMemberRoutes::from_workers(&lr).unwrap();
+    use landscape_common::domain::lan::route::dataplane::{LanMemberConfig, LanMemberContext};
+    let native = LanMemberContext {
+        svi_ifindex: 110,
+        lan_vid: 10,
+        gateway_mac: landscape_common::net::MacAddr(2, 0, 0, 0, 0, 2),
+    };
+    let config = LanMemberConfig { native: Some(native), ..Default::default() };
+    let mut member_obj = std::mem::MaybeUninit::uninit();
+    let member =
+        crate::chain::xdp_lan_member::load_member(&mut member_obj, &config, &routes).unwrap();
 
     let mut wr_b = XdpWanRouteSkelBuilder::default();
     wr_b.object_builder_mut().pin_root_path(&share_pin).unwrap();
     let mut wr_obj = std::mem::MaybeUninit::uninit();
-    let wr = wr_b.open(&mut wr_obj).unwrap().load().unwrap();
+    let mut wr_open = wr_b.open(&mut wr_obj).unwrap();
+    maps.reuse_route_cache(&mut wr_open.maps.rt_cache_ctrl_map, &mut wr_open.maps.rt_cache_arena);
+    // Production shares neighbour maps explicitly. The WAN reply needs the
+    // binding learned on LAN ingress because this fixture has no TC fallback.
+    wr_open.maps.ip4_vmac.reuse_fd(lr.maps.ip4_vmac.as_fd()).unwrap();
+    wr_open.maps.ip6_vmac.reuse_fd(lr.maps.ip6_vmac.as_fd()).unwrap();
+    let wr = wr_open.load().unwrap();
 
     let d1_b = TestXdpDummySkelBuilder::default();
     let mut d1_obj = std::mem::MaybeUninit::uninit();
@@ -110,7 +131,7 @@ fn xdp_firewall_pipeline() {
         crate::tests::check_ifindex("lan_h", lan_h_i);
         wan_h_i = wan_pair.host_ifindex();
         crate::tests::check_ifindex("wan_h", wan_h_i);
-        _l0 = lr.progs.xdp_lan_route.attach_xdp(lan_h_i as i32).unwrap();
+        _l0 = member.progs.xdp_lan_member.attach_xdp(lan_h_i as i32).unwrap();
         _l1 = intro.progs.xdp_wan_intro.attach_xdp(wan_h_i as i32).unwrap();
     }
     {
@@ -272,63 +293,73 @@ fn xdp_firewall_pipeline() {
 
     // ── routing table setup ──
     let lan_ip: u32 = u32::from_be_bytes([10, 0, 0, 1]);
-    let wan_ip: u32 = u32::from_be_bytes([203, 0, 113, 1]);
 
     // A→C: slot target → wan_h (chain-keyed tail)
     {
-        let key = Route4SlotKey { flow_id: 0, slot: route_slot(wan_ip) };
-        let target = Route4TargetInfo {
-            ifindex: wan_h_i,
-            link_chain_id: TEST_CHAIN as u16,
-            ..Default::default()
-        };
-        maps.rt4_slot_map.update(key.as_bytes(), target.as_bytes(), MapFlags::ANY).unwrap();
+        let target = WanRouteTarget::link(
+            TEST_CHAIN as u16,
+            RouteTargetInfo::dummy(
+                wan_h_i,
+                "",
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            ),
+        );
+        seed_flow_targets_v4(&maps.rt4_flow_target_map, 0, &[(target, 1)]);
     }
 
     // C→A: LAN route → lan_p
     {
-        let mut k = [0u8; 8];
-        let mut v = [0u8; 16];
-        k[0..4].copy_from_slice(&32u32.to_ne_bytes());
-        k[4..8].copy_from_slice(&lan_ip.to_be_bytes());
-        v[8..12].copy_from_slice(&lan_h_i.to_ne_bytes());
-        maps.rt4_lan_map.update(&k, &v, MapFlags::ANY).unwrap();
+        insert_route4_lan_entry(
+            &maps.rt4_lan_map,
+            32,
+            lan_ip.into(),
+            [0; 4].into(),
+            0,
+            lan_h_i,
+            false,
+            [0; 6],
+        );
     }
 
     // route slot for 203.0.113.2
     {
-        let wan_ip2: u32 = u32::from_be_bytes([203, 0, 113, 2]);
-        let key = Route4SlotKey { flow_id: 0, slot: route_slot(wan_ip2) };
-        let target = Route4TargetInfo {
-            ifindex: wan_h_i,
-            link_chain_id: TEST_CHAIN as u16,
-            ..Default::default()
-        };
-        maps.rt4_slot_map.update(key.as_bytes(), target.as_bytes(), MapFlags::ANY).unwrap();
+        let target = WanRouteTarget::link(
+            TEST_CHAIN as u16,
+            RouteTargetInfo::dummy(
+                wan_h_i,
+                "",
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            ),
+        );
+        seed_flow_targets_v4(&maps.rt4_flow_target_map, 0, &[(target, 1)]);
     }
 
-    // v6 LAN route: fd00::1 → lan_h
+    // The WAN worker looks up the neighbour learned on the logical SVI
+    // and redirects to the actual ingress member, not the SVI ifindex.
     {
-        let v6_lan: [u8; 16] = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let mut k = [0u8; 20];
-        k[0..4].copy_from_slice(&128u32.to_le_bytes());
-        k[4..20].copy_from_slice(&v6_lan);
-        let mut v = [0u8; 28];
-        v[0] = 1;
-        v[8..12].copy_from_slice(&lan_h_i.to_ne_bytes());
-        maps.rt6_lan_map.update(&k, &v, MapFlags::ANY).unwrap();
+        use crate::maps::{Route6LanInfo, Route6LanKey};
+        use zerocopy::IntoBytes;
+        let key = Route6LanKey {
+            prefixlen: 128,
+            addr: "fd00::1".parse::<Ipv6Addr>().unwrap().octets(),
+        };
+        let route = Route6LanInfo {
+            ifindex: native.svi_ifindex,
+            vid: native.lan_vid,
+            has_mac: true,
+            mac_addr: native.gateway_mac.octets(),
+            ..Default::default()
+        };
+        maps.rt6_lan_map.update(key.as_bytes(), route.as_bytes(), MapFlags::ANY).unwrap();
     }
 
     // v6 WAN target slot: fd00::2 → wan_h
     {
-        let v6_wan: [u8; 16] = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
-        let key = Route6SlotKey { flow_id: 0, slot: route_slot_v6(&v6_wan) };
-        let target = Route6TargetInfo {
-            ifindex: wan_h_i,
-            link_chain_id: TEST_CHAIN as u16,
-            ..Default::default()
-        };
-        maps.rt6_slot_map.update(key.as_bytes(), target.as_bytes(), MapFlags::ANY).unwrap();
+        let target = WanRouteTarget::link(
+            TEST_CHAIN as u16,
+            RouteTargetInfo::dummy(wan_h_i, "", std::net::IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+        );
+        seed_flow_targets_v6(&maps.rt6_flow_target_map, 0, &[(target, 1)]);
     }
 
     // ── block map helpers ──

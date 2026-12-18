@@ -1,6 +1,6 @@
 use landscape_common::{
-    config_service::geo::{GeoIpSource, GeoIpSourceConfig},
     database::{error::DbError, store::ConfigStore},
+    domain::geo::{GeoIpSource, GeoIpSourceConfig},
     utils::time::{MILL_A_DAY, get_f64_timestamp},
 };
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
@@ -29,12 +29,14 @@ impl GeoIpSourceConfigRepository {
             .filter(Column::Name.contains(name.unwrap_or("".to_string())))
             .order_by_desc(Column::UpdateAt)
             .all(&self.db)
-            .await?;
-        Ok(result.into_iter().map(From::from).collect())
+            .await
+            .map_err(DbError::database)?;
+        use crate::repository::TryFromModel;
+        result.into_iter().map(GeoIpSourceConfig::try_from_model).collect()
     }
 
-    /// Task-only schedule write-back; UPDATE-only, `Ok(false)` when the row
-    /// was deleted mid-task.
+    /// Refresh-path schedule write-back; UPDATE-only, `Ok(false)` when the row
+    /// was deleted mid-refresh.
     pub async fn bump_refresh_schedule(&self, id: DBId) -> Result<bool, DbError> {
         let Some(mut config) = self.find_by_id(id).await? else {
             return Ok(false);
@@ -63,8 +65,8 @@ crate::impl_trivial_validator!(GeoIpSourceConfigRepository, GeoIpSourceConfig);
 #[cfg(test)]
 mod tests {
     use landscape_common::{
-        config_service::geo::{GeoIpFileFormat, GeoIpSource, GeoIpSourceConfig},
         database::store::ConfigStore,
+        domain::geo::{GeoIpFileFormat, GeoIpSource, GeoIpSourceConfig},
     };
     use sea_orm::prelude::Uuid;
 

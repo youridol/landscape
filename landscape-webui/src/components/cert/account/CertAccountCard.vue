@@ -6,8 +6,8 @@ import {
   register_cert_account,
   verify_cert_account,
   deactivate_cert_account_api,
-} from "@/api/cert/account";
-import { useFrontEndStore } from "@/stores/front_end_config";
+} from "@/api/domain/cert/account";
+import { useFrontEndStore } from "@/stores/app/front_end_config";
 import { useI18n } from "vue-i18n";
 
 type Props = {
@@ -43,6 +43,7 @@ function status_type(status?: string) {
     case "registered":
       return "success";
     case "registering":
+    case "deactivating":
       return "warning";
     case "error":
       return "error";
@@ -59,6 +60,8 @@ function status_label(status?: string) {
       return t("cert.status_registering");
     case "registered":
       return t("cert.status_registered");
+    case "deactivating":
+      return t("cert.status_deactivating");
     case "error":
       return t("cert.status_error");
     default:

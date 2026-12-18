@@ -11,9 +11,6 @@
 //! `crate::tests` / `crate::bench`.
 
 #[rustfmt::skip]
-#[path = "../bpf_rs/neigh_update.skel.rs"]
-pub mod neigh_update;
-#[rustfmt::skip]
 #[path = "../bpf_rs/pppoe_client.skel.rs"]
 pub mod pppoe_client;
 #[rustfmt::skip]
@@ -26,8 +23,11 @@ pub mod tc_firewall;
 #[path = "../bpf_rs/tc_lan_dao.skel.rs"]
 pub mod tc_lan_dao;
 #[rustfmt::skip]
-#[path = "../bpf_rs/tc_lan_ingress_route.skel.rs"]
-pub mod tc_lan_ingress_route;
+#[path = "../bpf_rs/tc_lan_route.skel.rs"]
+pub mod tc_lan_route;
+#[rustfmt::skip]
+#[path = "../bpf_rs/tc_lan_member.skel.rs"]
+pub mod tc_lan_member;
 #[rustfmt::skip]
 #[path = "../bpf_rs/tc_mss.skel.rs"]
 pub mod tc_mss;
@@ -73,6 +73,9 @@ pub mod xdp_lan_exit;
 #[rustfmt::skip]
 #[path = "../bpf_rs/xdp_lan_root.skel.rs"]
 pub mod xdp_lan_root;
+#[rustfmt::skip]
+#[path = "../bpf_rs/xdp_lan_member.skel.rs"]
+pub mod xdp_lan_member;
 #[rustfmt::skip]
 #[path = "../bpf_rs/xdp_lan_route.skel.rs"]
 pub mod xdp_lan_route;

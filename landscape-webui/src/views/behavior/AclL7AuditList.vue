@@ -55,25 +55,25 @@ async function export_json() {
 
 const columns: DataTableColumns<AuditEvent> = [
   {
-    title: t("behavior.audit.columns.time"),
+    title: t("behavior.acl_l7.audit.columns.time"),
     key: "timestamp_ms",
     render: (row) => new Date(row.timestamp_ms).toLocaleString(),
   },
-  { title: t("behavior.audit.columns.event_type"), key: "event_type" },
-  { title: t("behavior.audit.columns.terminal"), key: "terminal_id" },
-  { title: t("behavior.audit.columns.app"), key: "app" },
-  { title: t("behavior.audit.columns.action"), key: "action" },
-  { title: t("behavior.audit.columns.domain"), key: "domain" },
-  { title: t("behavior.audit.columns.url"), key: "url" },
-  { title: t("behavior.audit.columns.rule"), key: "rule_id" },
-  { title: t("behavior.audit.columns.flow"), key: "flow_id" },
+  { title: t("behavior.acl_l7.audit.columns.event_type"), key: "event_type" },
+  { title: t("behavior.acl_l7.audit.columns.terminal"), key: "terminal_id" },
+  { title: t("behavior.acl_l7.audit.columns.app"), key: "app" },
+  { title: t("behavior.acl_l7.audit.columns.action"), key: "action" },
+  { title: t("behavior.acl_l7.audit.columns.domain"), key: "domain" },
+  { title: t("behavior.acl_l7.audit.columns.url"), key: "url" },
+  { title: t("behavior.acl_l7.audit.columns.rule"), key: "rule_id" },
+  { title: t("behavior.acl_l7.audit.columns.flow"), key: "flow_id" },
   {
-    title: t("behavior.audit.columns.bytes"),
+    title: t("behavior.acl_l7.audit.columns.bytes"),
     key: "bytes",
     render: (row) => `${row.uplink_bytes} / ${row.downlink_bytes}`,
   },
   {
-    title: t("behavior.audit.columns.first_packet"),
+    title: t("behavior.acl_l7.audit.columns.first_packet"),
     key: "first_packet_egressed",
     render: (row) => (row.first_packet_egressed ? "true" : "false"),
   },
@@ -86,13 +86,15 @@ onMounted(load);
   <n-flex vertical style="flex: 1; padding: 10px">
     <n-flex align="center">
       <n-input-number v-model:value="from" :min="0" style="width: 200px">
-        <template #prefix>{{ t("behavior.audit.from") }}</template>
+        <template #prefix>{{ t("behavior.acl_l7.audit.from") }}</template>
       </n-input-number>
       <n-input-number v-model:value="to" :min="0" style="width: 200px">
-        <template #prefix>{{ t("behavior.audit.to") }}</template>
+        <template #prefix>{{ t("behavior.acl_l7.audit.to") }}</template>
       </n-input-number>
       <n-button @click="search">{{ t("common.refresh") }}</n-button>
-      <n-button @click="export_json">{{ t("behavior.audit.export") }}</n-button>
+      <n-button @click="export_json">{{
+        t("behavior.acl_l7.audit.export")
+      }}</n-button>
     </n-flex>
 
     <n-data-table

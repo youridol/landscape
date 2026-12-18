@@ -3,12 +3,13 @@ use std::{
     sync::Arc,
 };
 
-use landscape_common::dns::{
+use landscape_common::domain::dns::{
     FlowDnsDependencies,
     config::DnsUpstreamConfig,
     redirect::{DEFAULT_STATIC_DNS_REDIRECT_TTL_SECS, DNSRedirectRule, DynamicDnsRedirectBatch},
     rule::{DNSRuleConfig, DomainConfig, RuleSource},
 };
+use landscape_common::domain::flow::QOS_UNSET;
 use landscape_core::geo_cache::SiteMatcherRegistry;
 use uuid::Uuid;
 
@@ -93,8 +94,7 @@ impl EngineBuilder {
                 continue;
             }
             dependencies.upstream_ids.insert(rule.upstream_id);
-            dependencies.upstream_ids.extend(rule.wan_upstreams.iter().map(|m| m.upstream_id));
-            let Some(upstream) = super::wan_upstream::select(&rule, &upstreams) else {
+            let Some(upstream) = upstreams.get(&rule.upstream_id) else {
                 tracing::warn!(rule_id = %rule.id, upstream_id = %rule.upstream_id, "skip DNS rule with missing upstream");
                 continue;
             };
@@ -107,7 +107,8 @@ impl EngineBuilder {
                 order: rule.index,
                 filter: rule.filter,
                 mark: rule.mark,
-                upstream,
+                qos: rule.qos.map_or(QOS_UNSET, |q| q.minor()),
+                upstream: upstream.clone(),
                 matcher,
                 flow_id,
                 pool: self.resolvers.clone(),
@@ -184,13 +185,13 @@ mod tests {
     use std::{collections::HashSet, sync::Arc};
 
     use landscape_common::{
-        config_service::geo::{GeoConfigKey, GeoSiteFileConfig},
-        dns::{
+        domain::dns::{
             config::DnsUpstreamConfig,
             redirect::{DNSRedirectRule, DnsRedirectAnswerMode},
             rule::{DNSRuleConfig, DomainConfig, DomainMatchType, RuleSource},
         },
-        flow::mark::{FlowMark, SocketMark},
+        domain::flow::mark::{FlowMark, SocketMark},
+        domain::geo::{GeoConfigKey, GeoSiteFileConfig},
     };
     use landscape_core::geo_cache::{
         GeoCacheDatabase, SiteCacheRepository, SiteMatcherRegistry, SiteRuleRow,
@@ -279,9 +280,8 @@ mod tests {
             enable: true,
             filter: Default::default(),
             upstream_id,
-            wan_upstreams: vec![],
-            resolved_wan: None,
             mark: Default::default(),
+            qos: None,
             source,
             flow_id: 7,
             update_at: 0.0,
@@ -316,9 +316,8 @@ mod tests {
             enable: true,
             filter: Default::default(),
             upstream_id: upstream.id,
-            wan_upstreams: vec![],
-            resolved_wan: None,
             mark: Default::default(),
+            qos: None,
             source: vec![
                 RuleSource::GeoKey(missing_a.clone()),
                 RuleSource::GeoKey(missing_b.clone()),
@@ -423,31 +422,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_wan_group_remains_matched_and_tracks_all_upstreams() {
-        use landscape_common::dns::rule::DnsWanUpstream;
-        let builder = empty_builder().await;
-        let upstream = DnsUpstreamConfig::default();
-        let missing_id = uuid::Uuid::new_v4();
-        let mut rule = dns_rule(10, vec![], upstream.id);
-        rule.wan_upstreams = vec![DnsWanUpstream {
-            link_id: uuid::Uuid::new_v4(),
-            upstream_id: missing_id,
-        }];
-        let fallback = dns_rule(20, vec![], upstream.id);
-        let (_, engine, dependencies) = builder
-            .build_flow(7, vec![rule, fallback], vec![], vec![], vec![upstream.clone()])
-            .await;
-        let matched = engine.find_match(&pd("anything.example")).unwrap();
-        assert_eq!(matched.order(), 10);
-        assert!(matches!(
-            **matched.shared_resolver(),
-            crate::upstream::LandscapeResolver::Unavailable
-        ));
-        assert!(dependencies.upstream_ids.contains(&upstream.id));
-        assert!(dependencies.upstream_ids.contains(&missing_id));
-    }
-
-    #[tokio::test]
     async fn rule_with_empty_source_stays_match_all() {
         let (builder, _) = builder().await;
         let upstream = DnsUpstreamConfig::default();
@@ -533,10 +507,9 @@ mod tests {
             enable: true,
             filter: Default::default(),
             upstream_id,
-            wan_upstreams: vec![],
-            resolved_wan: None,
             // Direct action: SO_MARK stays 0x8000 regardless of the flow.
             mark: FlowMark::from(0x0100),
+            qos: None,
             source,
             flow_id: 7,
             update_at: 0.0,

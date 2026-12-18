@@ -13,9 +13,10 @@ import { flow_config_default } from "@/lib/flow/default_value";
 import type {
   ApiFlowConfig as FlowConfig,
   FlowEntryRule,
+  FlowBalanceMode,
   ApiWeightedFlowTarget as WeightedFlowTarget,
 } from "@landscape-router/types/api/schemas";
-import { useFrontEndStore } from "@/stores/front_end_config";
+import { useFrontEndStore } from "@/stores/app/front_end_config";
 interface Props {
   rule_id?: string;
 }
@@ -50,31 +51,18 @@ const rule_enabled = computed({
   },
 });
 
-const ordered_targets = computed(
-  () =>
-    !!rule.value?.failover?.enable ||
-    rule.value?.failover?.mode === "primary_backup",
-);
-const failover_enabled = computed({
-  get: () => rule.value?.failover?.enable ?? false,
-  set: (enable: boolean) => {
-    if (!rule.value) return;
-    rule.value.failover = {
-      ...rule.value.failover,
-      mode: "primary_backup",
-      enable,
-      auto_failback: rule.value.failover?.auto_failback ?? true,
-    };
+const balanceModeValue = computed<FlowBalanceMode["t"]>({
+  get() {
+    return rule.value?.balance_mode?.t ?? "dst_ip";
+  },
+  set(value) {
+    if (rule.value) {
+      rule.value.balance_mode = { t: value };
+    }
   },
 });
-function restoreWeightedMode() {
-  if (rule.value?.failover) {
-    rule.value.failover.bind_default_flow = false;
-    rule.value.failover.bind_router_traffic = false;
-    rule.value.failover.mode = "weighted";
-    rule.value.failover.enable = false;
-  }
-}
+
+const failover = computed(() => balanceModeValue.value === "failover");
 
 async function enter() {
   if (props.rule_id) {
@@ -83,21 +71,8 @@ async function enter() {
     rule.value = flow_config_default();
   }
 
-  rule.value.failover = {
-    bind_default_flow: false,
-    bind_router_traffic: false,
-    trigger: "health_check",
-    unknown_grace_secs: 30,
-    fail_open_on_unknown: false,
-    failback_delay_secs: 30,
-    switch_hold_secs: 5,
-    failure_connection_policy: "reset_existing",
-    recovery_connection_policy: "new_connections_only",
-    enable: false,
-    auto_failback: true,
-    ...rule.value.failover,
-  };
   rule.value.flow_targets = normalizeFlowTargets(rule.value.flow_targets);
+  rule.value.balance_mode = rule.value.balance_mode ?? { t: "dst_ip" };
 
   rule_json.value = JSON.stringify(rule.value);
 }
@@ -131,20 +106,6 @@ async function saveRule() {
     return;
   }
 
-  rule.value.failover = {
-    bind_default_flow: false,
-    bind_router_traffic: false,
-    trigger: "health_check",
-    unknown_grace_secs: 30,
-    fail_open_on_unknown: false,
-    failback_delay_secs: 30,
-    switch_hold_secs: 5,
-    failure_connection_policy: "reset_existing",
-    recovery_connection_policy: "new_connections_only",
-    enable: false,
-    auto_failback: true,
-    ...rule.value.failover,
-  };
   rule.value.flow_targets = normalizeFlowTargets(rule.value.flow_targets);
 
   if (rule.value.flow_id == -1) {
@@ -158,27 +119,19 @@ async function saveRule() {
   }
 
   if (
-    !ordered_targets.value &&
     rule.value.flow_targets.length > 0 &&
     rule.value.flow_targets.every((target) => (target.weight ?? 1) === 0)
   ) {
-    message.warning(t("flow.edit.all_zero_weight_warning"));
+    message.warning(
+      t(
+        failover.value
+          ? "flow.edit.all_zero_priority_warning"
+          : "flow.edit.all_zero_weight_warning",
+      ),
+    );
     return;
   }
 
-  if (ordered_targets.value) {
-    const ids = rule.value.flow_targets.map((entry) =>
-      entry.target.t === "interface" ? entry.target.link_id : "",
-    );
-    if (
-      ids.length < (rule.value.failover?.enable ? 2 : 1) ||
-      ids.includes("") ||
-      new Set(ids).size !== ids.length
-    ) {
-      message.warning(t("flow.failover.invalid_targets"));
-      return;
-    }
-  }
   const dup = findDuplicateEntryRules(rule.value.flow_match_rules);
   if (dup) {
     message.warning(t("flow.edit.duplicate_entry_warning", { dup }));
@@ -257,146 +210,59 @@ function normalizeFlowTargets(
         <FlowMatchRule v-model:match_rules="rule.flow_match_rules">
         </FlowMatchRule>
       </n-form-item>
-      <n-form-item v-if="rule.failover" :label="t('flow.failover.enable')">
-        <n-switch v-model:value="failover_enabled" />
+      <n-form-item>
+        <template #label>
+          <Notice>
+            {{ t("flow.edit.balance_mode_label") }}
+            <template #msg>
+              <template v-if="failover">{{
+                t("flow.edit.balance_mode_desc_failover")
+              }}</template>
+              <template v-else>
+                {{ t("flow.edit.balance_mode_desc_dst_ip") }}<br />
+                {{ t("flow.edit.balance_mode_desc_five_tuple") }}
+              </template>
+            </template>
+          </Notice>
+        </template>
+        <n-radio-group v-model:value="balanceModeValue" size="small">
+          <n-radio-button value="dst_ip">
+            {{ t("flow.edit.balance_mode_dst_ip") }}
+          </n-radio-button>
+          <n-radio-button value="five_tuple">
+            {{ t("flow.edit.balance_mode_five_tuple") }}
+          </n-radio-button>
+          <n-radio-button value="failover">
+            {{ t("flow.edit.balance_mode_failover") }}
+          </n-radio-button>
+        </n-radio-group>
       </n-form-item>
-      <n-form-item
-        v-if="rule.failover?.enable"
-        :label="t('flow.failover.trigger')"
-      >
-        <n-select
-          v-model:value="rule.failover.trigger"
-          :options="[
-            { label: t('flow.failover.trigger_health'), value: 'health_check' },
-            { label: t('flow.failover.trigger_link'), value: 'link_state' },
-          ]"
-        />
-      </n-form-item>
-      <n-alert
-        v-if="rule.failover?.enable && rule.failover.trigger === 'link_state'"
-        type="info"
-        :show-icon="false"
-        style="margin-bottom: 16px"
-      >
-        {{ t("flow.failover.link_hint") }}
-      </n-alert>
-      <n-form-item
-        v-if="rule.failover?.enable"
-        :label="t('flow.failover.auto_failback')"
-      >
-        <n-switch v-model:value="rule.failover.auto_failback" />
-      </n-form-item>
-      <n-collapse
-        v-if="rule.failover && ordered_targets"
-        style="margin-bottom: 16px"
-      >
-        <n-collapse-item
-          :title="t('flow.failover.advanced')"
-          name="failover-advanced"
-        >
-          <n-form-item :label="t('flow.failover.bind_default')">
-            <n-switch
-              v-model:value="rule.failover.bind_default_flow"
-              @update:value="
-                !$event && (rule.failover.bind_router_traffic = false)
-              "
-            />
-          </n-form-item>
-          <n-form-item :label="t('flow.failover.bind_router')">
-            <n-switch
-              v-model:value="rule.failover.bind_router_traffic"
-              :disabled="!rule.failover.bind_default_flow"
-            />
-          </n-form-item>
-          <n-text depth="3">{{ t("flow.failover.binding_hint") }}</n-text>
-          <n-form-item
-            v-if="rule.failover.trigger !== 'link_state'"
-            :label="t('flow.failover.unknown_grace')"
-            ><n-input-number
-              v-model:value="rule.failover.unknown_grace_secs"
-              :min="0"
-              :max="600"
-              :clearable="false"
-          /></n-form-item>
-          <n-form-item
-            v-if="rule.failover.trigger !== 'link_state'"
-            :label="t('flow.failover.fail_open')"
-            ><n-switch v-model:value="rule.failover.fail_open_on_unknown"
-          /></n-form-item>
-          <n-form-item :label="t('flow.failover.failback_delay')"
-            ><n-input-number
-              v-model:value="rule.failover.failback_delay_secs"
-              :min="0"
-              :max="3600"
-              :clearable="false"
-          /></n-form-item>
-          <n-form-item :label="t('flow.failover.switch_hold')"
-            ><n-input-number
-              v-model:value="rule.failover.switch_hold_secs"
-              :min="0"
-              :max="3600"
-              :clearable="false"
-          /></n-form-item>
-          <n-form-item
-            v-for="key in [
-              'failure_connection_policy',
-              'recovery_connection_policy',
-            ] as const"
-            :key="key"
-            :label="t(`flow.failover.${key}`)"
-          >
-            <n-select
-              v-model:value="rule.failover[key]"
-              :options="[
-                {
-                  label: t('flow.failover.new_connections_only'),
-                  value: 'new_connections_only',
-                },
-                {
-                  label: t('flow.failover.reset_existing'),
-                  value: 'reset_existing',
-                },
-              ]"
-            />
-          </n-form-item>
-          <n-text depth="3">{{ t("flow.failover.connection_limits") }}</n-text>
-          <n-alert
-            v-if="
-              rule.failover.failure_connection_policy === 'new_connections_only'
-            "
-            type="warning"
-          >
-            {{ t("flow.failover.failed_connection_warning") }}
-          </n-alert>
-        </n-collapse-item>
-      </n-collapse>
-      <n-alert v-if="ordered_targets" type="info" style="margin-bottom: 16px">{{
-        t("flow.failover.hint")
-      }}</n-alert>
-      <n-button
-        v-if="ordered_targets && !rule.failover?.enable"
-        text
-        type="primary"
-        style="margin-bottom: 16px"
-        @click="restoreWeightedMode"
-        >{{ t("flow.failover.restore_weighted") }}</n-button
-      >
       <n-form-item label="">
         <template #label>
           <Notice>
             {{ t("flow.edit.target_rules_title") }}
             <template #msg>
-              {{ t("flow.edit.target_rules_desc_1") }}<br />
+              {{
+                t(
+                  failover
+                    ? "flow.edit.failover_priority_hint"
+                    : "flow.edit.target_rules_desc_1",
+                )
+              }}<br />
               {{ t("flow.edit.target_rules_desc_2") }}
             </template>
           </Notice>
         </template>
 
-        <FlowTargetRule
-          v-model:target_rules="rule.flow_targets"
-          :failover="ordered_targets"
-        >
-        </FlowTargetRule>
+        <n-flex vertical style="width: 100%">
+          <n-text v-if="failover" depth="3" style="font-size: 12px">
+            {{ t("flow.edit.failover_priority_hint") }}
+          </n-text>
+          <FlowTargetRule
+            v-model:target_rules="rule.flow_targets"
+            :failover="failover"
+          />
+        </n-flex>
       </n-form-item>
     </n-form>
     <template #footer>

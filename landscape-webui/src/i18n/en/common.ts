@@ -1,5 +1,7 @@
 export default {
   navigation: "Navigation",
+  expand_menu: "Expand menu",
+  collapse_menu: "Collapse menu",
   filters: "Filters",
   clear_filters: "Clear filters",
   show_details: "Show details",
@@ -21,12 +23,11 @@ export default {
   running: "Running",
   stopping: "Stopping",
   stopped: "Stopped",
+  enabled: "Enabled",
   disabled: "Disabled",
   failed: "Failed",
   confirm_stop: "Confirm stop?",
   created_at: "Created At",
-  create_bridge_device: "Create Bridge Device",
-  add_bridge: "Add Bridge",
   refresh: "Refresh",
   force_refresh: "Force Refresh",
   force_refresh_confirm:

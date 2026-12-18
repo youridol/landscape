@@ -2,9 +2,7 @@ use landscape_common::SYSCTL_IPV4_RP_FILTER_PATTERN;
 use landscape_common::net_proto::dhcp::{
     DhcpV4Option as DhcpOption, DhcpV4OptionCode as OptionCode, DhcpV4Options,
 };
-use landscape_common::sys_service::route_service::{
-    LanRouteInfo, LanRouteMode, RouteTargetInfo, WanRouteTarget,
-};
+use landscape_common::route::{LanRouteInfo, LanRouteMode, RouteTargetInfo, WanRouteTarget};
 use std::net::{IpAddr, Ipv4Addr};
 
 use super::fsm::LeaseParams;
@@ -78,7 +76,7 @@ pub(crate) async fn apply_lease(
     if !run_ip_cmd(&args).await {
         if changed {
             services.route_service.remove_ipv4_link_route(config.link_id).await;
-            services.route_service.remove_ipv4_lan_route(&config.iface_name).await;
+            services.route_service.remove_ipv4_wan_reachable(config.link_id).await;
             services.chain_dataplane.unbind_wan_ipv4();
         } else {
             *applied = prev;
@@ -89,6 +87,7 @@ pub(crate) async fn apply_lease(
     *applied = Some(AppliedAddr { ip: params.yiaddr, prefix: params.prefix as u8 });
 
     let lan_info = LanRouteInfo {
+        vid: None,
         ifindex: config.ifindex,
         iface_name: config.iface_name.clone(),
         iface_ip: IpAddr::V4(params.yiaddr),
@@ -96,7 +95,7 @@ pub(crate) async fn apply_lease(
         prefix: params.prefix as u8,
         mode: LanRouteMode::WanReachable,
     };
-    services.route_service.insert_ipv4_lan_route(&config.iface_name, lan_info).await;
+    services.route_service.insert_ipv4_wan_reachable(config.link_id, lan_info).await;
 
     let gateway_ip = match params.options.get(OptionCode::Router) {
         Some(DhcpOption::Router(router_ips)) => router_ips.first().copied(),
@@ -145,7 +144,7 @@ pub(crate) async fn release(
     }
 
     services.route_service.remove_ipv4_link_route(config.link_id).await;
-    services.route_service.remove_ipv4_lan_route(&config.iface_name).await;
+    services.route_service.remove_ipv4_wan_reachable(config.link_id).await;
     services.chain_dataplane.unbind_wan_ipv4();
 }
 

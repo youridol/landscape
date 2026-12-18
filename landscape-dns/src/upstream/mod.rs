@@ -10,7 +10,7 @@ use hickory_resolver::{
     net::{DnsError, NetError},
 };
 
-use landscape_common::dns::config::DnsUpstreamConfig;
+use landscape_common::domain::dns::config::DnsUpstreamConfig;
 
 use crate::domain::ParsedDomain;
 use legacy::provider::MarkConnectionProvider;
@@ -34,8 +34,6 @@ pub(crate) mod test_util;
 // difference never turns into copies.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum LandscapeResolver {
-    /// Keep the matching rule active and fail closed when its WAN has no DNS servers.
-    Unavailable,
     /// hickory's built-in name server pool.
     Legacy(Resolver<MarkConnectionProvider>),
     /// Native upstream pool, see `native`.
@@ -52,9 +50,6 @@ impl LandscapeResolver {
         // Reuse the wire name so valid DNS labels containing underscores survive IDNA parsing.
         let name = domain.as_dns_name().clone();
         match self {
-            Self::Unavailable => {
-                Err(NetError::from("no DNS servers configured for the active WAN"))
-            }
             Self::Legacy(resolver) => match resolver.lookup(name, query_type).await {
                 Ok(lookup) => Ok(DnsAnswer::from_message(Message::from(lookup))),
                 Err(NetError::Dns(DnsError::NoRecordsFound(negative))) => {
@@ -84,7 +79,6 @@ impl LandscapeResolver {
 impl fmt::Debug for LandscapeResolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unavailable => f.write_str("Unavailable WAN DNS"),
             Self::Legacy(resolver) => fmt::Debug::fmt(resolver, f),
             #[cfg(feature = "pool-native")]
             Self::Native(resolver) => fmt::Debug::fmt(resolver, f),
@@ -95,19 +89,10 @@ impl fmt::Debug for LandscapeResolver {
 pub(crate) fn create_resolver(
     flow_id: u32,
     mark_value: u32,
-    mut config: DnsUpstreamConfig,
+    config: DnsUpstreamConfig,
 ) -> Option<LandscapeResolver> {
-    if !config.bind_config.wan_servers.is_empty() {
-        config.ips = config.bind_config.server_ips(&config.ips);
-        if config.ips.is_empty() {
-            tracing::warn!(flow_id, upstream_id = %config.id, "no DNS servers for active WAN; failing closed");
-            return Some(LandscapeResolver::Unavailable);
-        }
-    }
     // Opt-in gate: only explicitly opted-in upstreams use the self-managed pool.
-    if config.use_experimental_pool.unwrap_or(false)
-        && (cfg!(feature = "pool-native") || config.bind_config.follow_flow.is_none())
-    {
+    if config.use_experimental_pool.unwrap_or(false) {
         #[cfg(feature = "pool-native")]
         {
             let provider =

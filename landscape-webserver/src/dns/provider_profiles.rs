@@ -1,10 +1,10 @@
 use axum::extract::{Path, State};
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
-use landscape_common::config::ConfigId;
-use landscape_common::dns::provider_profile::{
+use landscape_common::database::ConfigId;
+use landscape_common::database::controller::ConfigStoreController;
+use landscape_common::domain::dns::provider_profile::{
     DnsProviderCredentialCheckRequest, DnsProviderCredentialCheckResult, DnsProviderProfile,
 };
-use landscape_common::service::controller::ConfigStoreController;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -55,9 +55,7 @@ async fn create_provider_profile(
     State(app): State<LandscapeApp>,
     JsonBody(payload): JsonBody<DnsProviderProfile>,
 ) -> LandscapeApiResult<DnsProviderProfile> {
-    LandscapeApiResp::success(
-        app.managed.dns_provider_profile_service.checked_set_profile(payload).await?,
-    )
+    LandscapeApiResp::success(app.managed.dns_provider_profile_service.checked_set(payload).await?)
 }
 
 #[utoipa::path(
@@ -90,9 +88,7 @@ async fn update_provider_profile(
     JsonBody(mut payload): JsonBody<DnsProviderProfile>,
 ) -> LandscapeApiResult<DnsProviderProfile> {
     payload.id = id;
-    LandscapeApiResp::success(
-        app.managed.dns_provider_profile_service.checked_set_profile(payload).await?,
-    )
+    LandscapeApiResp::success(app.managed.dns_provider_profile_service.checked_set(payload).await?)
 }
 
 #[utoipa::path(
@@ -106,6 +102,6 @@ async fn delete_provider_profile(
     State(app): State<LandscapeApp>,
     Path(id): Path<ConfigId>,
 ) -> LandscapeApiResult<()> {
-    app.managed.dns_provider_profile_service.delete_profile(id).await?;
+    app.managed.dns_provider_profile_service.delete(id).await?;
     LandscapeApiResp::success(())
 }

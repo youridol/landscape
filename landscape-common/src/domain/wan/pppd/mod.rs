@@ -1,0 +1,110 @@
+pub mod config;
+
+use std::path::PathBuf;
+use std::{fs::OpenOptions, io::Write};
+
+use crate::database::ServiceConfigError;
+use crate::domain::wan::link::WanLinkConfigError;
+
+pub use config::*;
+
+const PPP_IFACE_NAME_MAX_LEN: usize = 15;
+
+pub fn validate_ppp_iface_name(iface_name: &str) -> Result<(), ServiceConfigError> {
+    let trimmed = iface_name.trim();
+    if trimmed.is_empty() {
+        return Err(WanLinkConfigError::EmptyPppIface.into());
+    }
+
+    if trimmed != iface_name
+        || iface_name.len() > PPP_IFACE_NAME_MAX_LEN
+        || !iface_name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(WanLinkConfigError::InvalidPppIface {
+            iface_name: iface_name.to_string(),
+            max_len: PPP_IFACE_NAME_MAX_LEN,
+        }
+        .into());
+    }
+
+    Ok(())
+}
+
+impl PPPDConfig {
+    pub fn delete_config(&self, ppp_iface_name: &str) {
+        if let Err(e) = validate_ppp_iface_name(ppp_iface_name) {
+            tracing::error!("invalid PPP interface name for delete_config: {e}");
+            return;
+        }
+
+        let _ = std::fs::remove_file(PathBuf::from("/etc/ppp/peers").join(ppp_iface_name));
+    }
+
+    #[allow(clippy::result_unit_err)] // 内部 API：调用方只关心成功与否
+    pub fn write_config(&self, attach_iface_name: &str, ppp_iface_name: &str) -> Result<(), ()> {
+        if let Err(e) = validate_ppp_iface_name(ppp_iface_name) {
+            tracing::error!("invalid PPP interface name for write_config: {e}");
+            return Err(());
+        }
+
+        let path = PathBuf::from("/etc/ppp/peers");
+        if !path.exists() {
+            tracing::error!(
+                "The directory /etc/ppp/peers does not exist, please check whether ppp is installed"
+            );
+            return Err(());
+        }
+
+        let Ok(mut file) = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .create(true)
+            .open(path.join(ppp_iface_name))
+        else {
+            tracing::error!("Error opening file handle");
+            return Err(());
+        };
+
+        let ac_line = self
+            .ac
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|ac| format!("pppoe-ac \"{}\"\n", ac))
+            .unwrap_or_default();
+
+        let config = format!(
+            r#"
+# 此文件每次启动 pppd 都会被复写, 所以修改此文件不会有任何效果, 仅作为检查启动配置
+# This file is truncated each time pppd is started, so editing this file has no effect.
+noipdefault
+hide-password
+lcp-echo-interval 30
+lcp-echo-failure 4
+noauth
+persist
+#mtu 1492
+maxfail 1
+#holdoff 20
+plugin {plugin}
+nic-{ifacename}
+{ac_line}
+user "{user}"
+password "{pass}"
+ifname {ppp_iface_name}
+"#,
+            plugin = self.plugin,
+            ifacename = attach_iface_name,
+            ac_line = ac_line,
+            user = self.peer_id,
+            pass = self.password,
+            ppp_iface_name = ppp_iface_name
+        );
+        let Ok(_) = file.write_all(config.as_bytes()) else {
+            tracing::error!("Error writing configuration file bytes");
+            return Err(());
+        };
+
+        Ok(())
+    }
+}

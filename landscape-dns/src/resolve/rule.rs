@@ -8,12 +8,12 @@ use hickory_proto::rr::{
 use uuid::Uuid;
 
 use crate::resolve::answer::DnsAnswer;
-use landscape_common::dns::error::{DnsResult, DnsServiceError};
-use landscape_common::dns::redirect::DnsRedirectAnswerMode;
-use landscape_common::flow::mark::{FlowMark, SocketMark};
+use landscape_common::domain::dns::error::{DnsResult, DnsServiceError};
+use landscape_common::domain::dns::redirect::DnsRedirectAnswerMode;
+use landscape_common::domain::flow::mark::{FlowMark, SocketMark};
 use landscape_common::{
-    dns::{config::DnsUpstreamConfig, rule::FilterResult},
-    flow::DnsRuntimeMarkInfo,
+    domain::dns::{config::DnsUpstreamConfig, rule::FilterResult},
+    domain::flow::DnsRuntimeMarkInfo,
 };
 
 use crate::domain::ParsedDomain;
@@ -120,6 +120,8 @@ pub struct ResolveRuleParams {
     pub order: u32,
     pub filter: FilterResult,
     pub mark: FlowMark,
+    /// CAKE tin minor: `1..=4` selects a class, `QOS_UNSET` means unset.
+    pub qos: u8,
     pub upstream: DnsUpstreamConfig,
     pub matcher: RuntimeRuleMatcher,
     pub flow_id: u32,
@@ -146,6 +148,7 @@ impl DNSResolveRuntime {
             order,
             filter,
             mark: mark_config,
+            qos,
             upstream,
             matcher,
             flow_id,
@@ -161,7 +164,7 @@ impl DNSResolveRuntime {
             return None;
         };
 
-        let mark = DnsRuntimeMarkInfo { mark: mark_config, priority: order as u16 };
+        let mark = DnsRuntimeMarkInfo { mark: mark_config, priority: order as u16, qos };
         Some(DNSResolveRuntime {
             matcher,
             rule_id,
@@ -174,11 +177,10 @@ impl DNSResolveRuntime {
         })
     }
 
-    /// Answers are reusable only while the winning rule and upstream resolver
-    /// are unchanged. Carrier WAN changes create a new resolver instance.
     pub(crate) fn can_reuse_answers_with(&self, next: &Self) -> bool {
         self.rule_id == next.rule_id
             && self.filter == next.filter
+            && self.mark.qos == next.mark.qos
             && self.enable_ip_validation == next.enable_ip_validation
             && Arc::ptr_eq(&self.resolver, &next.resolver)
     }
@@ -241,7 +243,7 @@ impl DNSResolveRuntime {
                 return DnsServiceError::Timeout;
             }
             tracing::error!(flow_id = self.flow_id, rule_id = %self.rule_id, domain = %domain.raw(), %err, "DNS resolution failed");
-            DnsServiceError::Internal(err.to_string())
+            DnsServiceError::Internal
         })
     }
 
@@ -310,7 +312,7 @@ fn is_global_ipv6(addr: &std::net::Ipv6Addr) -> bool {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use landscape_common::dns::{
+    use landscape_common::domain::dns::{
         redirect::DnsRedirectAnswerMode,
         rule::{DomainConfig, DomainMatchType},
     };

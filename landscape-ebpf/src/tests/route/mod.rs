@@ -6,6 +6,12 @@ pub(crate) mod test_route {
 mod packet;
 
 #[cfg(test)]
+mod five_tuple;
+#[cfg(test)]
+mod l4_port_rules;
+#[cfg(test)]
+mod qos_classification;
+#[cfg(test)]
 mod tc_lan_ingress;
 #[cfg(test)]
 mod tc_lan_ingress_v6;
@@ -36,3 +42,5 @@ mod test_route_slot;
 mod test_route_wan_cache;
 #[cfg(all(test, feature = "test-misc"))]
 mod xdp_wan_intro;
+#[cfg(test)]
+mod xdp_wan_route;

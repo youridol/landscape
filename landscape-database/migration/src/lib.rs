@@ -1,12 +1,3 @@
-mod m20261102_000000_flow_failover;
-mod m20261102_010000_dns_wan_upstreams;
-mod m20261217_000000_acl_l7_rule;
-mod m20261217_010000_acl_l7_rule_protocols;
-mod m20261217_020000_acl_l7_rule_valid_until;
-mod m20261217_030000_learned_feature;
-mod m20261217_040000_acl_l7_rule_enforcement;
-mod m20261217_050000_acl_l7_rule_rate_limit_scope;
-mod m20261217_060000_behavior_terminal;
 pub use sea_orm_migration::prelude::*;
 
 pub mod runner;
@@ -68,6 +59,25 @@ mod m20261008_095616_wan_links;
 mod m20261008_235359_wan_link_chain_id;
 mod m20261008_240001_wan_link_health_check;
 mod m20261031_053957_ddns_per_record_limit;
+mod m20261127_000000_wan_link_pd_default_router;
+mod m20261127_000001_flow_balance_mode;
+mod m20261204_000000_iface_create_dev_type_json;
+mod m20261207_000000_wan_link_vlan;
+mod m20261210_000000_wan_link_shaper;
+mod m20261210_000001_flow_rule_qos;
+mod m20261211_000000_container_network;
+mod m20261211_000001_container;
+mod m20261216_000000_lan_networks;
+mod m20261216_000001_lan_service_bindings;
+mod m20261216_000002_static_routes;
+mod m20261216_000003_dashboard_layout;
+mod m20261217_000000_acl_l7_rule;
+mod m20261217_010000_acl_l7_rule_protocols;
+mod m20261217_020000_acl_l7_rule_valid_until;
+mod m20261217_030000_learned_feature;
+mod m20261217_040000_acl_l7_rule_enforcement;
+mod m20261217_050000_acl_l7_rule_rate_limit_scope;
+mod m20261217_060000_behavior_terminal;
 mod tables;
 
 pub struct Migrator;
@@ -133,8 +143,18 @@ impl MigratorTrait for Migrator {
             Box::new(m20261008_235359_wan_link_chain_id::Migration),
             Box::new(m20261008_240001_wan_link_health_check::Migration),
             Box::new(m20261031_053957_ddns_per_record_limit::Migration),
-            Box::new(m20261102_000000_flow_failover::Migration),
-            Box::new(m20261102_010000_dns_wan_upstreams::Migration),
+            Box::new(m20261127_000000_wan_link_pd_default_router::Migration),
+            Box::new(m20261127_000001_flow_balance_mode::Migration),
+            Box::new(m20261204_000000_iface_create_dev_type_json::Migration),
+            Box::new(m20261207_000000_wan_link_vlan::Migration),
+            Box::new(m20261210_000000_wan_link_shaper::Migration),
+            Box::new(m20261210_000001_flow_rule_qos::Migration),
+            Box::new(m20261211_000000_container_network::Migration),
+            Box::new(m20261211_000001_container::Migration),
+            Box::new(m20261216_000000_lan_networks::Migration),
+            Box::new(m20261216_000001_lan_service_bindings::Migration),
+            Box::new(m20261216_000002_static_routes::Migration),
+            Box::new(m20261216_000003_dashboard_layout::Migration),
             Box::new(m20261217_000000_acl_l7_rule::Migration),
             Box::new(m20261217_010000_acl_l7_rule_protocols::Migration),
             Box::new(m20261217_020000_acl_l7_rule_valid_until::Migration),

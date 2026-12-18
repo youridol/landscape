@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use landscape_common::sys_service::gateway::{
+use landscape_common::domain::gateway::{
     ClientIpHeaderPolicy, HttpUpstreamTarget, LoadBalanceMethod, PathRewriteMode,
     ProxyHeaderConflictMode,
 };
@@ -754,7 +754,7 @@ fn log_proxy_error(ctx: &ProxyCtx, error: &pingora::Error, response: &GatewayErr
 mod tests {
     use super::*;
 
-    use landscape_common::sys_service::gateway::{
+    use landscape_common::domain::gateway::{
         ClientIpHeaderPolicy, HttpPathGroup, HttpUpstreamConfig, HttpUpstreamMatchRule,
         HttpUpstreamRuleConfig, ProxyHeaderConflictMode, ProxyRequestHeader,
     };
@@ -925,7 +925,7 @@ mod tests {
         );
         assert!(matches!(
             CompiledGatewayRoutes::compile(&[invalid]),
-            Err(landscape_common::sys_service::gateway::GatewayError::DomainsRequired { .. })
+            Err(landscape_common::domain::gateway::GatewayRuleConfigError::DomainsRequired { .. })
         ));
     }
 
@@ -966,7 +966,7 @@ mod tests {
 
     #[test]
     fn compile_failure_keeps_the_published_http_and_sni_routes() {
-        use landscape_common::sys_service::gateway::GatewayError;
+        use landscape_common::domain::gateway::GatewayRuleConfigError;
         let http =
             rule("http", &["api.example.com"], HttpUpstreamMatchRule::Host { path_groups: vec![] });
         let sni = rule("sni", &["tls.example.com"], HttpUpstreamMatchRule::SniProxy);
@@ -979,7 +979,7 @@ mod tests {
             value: "bad\r\nvalue".to_string(),
         });
         let result = CompiledGatewayRoutes::compile(&[invalid.clone(), sni]);
-        assert!(matches!(result, Err(GatewayError::InvalidHeaderValue { .. })));
+        assert!(matches!(result, Err(GatewayRuleConfigError::InvalidHeaderValue { .. })));
         assert!(Arc::ptr_eq(&before, &shared.load_full()));
         assert_eq!(
             before.match_http_route(Some("api.example.com"), "/").unwrap().rule_name,
@@ -991,13 +991,13 @@ mod tests {
         invalid.upstream.request_headers[0].value = "valid".to_string();
         assert!(matches!(
             CompiledGatewayRoutes::compile(&[invalid]),
-            Err(GatewayError::InvalidHeaderName { .. })
+            Err(GatewayRuleConfigError::InvalidHeaderName { .. })
         ));
     }
 
     #[test]
     fn compilation_rejects_invalid_and_duplicate_path_groups() {
-        use landscape_common::sys_service::gateway::GatewayError;
+        use landscape_common::domain::gateway::GatewayRuleConfigError;
         let group = |prefix: &str| HttpPathGroup {
             prefix: prefix.to_string(),
             rewrite_mode: PathRewriteMode::Preserve,
@@ -1010,7 +1010,7 @@ mod tests {
         );
         assert!(matches!(
             CompiledGatewayRoutes::compile(&[invalid]),
-            Err(GatewayError::InvalidPathPrefix { .. })
+            Err(GatewayRuleConfigError::InvalidPathPrefix { .. })
         ));
         let duplicate = rule(
             "duplicate",
@@ -1019,7 +1019,7 @@ mod tests {
         );
         assert!(matches!(
             CompiledGatewayRoutes::compile(&[duplicate]),
-            Err(GatewayError::DuplicatePathGroupPrefix { .. })
+            Err(GatewayRuleConfigError::DuplicatePathGroupPrefix { .. })
         ));
     }
 

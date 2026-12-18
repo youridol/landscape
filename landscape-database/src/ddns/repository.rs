@@ -1,13 +1,12 @@
 use landscape_common::database::error::DbError;
-use landscape_common::database::validator::StoreValidator;
-use landscape_common::ddns::{DdnsJob, DdnsSource};
-use landscape_common::service::ServiceConfigError;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use landscape_common::domain::ddns::{DdnsJob, DdnsSource};
+use sea_orm::{ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter};
 
 use super::entity::{Column, DdnsJobActiveModel, DdnsJobEntity, DdnsJobModel};
 use crate::DBId;
 use crate::repository::Repository;
-use crate::wan_link::repository::{WanLinkRepository, resolve_wan_link_name};
+use crate::validator::{RepoValidator, reject};
+use crate::wan_link::repository::{net_iface_map, resolve_wan_link_name};
 
 #[derive(Clone)]
 pub struct DdnsJobRepository {
@@ -20,8 +19,13 @@ impl DdnsJobRepository {
     }
 
     pub async fn find_enabled(&self) -> Result<Vec<DdnsJob>, DbError> {
-        let models = DdnsJobEntity::find().filter(Column::Enable.eq(true)).all(self.db()).await?;
-        Ok(models.into_iter().map(Into::into).collect())
+        use crate::repository::TryFromModel;
+        let models = DdnsJobEntity::find()
+            .filter(Column::Enable.eq(true))
+            .all(self.db())
+            .await
+            .map_err(DbError::database)?;
+        models.into_iter().map(DdnsJob::try_from_model).collect()
     }
 }
 
@@ -35,19 +39,25 @@ crate::impl_repository!(
 );
 
 #[async_trait::async_trait]
-impl StoreValidator<DdnsJob> for DdnsJobRepository {
-    async fn check_zone(&self, _config: &DdnsJob) -> Result<(), ServiceConfigError> {
+impl RepoValidator<DdnsJob> for DdnsJobRepository {
+    async fn check_zone(
+        &self,
+        _txn: &DatabaseTransaction,
+        _config: &DdnsJob,
+    ) -> Result<(), DbError> {
         Ok(())
     }
 
     /// WAN sources reference wan links by uuid (`local_wan.link_id`,
     /// `enrolled_device.wan_pd_link_id`); resolve strictly and refresh the
     /// net-iface name mirrors.
-    async fn validate_cross(&self, config: &mut DdnsJob) -> Result<(), ServiceConfigError> {
-        let links = WanLinkRepository::new(self.db.clone())
-            .net_iface_map()
-            .await
-            .map_err(ServiceConfigError::internal)?;
+    async fn validate_cross(
+        &self,
+        txn: &DatabaseTransaction,
+        config: &mut DdnsJob,
+    ) -> Result<(), DbError> {
+        config.normalize_for_save().map_err(reject)?;
+        let links = net_iface_map(txn).await?;
         for source in &mut config.sources {
             match source {
                 DdnsSource::LocalWan { link_id, iface_name, .. } => {
@@ -72,8 +82,8 @@ impl StoreValidator<DdnsJob> for DdnsJobRepository {
 #[cfg(test)]
 mod tests {
     use landscape_common::database::store::ConfigStore;
-    use landscape_common::ddns::{DdnsJob, DdnsRecordConfig, DdnsSource, IpFamily};
-    use landscape_common::wan_link::{WanLinkConfig, WanLinkKind};
+    use landscape_common::domain::ddns::{DdnsJob, DdnsRecordConfig, DdnsSource, IpFamily};
+    use landscape_common::domain::wan::link::{WanLinkConfig, WanLinkKind};
     use sea_orm::prelude::Uuid;
 
     use crate::provider::LandscapeDBServiceProvider;
@@ -85,6 +95,7 @@ mod tests {
             attach_iface_name: attach.to_string(),
             link_chain_id: 0,
             kind,
+            vlan: Default::default(),
             v4: Default::default(),
             pd: Default::default(),
             nat: Default::default(),
@@ -125,7 +136,7 @@ mod tests {
         let profile_id = Uuid::new_v4();
         provider
             .dns_provider_profile_store()
-            .upsert(landscape_common::dns::provider_profile::DnsProviderProfile {
+            .upsert(landscape_common::domain::dns::provider_profile::DnsProviderProfile {
                 id: profile_id,
                 name: "profile".to_string(),
                 provider_config: Default::default(),

@@ -1,5 +1,6 @@
-use crate::repository::{FlowFilterExpr, UpdateActiveModel};
-use landscape_common::dns::redirect::{DNSRedirectRule, DnsRedirectAnswerMode};
+use crate::repository::{FlowFilterExpr, TryFromModel, UpdateActiveModel, decode_json};
+use landscape_common::database::error::DbError;
+use landscape_common::domain::dns::redirect::{DNSRedirectRule, DnsRedirectAnswerMode};
 use migration::SimpleExpr;
 use sea_orm::{ActiveValue::Set, entity::prelude::*};
 use serde::{Deserialize, Serialize};
@@ -65,20 +66,20 @@ impl ActiveModelBehavior for ActiveModel {
 }
 
 /// 从 Model 转换到 DNSRedirectRule
-impl From<Model> for DNSRedirectRule {
-    fn from(entity: Model) -> Self {
-        DNSRedirectRule {
+impl TryFromModel<Model> for DNSRedirectRule {
+    fn try_from_model(entity: Model) -> Result<Self, DbError> {
+        Ok(DNSRedirectRule {
             id: entity.id,
             name: entity.name,
             remark: entity.remark,
             enable: entity.enable,
-            match_rules: serde_json::from_value(entity.match_rules).unwrap(),
+            match_rules: decode_json(entity.match_rules, "match_rules")?,
             answer_mode: DnsRedirectAnswerMode::from_db_value(&entity.answer_mode),
-            result_info: serde_json::from_value(entity.result_info).unwrap(),
+            result_info: decode_json(entity.result_info, "result_info")?,
             block_metadata_queries: entity.block_metadata_queries,
-            apply_flows: serde_json::from_value(entity.apply_flows).unwrap(),
+            apply_flows: decode_json(entity.apply_flows, "apply_flows")?,
             update_at: entity.update_at,
-        }
+        })
     }
 }
 
@@ -107,7 +108,7 @@ impl UpdateActiveModel<ActiveModel> for DNSRedirectRule {
 }
 
 impl FlowFilterExpr for DNSRedirectRuleConfigModel {
-    fn get_flow_filter(id: landscape_common::config::FlowId) -> SimpleExpr {
+    fn get_flow_filter(id: landscape_common::database::FlowId) -> SimpleExpr {
         let search_exp = Expr::cust_with_values(
             "EXISTS (SELECT 1 FROM json_each(apply_flows) WHERE json_each.value = ?)",
             vec![Value::Int(Some(id as i32))],

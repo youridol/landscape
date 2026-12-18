@@ -1,19 +1,19 @@
 use axum::extract::{Path, State};
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
-use landscape_common::service::controller::ConfigStoreFlowController;
+use landscape_common::database::controller::ConfigStoreFlowController;
 use landscape_common::{
-    config::ConfigId, config::FlowId, service::controller::ConfigStoreController,
+    database::ConfigId, database::FlowId, database::controller::ConfigStoreController,
 };
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use landscape_common::flow::FlowRuleError;
+use landscape_common::domain::flow::{FlowRuleConfigError, FlowRuleError};
 
 use crate::LandscapeApp;
 use crate::api::JsonBody;
 use crate::{api::LandscapeApiResp, error::LandscapeApiResult};
 
-use landscape_common::flow::api::ApiFlowConfig;
+use landscape_common::domain::flow::api::ApiFlowConfig;
 
 pub fn get_flow_rule_config_paths() -> OpenApiRouter<LandscapeApp> {
     OpenApiRouter::new()
@@ -55,7 +55,7 @@ async fn get_flow_rule_by_flow_id(
     if let Some(config) = result.into_iter().next() {
         LandscapeApiResp::success(config.into())
     } else {
-        Err(FlowRuleError::NotFound(Default::default()))?
+        Err(FlowRuleError::Config(FlowRuleConfigError::NotFound(Default::default())))?
     }
 }
 
@@ -73,12 +73,7 @@ async fn get_flow_rule(
     State(state): State<LandscapeApp>,
     Path(id): Path<ConfigId>,
 ) -> LandscapeApiResult<ApiFlowConfig> {
-    let result = state.managed.flow_rule_service.find_by_id(id).await?;
-    if let Some(config) = result {
-        LandscapeApiResp::success(config.into())
-    } else {
-        Err(FlowRuleError::NotFound(id))?
-    }
+    LandscapeApiResp::success(state.managed.flow_rule_service.find_or_err(id).await?.into())
 }
 
 #[utoipa::path(
@@ -101,15 +96,12 @@ async fn add_flow_rule(
     path = "/rules/{id}",
     tag = "Flow Rules",
     params(("id" = Uuid, Path, description = "Flow rule config ID")),
-    responses(
-        (status = 200, description = "Success"),
-        (status = 404, description = "Not found")
-    )
+    responses((status = 200, description = "Deleted or already absent"))
 )]
 async fn del_flow_rule(
     State(state): State<LandscapeApp>,
     Path(id): Path<ConfigId>,
 ) -> LandscapeApiResult<()> {
-    state.managed.flow_rule_service.delete_flow_cascade(id).await?;
+    state.managed.flow_rule_service.delete(id).await?;
     LandscapeApiResp::success(())
 }

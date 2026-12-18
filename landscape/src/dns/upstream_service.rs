@@ -1,9 +1,9 @@
 use landscape_common::{
+    database::controller::ConfigStoreController,
     database::error::DbError,
     database::store::{Change, ConfigStore},
-    dns::config::DnsUpstreamConfig,
+    domain::dns::config::DnsUpstreamConfig,
     event::dns::DnsEvent,
-    service::controller::ConfigStoreController,
 };
 use landscape_database::{
     dns_upstream::repository::DnsUpstreamRepository, provider::LandscapeDBServiceProvider,
@@ -26,11 +26,6 @@ impl DnsUpstreamService {
         Self { store, dns_events_tx }
     }
 
-    /// Blind server-authoritative write (startup seeding), no event dispatch.
-    pub async fn upsert_seed(&self, config: DnsUpstreamConfig) -> Result<(), DbError> {
-        self.store.upsert(config).await.map(|_| ())
-    }
-
     /// Batch reads by id used by the DNS runtime builder.
     pub async fn find_ids(&self, ids: Vec<Uuid>) -> Result<Vec<DnsUpstreamConfig>, DbError> {
         self.store.find_ids(ids).await
@@ -47,12 +42,8 @@ impl ConfigStoreController for DnsUpstreamService {
         &self.store
     }
 
-    async fn delete(&self, id: Uuid) -> Result<Option<DnsUpstreamConfig>, DbError> {
-        let old = self.store.delete_unreferenced(id).await?;
-        if let Some(old) = &old {
-            self.notify_deleted(old.clone()).await;
-        }
-        Ok(old)
+    fn not_found(id: Self::Id) -> landscape_common::database::ServiceConfigError {
+        landscape_common::domain::dns::upstream::DnsUpstreamError::NotFound(id).into()
     }
 
     async fn notify_changed(&self, changes: Vec<Change<Self::Config>>) {

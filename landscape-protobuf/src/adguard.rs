@@ -4,8 +4,8 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr},
 };
 
-use landscape_common::config_service::geo::{GeoError, GeoSiteFileConfig};
-use landscape_common::dns::rule::DomainMatchType;
+use landscape_common::domain::dns::rule::DomainMatchType;
+use landscape_common::domain::geo::{GeoError, GeoServiceError, GeoSiteFileConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdguardRule {
@@ -293,12 +293,14 @@ where
     let mut negative_rules = Vec::new();
     loop {
         if should_stop() {
-            return Err(GeoError::TaskCancelled);
+            return Err(GeoError::Service(GeoServiceError::TaskCancelled));
         }
         line_bytes.clear();
-        let read = reader
-            .read_until(b'\n', &mut line_bytes)
-            .map_err(|error| GeoError::RawDatReadFailed(format!("adguard read failed: {error}")))?;
+        let read = reader.read_until(b'\n', &mut line_bytes).map_err(|error| {
+            GeoError::Service(GeoServiceError::raw_dat_read_failed(format_args!(
+                "adguard read failed: {error}"
+            )))
+        })?;
         if read == 0 {
             break;
         }
@@ -358,7 +360,7 @@ where
         loop {
             if (self.should_stop)() {
                 self.finished = true;
-                return Some(Err(GeoError::TaskCancelled));
+                return Some(Err(GeoError::Service(GeoServiceError::TaskCancelled)));
             }
 
             while let Some(candidate) = self.pending.pop_front() {
@@ -388,8 +390,8 @@ where
                 Ok(read) => read,
                 Err(error) => {
                     self.finished = true;
-                    return Some(Err(GeoError::RawDatReadFailed(format!(
-                        "adguard read failed: {error}"
+                    return Some(Err(GeoError::Service(GeoServiceError::raw_dat_read_failed(
+                        format_args!("adguard read failed: {error}"),
                     ))));
                 }
             };
@@ -492,7 +494,7 @@ fn parse_adguard_candidate_line(line: &str) -> Vec<AdguardRule> {
 
 #[cfg(test)]
 mod tests {
-    use landscape_common::dns::rule::DomainMatchType;
+    use landscape_common::domain::dns::rule::DomainMatchType;
 
     use super::parse_adguard_rules;
 

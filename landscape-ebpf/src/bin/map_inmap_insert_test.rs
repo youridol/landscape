@@ -1,6 +1,6 @@
 use std::net::Ipv4Addr;
 
-use landscape_common::flow::{FlowMarkInfo, mark::FlowMark};
+use landscape_common::domain::flow::{FlowMarkInfo, mark::FlowMark};
 
 // cargo run --package landscape-ebpf --bin map_inmap_insert_test
 pub fn main() {
@@ -19,6 +19,7 @@ pub fn main() {
             mark: FlowMark::default().into(),
             ip: std::net::IpAddr::V4(Ipv4Addr::BROADCAST),
             priority: 0,
+            qos: 0,
         }],
     );
 
@@ -29,6 +30,7 @@ pub fn main() {
             mark: FlowMark::default().into(),
             ip: std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
             priority: 1,
+            qos: 0,
         }],
     );
 

@@ -2,8 +2,8 @@ use axum::extract::{DefaultBodyLimit, Multipart, Query, State};
 use landscape::boot::prepare_init_config_import;
 use landscape::sys_service::config_service::LandscapeConfigService;
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
-use landscape_common::config::{InitConfig, InitConfigError};
 use landscape_common::database::error::DbError;
+use landscape_common::domain::init::{InitConfig, InitConfigError};
 use landscape_common::{INIT_FILE_NAME, INIT_LOCK_FILE_NAME};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -86,6 +86,7 @@ pub fn get_sys_config_paths() -> OpenApiRouter<LandscapeApp> {
         ))
         .routes(routes!(super::ui_config::get_ui_config_fast))
         .routes(routes!(super::ui_config::get_ui_config, super::ui_config::update_ui_config))
+        .merge(super::dashboard::paths())
         .merge(super::metric_config::paths())
         .routes(routes!(
             super::dns_config::get_dns_cache_config,
@@ -117,7 +118,10 @@ async fn export_init_config(
 ) -> LandscapeApiResult<ExportInitConfigResponse> {
     let config = config.export_init_config().await?;
     let version = config.version.clone();
-    let content = toml::to_string(&config).map_err(InitConfigError::ExportSerialization)?;
+    let content = toml::to_string(&config).map_err(|e| {
+        tracing::error!("failed to serialize exported init config: {e}");
+        InitConfigError::ExportSerialization
+    })?;
 
     LandscapeApiResp::success(ExportInitConfigResponse {
         filename: init_config_filename(&version),
@@ -220,8 +224,8 @@ mod tests {
     };
     use landscape_common::{
         INIT_FILE_NAME, INIT_LOCK_FILE_NAME, LAND_CONFIG, VERSION,
-        config::{InitConfig, InitConfigError},
-        sys_service::gateway::ClientIpHeaderPolicy,
+        domain::gateway::ClientIpHeaderPolicy,
+        domain::init::{InitConfig, InitConfigError},
     };
     use tower::ServiceExt;
 
@@ -250,7 +254,7 @@ mod tests {
 
     async fn read_upload_from_body(
         body: String,
-    ) -> Result<Vec<u8>, landscape_common::config::InitConfigError> {
+    ) -> Result<Vec<u8>, landscape_common::domain::init::InitConfigError> {
         let app = Router::new().route(
             "/",
             post(|multipart: Multipart| async move {
@@ -325,9 +329,12 @@ targets = [{{ address = "127.0.0.1", port = 443 }}]
                 let error = import_init_config_content(home.path(), &content, upload_only)
                     .await
                     .unwrap_err();
-                let LandscapeApiError::InitConfig(InitConfigError::Invalid { reason }) = error
-                else {
-                    panic!("expected invalid import error, got {error:?}");
+                let reason = match error {
+                    LandscapeApiError::InitConfig(InitConfigError::Invalid { reason }) => reason,
+                    LandscapeApiError::InitConfig(InitConfigError::Gateway(error)) => {
+                        error.to_string()
+                    }
+                    other => panic!("expected invalid import error, got {other:?}"),
                 };
                 assert!(reason.contains(expected_error), "unexpected validation error: {reason}");
                 for (name, content) in original_files {

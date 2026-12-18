@@ -1,12 +1,10 @@
 use axum::extract::{Path, State};
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
-use landscape_common::config::{ConfigId, FlowId};
-use landscape_common::flow::ip_mark::WanIpRuleConfig;
-use landscape_common::service::controller::{ConfigStoreController, ConfigStoreFlowController};
+use landscape_common::database::controller::{ConfigStoreController, ConfigStoreFlowController};
+use landscape_common::database::{ConfigId, FlowId};
+use landscape_common::domain::flow::ip_mark::WanIpRuleConfig;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
-
-use landscape_common::flow::ip_mark::DstIpRuleError;
 
 use crate::LandscapeApp;
 use crate::api::JsonBody;
@@ -18,18 +16,6 @@ pub fn get_dst_ip_rule_config_paths() -> OpenApiRouter<LandscapeApp> {
         .routes(routes!(add_many_dst_ip_rules))
         .routes(routes!(get_dst_ip_rule, modify_dst_ip_rules, del_dst_ip_rule))
         .routes(routes!(get_flow_dst_ip_rules))
-}
-
-async fn ensure_flow_id_unchanged(
-    state: &LandscapeApp,
-    config: &WanIpRuleConfig,
-) -> Result<(), DstIpRuleError> {
-    if let Ok(Some(existing)) = state.managed.dst_ip_rule_service.find_by_id(config.id).await
-        && existing.flow_id != config.flow_id
-    {
-        return Err(DstIpRuleError::CannotChangeFlow(config.id));
-    }
-    Ok(())
 }
 
 #[utoipa::path(
@@ -75,12 +61,7 @@ async fn get_dst_ip_rule(
     State(state): State<LandscapeApp>,
     Path(id): Path<ConfigId>,
 ) -> LandscapeApiResult<WanIpRuleConfig> {
-    let result = state.managed.dst_ip_rule_service.find_by_id(id).await?;
-    if let Some(config) = result {
-        LandscapeApiResp::success(config)
-    } else {
-        Err(DstIpRuleError::NotFound(id))?
-    }
+    LandscapeApiResp::success(state.managed.dst_ip_rule_service.find_or_err(id).await?)
 }
 
 #[utoipa::path(
@@ -96,7 +77,6 @@ async fn modify_dst_ip_rules(
     Path(_id): Path<ConfigId>,
     JsonBody(rule): JsonBody<WanIpRuleConfig>,
 ) -> LandscapeApiResult<WanIpRuleConfig> {
-    ensure_flow_id_unchanged(&state, &rule).await?;
     let result = state.managed.dst_ip_rule_service.checked_set(rule).await?;
     LandscapeApiResp::success(result)
 }
@@ -112,7 +92,6 @@ async fn add_dst_ip_rules(
     State(state): State<LandscapeApp>,
     JsonBody(rule): JsonBody<WanIpRuleConfig>,
 ) -> LandscapeApiResult<WanIpRuleConfig> {
-    ensure_flow_id_unchanged(&state, &rule).await?;
     let result = state.managed.dst_ip_rule_service.checked_set(rule).await?;
     LandscapeApiResp::success(result)
 }
@@ -128,9 +107,6 @@ async fn add_many_dst_ip_rules(
     State(state): State<LandscapeApp>,
     JsonBody(rules): JsonBody<Vec<WanIpRuleConfig>>,
 ) -> LandscapeApiResult<()> {
-    for rule in &rules {
-        ensure_flow_id_unchanged(&state, rule).await?;
-    }
     state.managed.dst_ip_rule_service.checked_set_list(rules).await?;
     LandscapeApiResp::success(())
 }
@@ -140,10 +116,7 @@ async fn add_many_dst_ip_rules(
     path = "/dst_ip_rules/{id}",
     tag = "Destination IP Rules",
     params(("id" = Uuid, Path, description = "Destination IP rule ID")),
-    responses(
-        (status = 200, description = "Success"),
-        (status = 404, description = "Not found")
-    )
+    responses((status = 200, description = "Deleted or already absent"))
 )]
 async fn del_dst_ip_rule(
     State(state): State<LandscapeApp>,

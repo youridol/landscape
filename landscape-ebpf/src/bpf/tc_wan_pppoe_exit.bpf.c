@@ -7,6 +7,7 @@
 #include "base/pppoe_def.h"
 
 #include "chain/tc_exit_redirect.h"
+#include "chain/vlan_encap.h"
 
 char LICENSE[] SEC("license") = "GPL";
 
@@ -22,6 +23,10 @@ struct pppoe_egress_tmpl {
 } __attribute__((packed));
 
 const volatile struct pppoe_egress_tmpl pppoe_tmpl = {};
+const volatile struct vlan_egress_cfg vlan_cfg = {};
+// This link's chain id. Stamped into skb->mark on egress so the HTB
+// dispatcher's fw filter routes the packet into this link's class.
+const volatile u32 current_chain = 0;
 
 // Native PPPoE terminal: the dedicated exit encapsulates with the
 // per-link session template before the shared neighbour finish.
@@ -38,7 +43,7 @@ static __always_inline void tc_pppoe_encap(struct __sk_buff *skb) {
     if ((void *)(eth + 1) > data_end) return;
 
     u64 adj_flag = is_v6 ? BPF_F_ADJ_ROOM_ENCAP_L3_IPV6 : BPF_F_ADJ_ROOM_ENCAP_L3_IPV4;
-
+    adj_flag = adj_flag | BPF_F_ADJ_ROOM_FIXED_GSO;
     struct pppoe_egress_tmpl hdr = pppoe_tmpl;
     hdr.length = bpf_htons(skb->len - 14 + 2);
     hdr.protocol = is_v6 ? ETH_P_PPP_IPV6 : ETH_P_PPP_IPV4;
@@ -51,6 +56,18 @@ static __always_inline void tc_pppoe_encap(struct __sk_buff *skb) {
 
 SEC("tc/egress")
 int tc_wan_pppoe_exit_redirect(struct __sk_buff *skb) {
+    // Fold the CAKE tin minor (already in skb->priority low bits) into the
+    // leaf cake handle (0x100 + chain id) before stamping the chain id.
+    // Unclassified defaults to Best Effort so cake never falls back to DSCP,
+    // which is unreliable under native PPPoE encapsulation.
+    u32 qos = skb->priority & 0xFu;
+    if (qos < 1 || qos > 4) qos = 2;
+    skb->priority = ((0x100u + current_chain) << 16) | qos;
+    skb->mark = current_chain;
     tc_pppoe_encap(skb);
+    struct vlan_egress_cfg cfg = vlan_cfg;
+    if (cfg.layers != 0 && tc_vlan_encap(skb, &cfg) != 0) {
+        return TC_ACT_SHOT;
+    }
     return tc_exit_neigh4(skb);
 }

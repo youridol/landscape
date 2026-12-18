@@ -4,14 +4,14 @@ mod rules;
 
 use crate::dns::redirect_service::DNSRedirectService;
 use arc_swap::ArcSwapOption;
-use landscape_common::config::ConfigId;
+use landscape_common::database::ConfigId;
 use landscape_common::database::store::ConfigStore;
-use landscape_common::dns::redirect::DynamicDnsRedirectBatch;
-use landscape_common::error::LdApiErrorInfo;
-use landscape_common::sys_service::gateway::{
-    GatewayError, HttpUpstreamRuleConfig,
+use landscape_common::domain::dns::redirect::DynamicDnsRedirectBatch;
+use landscape_common::domain::gateway::{
+    GatewayError, GatewayRuleConfigError, HttpUpstreamRuleConfig,
     routes::{CompiledGatewayRoutes as PreparedRoutes, SharedGatewayRoutes},
 };
+use landscape_common::error::LdApiErrorInfo;
 use landscape_database::gateway::repository::GatewayHttpUpstreamRepository;
 use rules::{
     build_gateway_dynamic_dns_redirect_batch, normalize_persisted_gateway_rules,
@@ -27,7 +27,7 @@ struct PreparedGatewayRules {
 }
 
 impl PreparedGatewayRules {
-    fn compile(rules: &mut [HttpUpstreamRuleConfig]) -> Result<Self, GatewayError> {
+    fn compile(rules: &mut [HttpUpstreamRuleConfig]) -> Result<Self, GatewayRuleConfigError> {
         normalize_persisted_gateway_rules(rules);
         validate_persisted_gateway_rules(rules)?;
         Ok(Self {
@@ -47,7 +47,7 @@ impl PreparedGatewayRules {
 /// The caller receives canonical persisted values, including SNI header policy.
 pub fn prepare_gateway_rules_for_import(
     rules: &mut [HttpUpstreamRuleConfig],
-) -> Result<(), GatewayError> {
+) -> Result<(), GatewayRuleConfigError> {
     PreparedGatewayRules::compile(rules).map(|_| ())
 }
 
@@ -71,7 +71,7 @@ impl GatewayRuleConfigService {
             store,
             dns_redirect_service,
             published_dns: Arc::new(Mutex::new(build_gateway_dynamic_dns_redirect_batch(&[]))),
-            routes: Arc::new(landscape_common::sys_service::gateway::routes::GatewayRoutes::new(
+            routes: Arc::new(landscape_common::domain::gateway::routes::GatewayRoutes::new(
                 PreparedRoutes::default(),
             )),
             initial_error: Arc::new(ArcSwapOption::empty()),
@@ -109,7 +109,7 @@ impl GatewayRuleConfigService {
     }
 
     pub async fn list_rules(&self) -> Result<Vec<HttpUpstreamRuleConfig>, GatewayError> {
-        let mut rules = self.store.list_checked().await?;
+        let mut rules = self.store.list().await?;
         normalize_persisted_gateway_rules(&mut rules);
         Ok(rules)
     }
@@ -119,7 +119,7 @@ impl GatewayRuleConfigService {
         rule: HttpUpstreamRuleConfig,
     ) -> Result<HttpUpstreamRuleConfig, GatewayError> {
         let mut published_dns = self.published_dns.lock().await;
-        let mut candidate = self.store.list_checked().await?;
+        let mut candidate = self.store.list().await?;
         let repairing = self.initial_error.load().is_some();
         validate_gateway_rule(&rule, &candidate)?;
         // Repair mode still rejects a new rule that cannot compile on its own.
@@ -133,14 +133,17 @@ impl GatewayRuleConfigService {
             candidate.push(rule.clone());
         }
         if repairing {
-            let saved = self.store.upsert(rule).await?.new;
-            self.apply_repair(PreparedGatewayRules::compile(&mut candidate), &mut published_dns)
-                .await;
+            let saved = self.store.checked_upsert(rule).await?.new;
+            self.apply_repair(
+                PreparedGatewayRules::compile(&mut candidate).map_err(GatewayError::from),
+                &mut published_dns,
+            )
+            .await;
             return Ok(saved);
         }
         let prepared = PreparedGatewayRules::compile(&mut candidate)?;
         // Persistence only changes update_at, which is not part of routing.
-        let saved = self.store.upsert(rule).await?.new;
+        let saved = self.store.checked_upsert(rule).await?.new;
         self.publish_rules(prepared, &mut published_dns).await;
         Ok(saved)
     }
@@ -149,7 +152,7 @@ impl GatewayRuleConfigService {
         &self,
         id: ConfigId,
     ) -> Result<Option<HttpUpstreamRuleConfig>, GatewayError> {
-        let mut rule = self.store.find_by_id_checked(id).await?;
+        let mut rule = self.store.find_by_id(id).await?;
         if let Some(rule) = &mut rule {
             normalize_persisted_gateway_rules(std::slice::from_mut(rule));
         }
@@ -163,7 +166,7 @@ impl GatewayRuleConfigService {
             self.apply_repair(self.load_prepared_rules().await, &mut published_dns).await;
             return Ok(());
         }
-        let mut candidate = self.store.list_checked().await?;
+        let mut candidate = self.store.list().await?;
         candidate.retain(|rule| rule.id != id);
         let prepared = PreparedGatewayRules::compile(&mut candidate)?;
         self.store.delete_and_get(id).await?;
@@ -185,8 +188,8 @@ impl GatewayRuleConfigService {
     }
 
     async fn load_prepared_rules(&self) -> Result<PreparedGatewayRules, GatewayError> {
-        let mut rules = self.store.list_checked().await?;
-        PreparedGatewayRules::compile(&mut rules)
+        let mut rules = self.store.list().await?;
+        Ok(PreparedGatewayRules::compile(&mut rules)?)
     }
 
     async fn publish_rules(

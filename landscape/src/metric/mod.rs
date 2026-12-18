@@ -8,31 +8,30 @@ use landscape_common::{
     concurrency::{spawn_task, task_label},
     database::error::DbError,
     memtrack::MemorySeriesResponse,
-    metric::connect::{
+    service::ServiceStatus,
+    system::config::{
+        ConnectMetricRuntimeConfig, DnsMetricRuntimeConfig, SelfMonitorRuntimeConfig,
+    },
+    system::metric::connect::{
         ConnectGlobalStats, ConnectHistoryQueryParams, ConnectHistoryResponse, ConnectKey,
         ConnectMetricPoint, ConnectRealtimeStatus, IfaceRealtimeStat, IpHistoryStat,
         IpRealtimeStat, MetricResolution,
     },
-    metric::dns::DnsMetricReporter,
-    metric::dns::{
+    system::metric::dns::DnsMetricReporter,
+    system::metric::dns::{
         DnsHistoryQueryParams, DnsHistoryResponse, DnsLightweightSummaryResponse, DnsLiveDashboard,
         DnsSummaryQueryParams, DnsSummaryResponse,
     },
-    self_monitor::memory::{MemHistoryQueryParams, MemHistoryResponse},
-    service::ServiceStatus,
-    sys_config::{ConnectMetricRuntimeConfig, DnsMetricRuntimeConfig, SelfMonitorRuntimeConfig},
+    system::metric::self_monitor::memory::{MemHistoryQueryParams, MemHistoryResponse},
 };
 use landscape_ebpf::metric::MetricSourceFactory;
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-pub mod memory_store {
-    pub use landscape_metric::MemoryMetricStore;
-}
-
 mod connect;
 mod dns;
+mod dpi;
 mod self_monitor;
 mod state;
 mod supervisor;
@@ -77,6 +76,8 @@ pub struct MetricService {
     connect: Arc<ConnectMetricService>,
     dns: Arc<DnsMetricService>,
     self_monitor: Arc<SelfMonitorService>,
+    source_factory: Arc<dyn MetricSourceFactory>,
+    dpi_status: Arc<state::MetricStatus>,
     run: Arc<Mutex<Option<MetricRun>>>,
 }
 
@@ -90,9 +91,15 @@ impl MetricService {
     ) -> Self {
         let path = home_path.join(LANDSCAPE_METRIC_DIR_NAME);
         Self {
-            connect: Arc::new(ConnectMetricService::new(path.clone(), connect, source_factory)),
-            dns: Arc::new(DnsMetricService::new(path, dns)),
-            self_monitor: Arc::new(SelfMonitorService::new(home_path, self_monitor)),
+            connect: Arc::new(ConnectMetricService::new(
+                path.clone(),
+                connect,
+                source_factory.clone(),
+            )),
+            dns: Arc::new(DnsMetricService::new(path.clone(), dns)),
+            self_monitor: Arc::new(SelfMonitorService::new(path, self_monitor)),
+            source_factory,
+            dpi_status: Arc::new(state::MetricStatus::default()),
             run: Arc::new(Mutex::new(None)),
         }
     }
@@ -101,7 +108,12 @@ impl MetricService {
     }
 
     pub fn status(&self) -> ServiceStatus {
-        let states = [self.connect.status(), self.dns.status(), self.self_monitor.status.current()];
+        let states = [
+            self.connect.status(),
+            self.dns.status(),
+            self.self_monitor.status(),
+            self.dpi_status.current(),
+        ];
         [
             ServiceStatus::Failed,
             ServiceStatus::Stopping,
@@ -131,17 +143,26 @@ impl MetricService {
         let connect_stop = stop.clone();
         let dns_stop = stop.clone();
         let monitor_stop = stop.clone();
-        let tasks = vec![
+        let mut tasks = vec![
             spawn_task(task_label::task::METRIC_CONNECT_SERVICE, async move {
                 connect.supervise(&connect_stop, connect_tx).await
             }),
             spawn_task(task_label::task::METRIC_DNS_SERVICE, async move {
                 dns.supervise(&dns_stop, dns_tx).await
             }),
-            spawn_task(task_label::task::MEM_SAMPLE, async move {
-                monitor.run(&monitor_stop, monitor_tx).await
+            spawn_task(task_label::task::METRIC_SELF_MONITOR_SERVICE, async move {
+                monitor.supervise(&monitor_stop, monitor_tx).await
             }),
         ];
+        if self.source_factory.dpi_enabled() {
+            let factory = self.source_factory.clone();
+            let status = self.dpi_status.clone();
+            let dpi_stop = stop.clone();
+            tasks.push(spawn_task(
+                task_label::task::METRIC_EBPF_DPI_SOURCE_SUPERVISOR,
+                async move { dpi::supervise(factory, status, dpi_stop).await },
+            ));
+        }
         *slot = Some(MetricRun { stop, tasks });
         drop(slot);
         let _ = tokio::join!(connect_rx, dns_rx, monitor_rx);
@@ -229,11 +250,11 @@ impl MetricService {
         limit: usize,
         subsystem: Option<&str>,
     ) -> MemorySeriesResponse {
-        self.self_monitor.history.recent_series(limit, subsystem)
+        self.self_monitor.engine().recent_series(limit, subsystem)
     }
 
     pub async fn query_memory_history(&self, params: &MemHistoryQueryParams) -> MemHistoryResponse {
-        self.self_monitor.query_history(params).await
+        self.self_monitor.engine().query_history(params).await
     }
 }
 

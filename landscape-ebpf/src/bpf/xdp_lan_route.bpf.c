@@ -6,15 +6,15 @@
 #include <bpf/bpf_core_read.h>
 
 #include "base/landscape.h"
-#include "route/connection.h"
 
-#include "chain/xdp_meta.h"
+#include "lan/xdp.h"
 #include "chain/redirect_able.h"
 #include "chain/xdp_wan_maps.h"
 #include "chain/xdp_lan_maps.h"
 
 #include "route/route4_context.h"
 #include "route/route6_context.h"
+#include "route/xdp_route_l4.h"
 #include "route/flow4_maps.h"
 #include "route/route4_cache.h"
 #include "route/route4_lan.h"
@@ -23,7 +23,6 @@
 #include "route/route6_cache.h"
 #include "route/route6_lan.h"
 #include "route/route6_slot.h"
-#include "route/xdp_route_read.h"
 
 #include "route/flow_match.h"
 #include "neigh/neigh_ip4.h"
@@ -31,6 +30,55 @@
 #include "route/neigh_learn.h"
 
 char LICENSE[] SEC("license") = "GPL";
+
+// Shared by all LAN programs. A single mmap-able 136-byte state holds a
+// global active count, a fail-safe handoff flag (armed when startup preseed
+// cannot read desired shaper config), and a 1024-bit chain bitmap so unshaped
+// warm hits skip per-chain lookup in a single L1 load + predicted-not-taken branch.
+struct shaped_chains_state {
+    u32 active_count;
+    u32 fail_safe_all;
+    u64 bits[XDP_PIPE_MAX_ENTRIES / 64];
+};
+
+_Static_assert(sizeof(struct shaped_chains_state) == 136,
+               "shaped_chains_state layout must match Rust mirror");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __type(key, u32);
+    __type(value, struct shaped_chains_state);
+    __uint(max_entries, 1);
+    __uint(map_flags, BPF_F_MMAPABLE);
+} shaped_chains SEC(".maps");
+
+// Counts XDP->TC handoff metadata allocation failures on untouched LAN frames
+// that fell back safely to normal TC ingress classification via XDP_PASS.
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __type(key, u32);
+    __type(value, u64);
+    __uint(max_entries, 1);
+} xdp_meta_fail_cnt SEC(".maps");
+
+static __always_inline void xdp_handoff_meta_fail_inc(void) {
+    u32 zero = 0;
+    u64 *cnt = bpf_map_lookup_elem(&xdp_meta_fail_cnt, &zero);
+    if (cnt) (*cnt)++;
+}
+
+static __always_inline u8 shaped_tin(u32 chain, u8 qos) {
+    u32 zero = 0;
+    const struct shaped_chains_state *sc = bpf_map_lookup_elem(&shaped_chains, &zero);
+    if (likely(!sc || *(volatile const u32 *)&sc->active_count == 0U)) return 0;
+    if (unlikely(*(volatile const u32 *)&sc->fail_safe_all != 0U))
+        return qos >= 1 && qos <= 4 ? qos : 2;
+    if (unlikely(chain >= XDP_PIPE_MAX_ENTRIES)) return 0;
+    u64 word = *(volatile const u64 *)&sc->bits[chain >> 6];
+    if (!(word & (1ULL << (chain & 63U)))) return 0;
+    // Even unclassified traffic must traverse HTB and the default BE tin.
+    return qos >= 1 && qos <= 4 ? qos : 2;
+}
 
 // ── XDP flow_id matching (MAC at eth->h_source, no current_l3_offset check needed) ──
 
@@ -102,17 +150,29 @@ static __always_inline int xdp_match_flow_id_v6(struct xdp_md *ctx, const struct
 
 // ── XDP-adapted flow_verdict ──
 
-static __always_inline int xdp_route4_flow_verdict(struct xdp_md *ctx,
-                                                   const struct route4_context *context,
-                                                   u32 *init_flow_id_) {
-    volatile u32 flow_id = *init_flow_id_ & 0xff;
+// Verify rule selection separately from the arena cache writer. Call both
+// from the entry point to keep their stack frames disjoint.
+struct xdp_flow_result {
+    u32 mark;
+    u32 lan_gen;
+    u32 lan_rule_seq;
+    u8 qos;
+    bool force_l2;
+};
+
+__noinline int xdp_route4_flow_verdict(struct xdp_md *ctx, const struct route4_context *context,
+                                       struct xdp_flow_result *result) {
+    if (!context || !result) return XDP_DROP;
+    u8 *qos = &result->qos;
+    volatile u32 flow_id = result->mark & 0xff;
     u8 flow_action;
 
     if (xdp_match_flow_id_v4(ctx, context->saddr, (u32 *)&flow_id)) {
         return XDP_DROP;
     }
+    const u32 src_flow_id = flow_id;
 
-    volatile u32 flow_mark_action = *init_flow_id_;
+    volatile u32 flow_mark_action = result->mark;
     volatile u16 priority = 0xFFFF;
 
     struct flow_ip_trie_key_v4 ip_trie_key = {.prefixlen = 32, .addr = context->daddr};
@@ -123,6 +183,8 @@ static __always_inline int xdp_route4_flow_verdict(struct xdp_md *ctx,
         if (ip_flow_mark_value != NULL) {
             flow_mark_action = ip_flow_mark_value->mark;
             priority = ip_flow_mark_value->priority;
+            if (ip_flow_mark_value->qos >= 1U && ip_flow_mark_value->qos <= 4U)
+                *qos = ip_flow_mark_value->qos;
         }
     }
 
@@ -134,8 +196,19 @@ static __always_inline int xdp_route4_flow_verdict(struct xdp_md *ctx,
         if (dns_rule_value != NULL && dns_rule_value->priority <= priority) {
             flow_mark_action = dns_rule_value->mark;
             priority = dns_rule_value->priority;
+            if (dns_rule_value->qos >= 1U && dns_rule_value->qos <= 4U) *qos = dns_rule_value->qos;
         }
     }
+
+    u32 l4_mark = flow_mark_action;
+    u16 l4_prio = priority;
+    if (unlikely(flow_eval_l4_rules(src_flow_id, context->l4_protocol, context->dport,
+                                    context->frag_flags, &l4_mark, &l4_prio, qos,
+                                    &result->force_l2) == FLOW_L4_EVAL_FRAG_DROP)) {
+        return XDP_DROP;
+    }
+    flow_mark_action = l4_mark;
+    priority = l4_prio;
 
     flow_action = get_flow_action(flow_mark_action);
     if (flow_action == FLOW_KEEP_GOING) {
@@ -148,21 +221,23 @@ static __always_inline int xdp_route4_flow_verdict(struct xdp_md *ctx,
     }
 
 keep_going:
-    *init_flow_id_ = flow_mark_action;
+    result->mark = flow_mark_action;
     return 0;
 }
 
-static __always_inline int xdp_route6_flow_verdict(struct xdp_md *ctx,
-                                                   const struct route6_context *context,
-                                                   u32 *init_flow_id_) {
-    volatile u32 flow_id = *init_flow_id_ & 0xff;
+__noinline int xdp_route6_flow_verdict(struct xdp_md *ctx, const struct route6_context *context,
+                                       struct xdp_flow_result *result) {
+    if (!context || !result) return XDP_DROP;
+    u8 *qos = &result->qos;
+    volatile u32 flow_id = result->mark & 0xff;
     u8 flow_action;
 
     if (xdp_match_flow_id_v6(ctx, &context->saddr, (u32 *)&flow_id)) {
         return XDP_DROP;
     }
+    const u32 src_flow_id = flow_id;
 
-    volatile u32 flow_mark_action = *init_flow_id_;
+    volatile u32 flow_mark_action = result->mark;
     volatile u16 priority = 0xFFFF;
 
     struct flow_ip_trie_key_v6 ip_trie_key = {.prefixlen = 128};
@@ -174,6 +249,8 @@ static __always_inline int xdp_route6_flow_verdict(struct xdp_md *ctx,
         if (ip_flow_mark_value != NULL) {
             flow_mark_action = ip_flow_mark_value->mark;
             priority = ip_flow_mark_value->priority;
+            if (ip_flow_mark_value->qos >= 1U && ip_flow_mark_value->qos <= 4U)
+                *qos = ip_flow_mark_value->qos;
         }
     }
 
@@ -186,8 +263,19 @@ static __always_inline int xdp_route6_flow_verdict(struct xdp_md *ctx,
         if (dns_rule_value != NULL && dns_rule_value->priority <= priority) {
             flow_mark_action = dns_rule_value->mark;
             priority = dns_rule_value->priority;
+            if (dns_rule_value->qos >= 1U && dns_rule_value->qos <= 4U) *qos = dns_rule_value->qos;
         }
     }
+
+    u32 l4_mark = flow_mark_action;
+    u16 l4_prio = priority;
+    if (unlikely(flow_eval_l4_rules(src_flow_id, context->l4_protocol, context->dport,
+                                    context->frag_flags, &l4_mark, &l4_prio, qos,
+                                    &result->force_l2) == FLOW_L4_EVAL_FRAG_DROP)) {
+        return XDP_DROP;
+    }
+    flow_mark_action = l4_mark;
+    priority = l4_prio;
 
     flow_action = get_flow_action(flow_mark_action);
     if (flow_action == FLOW_KEEP_GOING) {
@@ -200,178 +288,72 @@ static __always_inline int xdp_route6_flow_verdict(struct xdp_md *ctx,
     }
 
 keep_going:
-    *init_flow_id_ = flow_mark_action;
+    result->mark = flow_mark_action;
     return 0;
 }
 
-// ── XDP cache-pick-wan: pickup + write cache ──
+// One shared worker per family for all member ports. The standalone route fixtures
+// inject untagged frames directly without a preceding member program.
+const volatile bool from_member = false;
 
-static __always_inline int xdp_route4_cache_pick_wan(struct xdp_md *ctx,
-                                                     const struct route4_context *context,
-                                                     const u32 flow_id) {
-    const u32 resolved_flow_id = get_flow_id(flow_id);
+static __always_inline int set_wan_meta(struct xdp_md *ctx, u32 mark, u32 target) {
+    struct xdp_pipe_meta meta = {.mark = mark, .target_ifindex = target};
+    // Reuse the member's storage even when a direct test invocation runs
+    // the same frame repeatedly. Never grow metadata on each warm hit.
+    void *dm = ctx_data_meta(ctx);
+    if (dm + sizeof(meta) > ctx_data(ctx)) return xdp_set_meta(ctx, &meta);
+    __builtin_memcpy(dm, &meta, sizeof(meta));
+    return 0;
+}
 
-    struct route4_slot_key slot_key = {
-        .flow_id = resolved_flow_id,
-        .slot = route4_target_slot(context->daddr),
-    };
-    struct route4_target_info *info = route4_select_connection(context, &slot_key);
-    if (info == NULL) {
-        if (resolved_flow_id == 0) return 0;
-        return XDP_DROP;
+// Strip a LAN tag only when entering a native WAN chain. An XDP_PASS to
+// TC retains the outer tag, including on a failed metadata allocation.
+static __always_inline int enter_wan(struct xdp_md *ctx, u32 chain, bool tagged) {
+    if (tagged) {
+        void *data = ctx_data(ctx);
+        if (data + 18 > ctx_data_end(ctx)) return XDP_DROP;
+        u8 macs[12];
+        __builtin_memcpy(macs, data, sizeof(macs));
+        if (bpf_xdp_adjust_head(ctx, 4)) return XDP_DROP;
+        data = ctx_data(ctx);
+        if (data + 14 > ctx_data_end(ctx)) return XDP_DROP;
+        __builtin_memcpy(data, macs, sizeof(macs));
     }
-
-    if (info->ifindex == ctx->ingress_ifindex) return 0;
-
-    bool already_cached = false;
-    struct route4_cache_key cache_key = {.local_addr = context->saddr,
-                                         .remote_addr = context->daddr};
-    cache_key.local_port = context->src_port;
-    cache_key.remote_port = context->dst_port;
-    cache_key.protocol = context->l4_protocol;
-
-    u32 wan_key = WAN_CACHE;
-    void *wan_cache = bpf_map_lookup_elem(&rt4_cache_map, &wan_key);
-    if (wan_cache) {
-        if (bpf_map_lookup_elem(wan_cache, &cache_key) != NULL) already_cached = true;
-    }
-
-    if (!already_cached) {
-        u32 lan_key = LAN_CACHE;
-        void *lan_cache = bpf_map_lookup_elem(&rt4_cache_map, &lan_key);
-        if (lan_cache) {
-            struct route4_cache_value *entry = bpf_map_lookup_elem(lan_cache, &cache_key);
-            if (entry) {
-                entry->mark_value = flow_id;
-                entry->ifindex = info->ifindex;
-                entry->has_mac = info->has_mac;
-                entry->is_docker = info->is_docker;
-                entry->xdp_redirect_able = xdp_redirect_target_able(info->ifindex) ? 1 : 0;
-                entry->link_chain_id = info->link_chain_id;
-            } else {
-                struct route4_cache_value new_entry = {};
-                new_entry.mark_value = flow_id;
-                new_entry.ifindex = info->ifindex;
-                new_entry.has_mac = info->has_mac;
-                new_entry.is_docker = info->is_docker;
-                new_entry.xdp_redirect_able = xdp_redirect_target_able(info->ifindex) ? 1 : 0;
-                new_entry.link_chain_id = info->link_chain_id;
-                bpf_map_update_elem(lan_cache, &cache_key, &new_entry, BPF_ANY);
-            }
-        }
-    }
-
-    if (info->is_docker) {
-        xdp_set_docker_meta(ctx, flow_id, info->ifindex);
-        return XDP_PASS;
-    }
-    if (!xdp_redirect_target_able(info->ifindex)) {
-        int ret = xdp_set_tc_redirect_meta(ctx, flow_id, info->ifindex, info->link_chain_id);
-        if (ret) return XDP_DROP;
-        return XDP_PASS;
-    }
-
-    struct xdp_pipe_meta meta = {};
-    xdp_get_meta(ctx, &meta);
-    meta.mark = flow_id;
-    meta.target_ifindex = info->ifindex;
-    xdp_set_meta(ctx, &meta);
-
-    // bpf_printk("[lan_route] cache_pick_wan_v4 tailcall to chain=%u", info->link_chain_id);
-    bpf_tail_call(ctx, &xdp_lan_pipe_root_progs, info->link_chain_id);
-    bpf_printk("[lan_route] cache_pick_wan_v4 tailcall FAILED for chain=%u", info->link_chain_id);
+    bpf_tail_call(ctx, &xdp_lan_pipe_root_progs, chain);
     return XDP_DROP;
 }
 
-static __always_inline int xdp_route6_cache_pick_wan(struct xdp_md *ctx,
-                                                     const struct route6_context *context,
-                                                     const u32 flow_id) {
-    const u32 resolved_flow_id = get_flow_id(flow_id);
-
-    struct route6_slot_key slot_key = {
-        .flow_id = resolved_flow_id,
-        .slot = route6_target_slot(&context->daddr),
-    };
-    struct route6_target_info *info = route6_select_connection(context, &slot_key);
-    if (info == NULL) {
-        if (resolved_flow_id == 0) {
-            return 0;
-        }
-        return XDP_DROP;
+// A cross-LAN miss is resolved by the TC member (including SVI fallback).
+// No packet edits are allowed before deciding which hook owns forwarding.
+static __always_inline int member_exit(struct xdp_md *ctx, bool tagged,
+                                       const struct vmac_value *value, const u8 *gateway, u16 vid) {
+    u32 index = value->member_ifindex;
+    if (!vid || !index || !xdp_redirect_target_able(index)) return XDP_PASS;
+    bool push = value->tagged;
+    if (push != tagged && bpf_xdp_adjust_head(ctx, push ? -4 : 4)) return XDP_PASS;
+    struct ethhdr *eth = ctx_data(ctx);
+    void *end = ctx_data_end(ctx);
+    if ((void *)(eth + 1) > end) return XDP_DROP;
+    __builtin_memcpy(eth->h_dest, value->mac, 6);
+    __builtin_memcpy(eth->h_source, gateway, 6);
+    if (push) {
+        struct vlan_hdr *tag = (void *)(eth + 1);
+        if ((void *)(tag + 1) > end) return XDP_DROP;
+        eth->h_proto = bpf_htons(ETH_P_8021Q);
+        tag->h_vlan_TCI = bpf_htons(vid);
     }
-
-    if (info->ifindex == ctx->ingress_ifindex) {
-        return 0;
-    }
-
-    bool already_cached = false;
-    struct route6_cache_key cache_key = {};
-    cache_key.local_port = context->src_port;
-    cache_key.remote_port = context->dst_port;
-    cache_key.protocol = context->l4_protocol;
-    __builtin_memcpy(cache_key.local_addr.in6_u.u6_addr8, context->saddr.in6_u.u6_addr8, 16);
-    __builtin_memcpy(cache_key.remote_addr.in6_u.u6_addr8, context->daddr.in6_u.u6_addr8, 16);
-
-    u32 wan_key = WAN_CACHE;
-    void *wan_cache = bpf_map_lookup_elem(&rt6_cache_map, &wan_key);
-    if (wan_cache) {
-        if (bpf_map_lookup_elem(wan_cache, &cache_key) != NULL) already_cached = true;
-    }
-
-    if (!already_cached) {
-        u32 lan_key = LAN_CACHE;
-        void *lan_cache = bpf_map_lookup_elem(&rt6_cache_map, &lan_key);
-        if (lan_cache) {
-            struct route6_cache_value *entry = bpf_map_lookup_elem(lan_cache, &cache_key);
-            if (entry) {
-                entry->mark_value = flow_id;
-                entry->ifindex = info->ifindex;
-                entry->has_mac = info->has_mac;
-                entry->is_docker = info->is_docker;
-                entry->xdp_redirect_able = xdp_redirect_target_able(info->ifindex) ? 1 : 0;
-                entry->link_chain_id = info->link_chain_id;
-            } else {
-                struct route6_cache_value new_entry = {};
-                new_entry.mark_value = flow_id;
-                new_entry.ifindex = info->ifindex;
-                new_entry.has_mac = info->has_mac;
-                new_entry.is_docker = info->is_docker;
-                new_entry.xdp_redirect_able = xdp_redirect_target_able(info->ifindex) ? 1 : 0;
-                new_entry.link_chain_id = info->link_chain_id;
-                bpf_map_update_elem(lan_cache, &cache_key, &new_entry, BPF_ANY);
-            }
-        }
-    }
-
-    if (info->is_docker) {
-        xdp_set_docker_meta(ctx, flow_id, info->ifindex);
-        return XDP_PASS;
-    }
-    if (!xdp_redirect_target_able(info->ifindex)) {
-        int ret = xdp_set_tc_redirect_meta(ctx, flow_id, info->ifindex, info->link_chain_id);
-        if (ret) return XDP_DROP;
-        return XDP_PASS;
-    }
-
-    struct xdp_pipe_meta meta = {};
-    xdp_get_meta(ctx, &meta);
-    meta.mark = flow_id;
-    meta.target_ifindex = info->ifindex;
-    xdp_set_meta(ctx, &meta);
-
-    // bpf_printk("[lan_route] cache_pick_wan_v6 tailcall to chain=%u", info->link_chain_id);
-    bpf_tail_call(ctx, &xdp_lan_pipe_root_progs, info->link_chain_id);
-    bpf_printk("[lan_route] cache_pick_wan_v6 tailcall FAILED for chain=%u", info->link_chain_id);
-    return XDP_DROP;
+    if (index == ctx->ingress_ifindex) return XDP_TX;
+    return bpf_redirect(index, 0);
 }
 
 // ── LAN→LAN redirect (shared with xdp_wan_route) ──
 
-static __always_inline int xdp_route4_lan_redirect_check_in_lan(struct xdp_md *ctx,
-                                                                struct route4_context *context) {
+static __noinline int xdp_route4_lan_redirect_check_in_lan(struct xdp_md *ctx,
+                                                           struct route4_context *context,
+                                                           const struct xdp_lan_ingress *in) {
     struct route4_lan_key key = {.prefixlen = 32, .addr = context->daddr};
-    struct mac_key_v4 mac_key = {.addr = context->daddr};
-    struct mac_value_v4 *mac_val;
+    struct vmac4_key mac_key = {.addr = context->daddr};
+    struct vmac_value *mac_val;
     int ret;
 
     struct route4_lan_info *lan_info = bpf_map_lookup_elem(&rt4_lan_map, &key);
@@ -382,12 +364,18 @@ static __always_inline int xdp_route4_lan_redirect_check_in_lan(struct xdp_md *c
         return 0;
     }
 
-    if (lan_info->ifindex == ctx->ingress_ifindex) return XDP_PASS;
+    if (lan_info->ifindex == in->svi_ifindex) return XDP_PASS;
+    if (from_member && !lan_info->has_mac) return XDP_PASS;
     if (lan_info->route_type == ROUTE_TYPE_LAN && lan_info->addr == context->daddr) return XDP_PASS;
 
     if (lan_info->has_mac) {
         mac_key.addr = lan_info->route_type == ROUTE_TYPE_NEXTHOP ? lan_info->addr : context->daddr;
-        mac_val = bpf_map_lookup_elem(&ip_mac_v4, &mac_key);
+        mac_key.ifindex = lan_info->ifindex;
+        mac_val = bpf_map_lookup_elem(&ip4_vmac, &mac_key);
+        if (from_member) {
+            if (!mac_val) return XDP_PASS;
+            return member_exit(ctx, in->tagged, mac_val, lan_info->mac_addr, lan_info->vid);
+        }
         if (mac_val) {
             void *data = (void *)(long)ctx->data;
             void *data_end = (void *)(long)ctx->data_end;
@@ -409,13 +397,14 @@ static __always_inline int xdp_route4_lan_redirect_check_in_lan(struct xdp_md *c
         fib.ifindex = ctx->ingress_ifindex;
 
         int rc = bpf_fib_lookup(ctx, &fib, sizeof(fib), BPF_FIB_LOOKUP_DIRECT);
-        if (rc == BPF_FIB_LKUP_RET_SUCCESS) {
+        if (rc == BPF_FIB_LKUP_RET_SUCCESS && fib.ifindex == lan_info->ifindex) {
             if (fib.ifindex == ctx->ingress_ifindex) return XDP_PASS;
 
-            struct mac_value_v4 new_val = {.ifindex = lan_info->ifindex, .proto = ETH_IPV4};
+            struct vmac_value new_val = {.member_ifindex = lan_info->vid ? 0 : lan_info->ifindex,
+                                         .proto = ETH_IPV4};
             __builtin_memcpy(new_val.mac, fib.dmac, 6);
             __builtin_memcpy(new_val.dev_mac, lan_info->mac_addr, 6);
-            bpf_map_update_elem(&ip_mac_v4, &mac_key, &new_val, BPF_ANY);
+            bpf_map_update_elem(&ip4_vmac, &mac_key, &new_val, BPF_NOEXIST);
 
             void *data = (void *)(long)ctx->data;
             void *data_end = (void *)(long)ctx->data_end;
@@ -433,10 +422,11 @@ static __always_inline int xdp_route4_lan_redirect_check_in_lan(struct xdp_md *c
     return xdp_redirect_or_tc_handoff(ctx, lan_info->ifindex, 0, 0);
 }
 
-static __always_inline int xdp_route6_lan_redirect_check_in_lan(struct xdp_md *ctx,
-                                                                struct route6_context *context) {
+static __noinline int xdp_route6_lan_redirect_check_in_lan(struct xdp_md *ctx,
+                                                           struct route6_context *context,
+                                                           const struct xdp_lan_ingress *in) {
     struct route6_lan_key key = {.prefixlen = 128};
-    struct mac_value_v6 *mac_val;
+    struct vmac_value *mac_val;
     COPY_ADDR_FROM(key.addr.in6_u.u6_addr8, context->daddr.in6_u.u6_addr8);
 
     struct route6_lan_info *lan_info = bpf_map_lookup_elem(&rt6_lan_map, &key);
@@ -447,17 +437,22 @@ static __always_inline int xdp_route6_lan_redirect_check_in_lan(struct xdp_md *c
         return 0;
     }
 
-    if (lan_info->ifindex == ctx->ingress_ifindex) return XDP_PASS;
+    if (lan_info->ifindex == in->svi_ifindex) return XDP_PASS;
+    if (from_member && !lan_info->has_mac) return XDP_PASS;
     if (lan_info->route_type == ROUTE_TYPE_LAN &&
         ip_addr_equal_in6(&lan_info->addr, &context->daddr))
         return XDP_PASS;
 
     if (lan_info->has_mac) {
-        struct mac_key_v6 hop_key = {};
+        struct vmac6_key hop_key = {.ifindex = lan_info->ifindex};
         COPY_ADDR_FROM(hop_key.addr.in6_u.u6_addr32, lan_info->route_type == ROUTE_TYPE_NEXTHOP
                                                          ? lan_info->addr.in6_u.u6_addr32
                                                          : context->daddr.in6_u.u6_addr32);
-        mac_val = bpf_map_lookup_elem(&ip_mac_v6, &hop_key);
+        mac_val = bpf_map_lookup_elem(&ip6_vmac, &hop_key);
+        if (from_member) {
+            if (!mac_val) return XDP_PASS;
+            return member_exit(ctx, in->tagged, mac_val, lan_info->mac_addr, lan_info->vid);
+        }
         if (mac_val) {
             void *data = (void *)(long)ctx->data;
             void *data_end = (void *)(long)ctx->data_end;
@@ -476,13 +471,14 @@ static __always_inline int xdp_route6_lan_redirect_check_in_lan(struct xdp_md *c
         fib.ifindex = ctx->ingress_ifindex;
 
         int rc = bpf_fib_lookup(ctx, &fib, sizeof(fib), BPF_FIB_LOOKUP_DIRECT);
-        if (rc == BPF_FIB_LKUP_RET_SUCCESS) {
+        if (rc == BPF_FIB_LKUP_RET_SUCCESS && fib.ifindex == lan_info->ifindex) {
             if (fib.ifindex == ctx->ingress_ifindex) return XDP_PASS;
 
-            struct mac_value_v6 new_val = {.ifindex = lan_info->ifindex, .proto = ETH_IPV6};
+            struct vmac_value new_val = {.member_ifindex = lan_info->vid ? 0 : lan_info->ifindex,
+                                         .proto = ETH_IPV6};
             __builtin_memcpy(new_val.mac, fib.dmac, 6);
             __builtin_memcpy(new_val.dev_mac, lan_info->mac_addr, 6);
-            bpf_map_update_elem(&ip_mac_v6, &hop_key, &new_val, BPF_ANY);
+            bpf_map_update_elem(&ip6_vmac, &hop_key, &new_val, BPF_NOEXIST);
 
             void *data = (void *)(long)ctx->data;
             void *data_end = (void *)(long)ctx->data_end;
@@ -498,221 +494,260 @@ static __always_inline int xdp_route6_lan_redirect_check_in_lan(struct xdp_md *c
     return xdp_redirect_or_tc_handoff(ctx, lan_info->ifindex, 0, 0);
 }
 
-// ── search_cache_in_lan: cache lookup → tailcall to LAN→WAN chain ──
+// ── search_cache_in_lan: cache lookup → return tailcall chain or XDP action ──
 
-static __always_inline int xdp_route4_search_cache_in_lan(struct xdp_md *ctx,
-                                                          const struct route4_context *context) {
-    struct route4_cache_key search_key = {.local_addr = context->saddr,
-                                          .remote_addr = context->daddr};
-    search_key.local_port = context->src_port;
-    search_key.remote_port = context->dst_port;
-    search_key.protocol = context->l4_protocol;
-    u32 key = WAN_CACHE;
-    void *wan_cache = bpf_map_lookup_elem(&rt4_cache_map, &key);
-    if (wan_cache) {
-        struct route4_cache_value *target = bpf_map_lookup_elem(wan_cache, &search_key);
-        if (target) {
-            if (!target->ifindex) return XDP_DROP;
-            if (per_flow_decision_blocks(&target->decision)) return XDP_DROP;
-            // bpf_printk("[wan_cache_r] v4 HIT src=%pI4 dst=%pI4 ifindex=%u has_mac=%u",
-            //            &context->saddr, &context->daddr, target->ifindex, target->has_mac);
-            if (target->is_docker) {
-                xdp_set_docker_meta(ctx, target->mark_value, target->ifindex);
-                return XDP_PASS;
-            }
-            if (!target->xdp_redirect_able) {
-                int ret = xdp_set_tc_redirect_meta(ctx, target->mark_value, target->ifindex,
-                                                   target->link_chain_id);
-                if (ret) return XDP_DROP;
-                return XDP_PASS;
-            }
-            struct xdp_pipe_meta meta = {};
-            xdp_get_meta(ctx, &meta);
-            meta.target_ifindex = target->ifindex;
-            meta.mark = target->mark_value;
-            xdp_set_meta(ctx, &meta);
-            // bpf_printk("[lan_route] search_lan_v4 WAN-hit tailcall to chain=%u",
-            //            target->link_chain_id);
-            bpf_tail_call(ctx, &xdp_lan_pipe_root_progs, target->link_chain_id);
-            bpf_printk("[lan_route] search_lan_v4 WAN-hit tailcall FAILED chain=%u",
-                       target->link_chain_id);
-            // WAN_CACHE pins return traffic to the original WAN link; drop when
-            // its chain is unavailable rather than rerouting to another WAN.
-            return XDP_DROP;
-        }
+#define XDP_DO_TAILCALL (-1000)
+
+static __noinline int xdp_route4_search_cache_sub(struct xdp_md *ctx,
+                                                  const struct route4_context *context,
+                                                  u32 *chain_out, bool *store_frag_out) {
+    struct route4_cache_value target = {};
+    if (!rt_cache_lookup_v4(context->saddr, context->daddr, context->sport, context->dport,
+                            context->l4_protocol, &target)) {
+        return 0;
     }
 
-    key = LAN_CACHE;
-    void *lan_cache = bpf_map_lookup_elem(&rt4_cache_map, &key);
-    if (lan_cache) {
-        struct route4_cache_value *target = bpf_map_lookup_elem(lan_cache, &search_key);
-        if (target && target->ifindex != 0 &&
-            !route_policy(get_flow_id(target->mark_value), false)) {
-            if (per_flow_decision_blocks(&target->decision)) return XDP_DROP;
-            if (target->is_docker) {
-                xdp_set_docker_meta(ctx, target->mark_value, target->ifindex);
-                return XDP_PASS;
-            }
-            // As on a slot hit, the selected WAN root owns the Ethernet header.
-            if (!target->xdp_redirect_able) {
-                int ret = xdp_set_tc_redirect_meta(ctx, target->mark_value, target->ifindex,
-                                                   target->link_chain_id);
-                if (ret) return XDP_DROP;
-                return XDP_PASS;
-            }
-            struct xdp_pipe_meta meta = {};
-            xdp_get_meta(ctx, &meta);
-            meta.target_ifindex = target->ifindex;
-            meta.mark = target->mark_value;
-            xdp_set_meta(ctx, &meta);
-            // bpf_printk("[lan_route] search_lan_v4 LAN-hit tailcall to chain=%u",
-            //            target->link_chain_id);
-            bpf_tail_call(ctx, &xdp_lan_pipe_root_progs, target->link_chain_id);
-            bpf_printk("[lan_route] search_lan_v4 LAN-hit tailcall FAILED chain=%u",
-                       target->link_chain_id);
-            return XDP_DROP;
+    if (target.is_pinned || target.ifindex != 0) {
+        if (!target.ifindex) return XDP_DROP;
+        *store_frag_out = true;
+        if (target.is_docker) {
+            xdp_set_docker_meta(ctx, target.mark_value, target.ifindex);
+            return XDP_PASS;
         }
+        u8 tin = shaped_tin(target.link_chain_id, target.qos);
+        if (unlikely(tin || !target.xdp_redirect_able)) {
+            int ret = xdp_set_tc_redirect_meta(ctx, target.mark_value, target.ifindex,
+                                               target.link_chain_id, tin);
+            if (unlikely(ret)) {
+                // Packet L2 headers are untouched and TC ingress is attached:
+                // fall back safely to full TC classification instead of dropping.
+                xdp_handoff_meta_fail_inc();
+                return XDP_PASS;
+            }
+            return XDP_PASS;
+        }
+        if (set_wan_meta(ctx, target.mark_value, target.ifindex)) return XDP_PASS;
+        *chain_out = target.link_chain_id;
+        return XDP_DO_TAILCALL;
     }
     return 0;
 }
 
-static __always_inline int xdp_route6_search_cache_in_lan(struct xdp_md *ctx,
-                                                          const struct route6_context *context) {
-    struct route6_cache_key search_key = {};
-    search_key.local_port = context->src_port;
-    search_key.remote_port = context->dst_port;
-    search_key.protocol = context->l4_protocol;
-    __builtin_memcpy(search_key.local_addr.in6_u.u6_addr8, context->saddr.in6_u.u6_addr8, 16);
-    __builtin_memcpy(search_key.remote_addr.in6_u.u6_addr8, context->daddr.in6_u.u6_addr8, 16);
-
-    u32 key = WAN_CACHE;
-    void *wan_cache = bpf_map_lookup_elem(&rt6_cache_map, &key);
-    if (wan_cache) {
-        struct route6_cache_value *target = bpf_map_lookup_elem(wan_cache, &search_key);
-        if (target) {
-            if (!target->ifindex) return XDP_DROP;
-            if (per_flow_decision_blocks(&target->decision)) return XDP_DROP;
-            if (target->is_docker) {
-                xdp_set_docker_meta(ctx, target->mark_value, target->ifindex);
-                return XDP_PASS;
-            }
-            // bpf_printk("[wan_cache_r] v6 HIT src=%pI6c dst=%pI6c ifindex=%u has_mac=%u",
-            //            &context->saddr, &context->daddr, target->ifindex, target->has_mac);
-            if (!target->xdp_redirect_able) {
-                int ret = xdp_set_tc_redirect_meta(ctx, target->mark_value, target->ifindex,
-                                                   target->link_chain_id);
-                if (ret) return XDP_DROP;
-                return XDP_PASS;
-            }
-            struct xdp_pipe_meta meta = {};
-            xdp_get_meta(ctx, &meta);
-            meta.target_ifindex = target->ifindex;
-            meta.mark = target->mark_value;
-            xdp_set_meta(ctx, &meta);
-            bpf_tail_call(ctx, &xdp_lan_pipe_root_progs, target->link_chain_id);
-            bpf_printk("[lan_route] search_lan_v6 WAN-hit tailcall FAILED chain=%u",
-                       target->link_chain_id);
-            // See the v4 path: WAN_CACHE pins return traffic to the original
-            // WAN link and drops when its chain is unavailable.
-            return XDP_DROP;
-        }
+static __noinline int xdp_route6_search_cache_sub(struct xdp_md *ctx,
+                                                  const struct route6_context *context,
+                                                  u32 *chain_out, bool *store_frag_out) {
+    struct route6_cache_value target = {};
+    if (!rt_cache_lookup_v6(&context->saddr, &context->daddr, context->sport, context->dport,
+                            context->l4_protocol, &target)) {
+        return 0;
     }
 
-    key = LAN_CACHE;
-    void *lan_cache = bpf_map_lookup_elem(&rt6_cache_map, &key);
-    if (lan_cache) {
-        struct route6_cache_value *target = bpf_map_lookup_elem(lan_cache, &search_key);
-        if (target && target->ifindex != 0 &&
-            !route_policy(get_flow_id(target->mark_value), true)) {
-            if (per_flow_decision_blocks(&target->decision)) return XDP_DROP;
-            if (target->is_docker) {
-                xdp_set_docker_meta(ctx, target->mark_value, target->ifindex);
-                return XDP_PASS;
-            }
-            // As on a slot hit, the selected WAN root owns the Ethernet header.
-            if (!target->xdp_redirect_able) {
-                int ret = xdp_set_tc_redirect_meta(ctx, target->mark_value, target->ifindex,
-                                                   target->link_chain_id);
-                if (ret) return XDP_DROP;
-                return XDP_PASS;
-            }
-            struct xdp_pipe_meta meta = {};
-            xdp_get_meta(ctx, &meta);
-            meta.target_ifindex = target->ifindex;
-            meta.mark = target->mark_value;
-            xdp_set_meta(ctx, &meta);
-            bpf_tail_call(ctx, &xdp_lan_pipe_root_progs, target->link_chain_id);
-            bpf_printk("[lan_route] search_lan_v6 LAN-hit tailcall FAILED chain=%u",
-                       target->link_chain_id);
-            return XDP_DROP;
+    if (target.is_pinned || target.ifindex != 0) {
+        if (!target.ifindex) return XDP_DROP;
+        *store_frag_out = true;
+        if (target.is_docker) {
+            xdp_set_docker_meta(ctx, target.mark_value, target.ifindex);
+            return XDP_PASS;
         }
+        u8 tin = shaped_tin(target.link_chain_id, target.qos);
+        if (unlikely(tin || !target.xdp_redirect_able)) {
+            int ret = xdp_set_tc_redirect_meta(ctx, target.mark_value, target.ifindex,
+                                               target.link_chain_id, tin);
+            if (unlikely(ret)) {
+                // Packet L2 headers are untouched and TC ingress is attached:
+                // fall back safely to full TC classification instead of dropping.
+                xdp_handoff_meta_fail_inc();
+                return XDP_PASS;
+            }
+            return XDP_PASS;
+        }
+        if (set_wan_meta(ctx, target.mark_value, target.ifindex)) return XDP_PASS;
+        *chain_out = target.link_chain_id;
+        return XDP_DO_TAILCALL;
     }
     return 0;
 }
 
 // ── main XDP lan route ──
 
-SEC("xdp")
-int xdp_lan_route(struct xdp_md *ctx) {
-    void *data = (void *)(long)ctx->data;
-    void *data_end = (void *)(long)ctx->data_end;
-    struct ethhdr *eth = data;
-    int ret;
+static __noinline int xdp_lan_route_v4_cold(struct xdp_md *ctx, struct route4_context *context,
+                                            u32 *chain_out, bool *store_frag_out,
+                                            const struct xdp_flow_result *result) {
+    u32 flow_mark = result->mark;
+    u8 qos = result->qos;
 
-    if ((void *)(eth + 1) > data_end) return XDP_PASS;
-
-    if (unlikely(is_broadcast_or_mcast_mac(eth->h_dest))) return XDP_PASS;
-
-    if (eth->h_proto == ETH_IPV4) {
-        struct route4_context context = {};
-        ret = xdp_read_ipv4(ctx, &context);
-        if (ret) return ret;
-
-        if (unlikely(is_broadcast_ip4(context.daddr))) {
-            return XDP_PASS;
-        }
-
-        ret = xdp_route4_search_cache_in_lan(ctx, &context);
-        if (ret) return ret;
-
-        learn_src_ip_mac_v4_xdp(ctx, &context);
-
-        ret = xdp_route4_lan_redirect_check_in_lan(ctx, &context);
-        if (ret) return ret;
-
-        u32 flow_mark = 0;
-        ret = xdp_route4_flow_verdict(ctx, &context, &flow_mark);
-        if (ret) return ret;
-
-        ret = xdp_route4_cache_pick_wan(ctx, &context, flow_mark);
-        if (ret) {
-            return ret;
-        }
+    const u32 resolved_flow_id = get_flow_id(flow_mark);
+    struct route4_target_info picked = {0};
+    bool use_l2 = false;
+    if (unlikely(!route4_pick_target(resolved_flow_id, context, &picked, &use_l2))) {
         return XDP_DROP;
-    } else if (eth->h_proto == ETH_IPV6) {
-        struct route6_context context = {};
-        ret = xdp_read_ipv6(ctx, &context);
-        if (ret) return ret;
+    }
+    if (picked.ifindex == ctx->ingress_ifindex) return XDP_DROP;
 
-        if (unlikely(is_broadcast_ip6(context.daddr.in6_u.u6_addr8))) {
-            return XDP_PASS;
-        }
-
-        ret = xdp_route6_search_cache_in_lan(ctx, &context);
-        if (ret) return ret;
-
-        learn_src_ip_mac_v6_xdp(ctx, &context);
-
-        ret = xdp_route6_lan_redirect_check_in_lan(ctx, &context);
-        if (ret) return ret;
-
-        u32 flow_mark = 0;
-        ret = xdp_route6_flow_verdict(ctx, &context, &flow_mark);
-        if (ret) return ret;
-
-        ret = xdp_route6_cache_pick_wan(ctx, &context, flow_mark);
-        return ret ? ret : XDP_DROP;
+    *store_frag_out = true;
+    bool cache_l2 = use_l2 || result->force_l2;
+    if (likely(!cache_l2 || context->l4_protocol != 0U)) {
+        rt4_write_entry_checked(context->saddr, context->daddr, context->sport, context->dport,
+                                context->l4_protocol, cache_l2, false, flow_mark, picked.ifindex,
+                                picked.has_mac, picked.is_docker, picked.link_chain_id, true, qos,
+                                result->lan_gen, result->lan_rule_seq);
     }
 
-    return XDP_PASS;
+    if (picked.is_docker) {
+        xdp_set_docker_meta(ctx, flow_mark, picked.ifindex);
+        return XDP_PASS;
+    }
+    u8 tin = shaped_tin(picked.link_chain_id, qos);
+    if (tin || !xdp_redirect_target_able(picked.ifindex)) {
+        if (unlikely(xdp_set_tc_redirect_meta(ctx, flow_mark, picked.ifindex, picked.link_chain_id,
+                                              tin))) {
+            xdp_handoff_meta_fail_inc();
+            return XDP_PASS;
+        }
+        return XDP_PASS;
+    }
+
+    if (set_wan_meta(ctx, flow_mark, picked.ifindex)) return XDP_PASS;
+    *chain_out = picked.link_chain_id;
+    return XDP_DO_TAILCALL;
+}
+
+static __noinline int xdp_lan_route_v6_cold(struct xdp_md *ctx, struct route6_context *context,
+                                            u32 *chain_out, bool *store_frag_out,
+                                            const struct xdp_flow_result *result) {
+    u32 flow_mark = result->mark;
+    u8 qos = result->qos;
+
+    const u32 resolved_flow_id = get_flow_id(flow_mark);
+    struct route6_target_info picked = {0};
+    bool use_l2 = false;
+    if (unlikely(!route6_pick_target(resolved_flow_id, context, &picked, &use_l2))) {
+        return XDP_DROP;
+    }
+    if (picked.ifindex == ctx->ingress_ifindex) return XDP_DROP;
+
+    *store_frag_out = true;
+    bool cache_l2 = use_l2 || result->force_l2;
+    if (likely(!cache_l2 || context->l4_protocol != 0U)) {
+        rt6_write_entry_checked(&context->saddr, &context->daddr, context->sport, context->dport,
+                                context->l4_protocol, cache_l2, false, flow_mark, picked.ifindex,
+                                picked.has_mac, picked.is_docker, picked.link_chain_id, true, qos,
+                                result->lan_gen, result->lan_rule_seq);
+    }
+
+    if (picked.is_docker) {
+        xdp_set_docker_meta(ctx, flow_mark, picked.ifindex);
+        return XDP_PASS;
+    }
+    u8 tin = shaped_tin(picked.link_chain_id, qos);
+    if (tin || !xdp_redirect_target_able(picked.ifindex)) {
+        if (unlikely(xdp_set_tc_redirect_meta(ctx, flow_mark, picked.ifindex, picked.link_chain_id,
+                                              tin))) {
+            xdp_handoff_meta_fail_inc();
+            return XDP_PASS;
+        }
+        return XDP_PASS;
+    }
+
+    if (set_wan_meta(ctx, flow_mark, picked.ifindex)) return XDP_PASS;
+    *chain_out = picked.link_chain_id;
+    return XDP_DO_TAILCALL;
+}
+
+static __always_inline bool read_lan_ingress(struct xdp_md *ctx, struct xdp_lan_ingress *in,
+                                             __be16 proto) {
+    void *data = ctx_data(ctx);
+    if (from_member) {
+        void *dm = ctx_data_meta(ctx);
+        if (dm + sizeof(*in) > data) return false;
+        __builtin_memcpy(in, dm, sizeof(*in));
+        return in->svi_ifindex != 0;
+    }
+    // Direct worker fixtures have no member metadata.
+    const struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > ctx_data_end(ctx) || eth->h_proto != proto ||
+        is_broadcast_or_mcast_mac(eth->h_dest))
+        return false;
+    in->svi_ifindex = ctx->ingress_ifindex;
+    return true;
+}
+
+SEC("xdp")
+int xdp_route4_lan_ingress(struct xdp_md *ctx) {
+    struct xdp_lan_ingress in = {};
+    if (!read_lan_ingress(ctx, &in, ETH_IPV4)) return XDP_PASS;
+
+    struct route4_context context = {};
+    u32 chain_id = 0;
+    bool store_frag = false;
+    struct xdp_flow_result result = {};
+
+    int ret = xdp_read_ipv4_outbound(ctx, &context, in.tagged);
+    if (ret) return ret;
+    if (unlikely(is_broadcast_ip4(context.daddr))) return XDP_PASS;
+
+    ret = xdp_route4_search_cache_sub(ctx, &context, &chain_id, &store_frag);
+    if (store_frag) route4_frag_cache_store_first(&context);
+    if (ret == XDP_DO_TAILCALL) return enter_wan(ctx, chain_id, in.tagged);
+    if (ret) return ret;
+
+    if (context.saddr) {
+        struct vmac4_key key = {.addr = context.saddr, .ifindex = in.svi_ifindex};
+        const struct ethhdr *src_eth = ctx_data(ctx);
+        if ((void *)(src_eth + 1) > ctx_data_end(ctx)) return XDP_PASS;
+        learn_member_mac(&ip4_vmac, &key, ETH_IPV4, src_eth, ctx->ingress_ifindex,
+                         in.tagged_member);
+    }
+    ret = xdp_route4_lan_redirect_check_in_lan(ctx, &context, &in);
+    if (ret) return ret;
+
+    struct rt_cache_lan_epoch epoch = rt_cache_snapshot_lan_epoch();
+    result.lan_gen = epoch.lan_gen;
+    result.lan_rule_seq = epoch.rule_seq;
+    ret = xdp_route4_flow_verdict(ctx, &context, &result);
+    if (ret) return ret;
+    ret = xdp_lan_route_v4_cold(ctx, &context, &chain_id, &store_frag, &result);
+    if (store_frag) route4_frag_cache_store_first(&context);
+    if (ret == XDP_DO_TAILCALL) return enter_wan(ctx, chain_id, in.tagged);
+    return ret;
+}
+
+SEC("xdp")
+int xdp_route6_lan_ingress(struct xdp_md *ctx) {
+    struct xdp_lan_ingress in = {};
+    if (!read_lan_ingress(ctx, &in, ETH_IPV6)) return XDP_PASS;
+
+    struct route6_context context = {};
+    u32 chain_id = 0;
+    bool store_frag = false;
+    struct xdp_flow_result result = {};
+
+    int ret = xdp_read_ipv6_outbound(ctx, &context, in.tagged);
+    if (ret) return ret;
+    if (unlikely(is_broadcast_ip6(context.daddr.in6_u.u6_addr8))) return XDP_PASS;
+
+    ret = xdp_route6_search_cache_sub(ctx, &context, &chain_id, &store_frag);
+    if (store_frag) route6_frag_cache_store_first_xdp(ctx, &context, in.tagged);
+    if (ret == XDP_DO_TAILCALL) return enter_wan(ctx, chain_id, in.tagged);
+    if (ret) return ret;
+
+    if (!ip_addr_is_zero_in6(&context.saddr)) {
+        struct vmac6_key key = {.addr = context.saddr, .ifindex = in.svi_ifindex};
+        const struct ethhdr *src_eth = ctx_data(ctx);
+        if ((void *)(src_eth + 1) > ctx_data_end(ctx)) return XDP_PASS;
+        learn_member_mac(&ip6_vmac, &key, ETH_IPV6, src_eth, ctx->ingress_ifindex,
+                         in.tagged_member);
+    }
+    ret = xdp_route6_lan_redirect_check_in_lan(ctx, &context, &in);
+    if (ret) return ret;
+
+    struct rt_cache_lan_epoch epoch = rt_cache_snapshot_lan_epoch();
+    result.lan_gen = epoch.lan_gen;
+    result.lan_rule_seq = epoch.rule_seq;
+    ret = xdp_route6_flow_verdict(ctx, &context, &result);
+    if (ret) return ret;
+    ret = xdp_lan_route_v6_cold(ctx, &context, &chain_id, &store_frag, &result);
+    if (store_frag) route6_frag_cache_store_first_xdp(ctx, &context, in.tagged);
+    if (ret == XDP_DO_TAILCALL) return enter_wan(ctx, chain_id, in.tagged);
+    return ret;
 }

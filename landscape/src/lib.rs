@@ -3,10 +3,8 @@ use std::net::IpAddr;
 
 use futures::stream::TryStreamExt;
 use landscape_common::concurrency::{spawn_task, task_label};
-use landscape_common::config_service::iface::{
-    CreateDevType, IfaceZoneType, NetworkIfaceConfig, WifiMode,
-};
-use landscape_common::dev::{DevState, LandscapeInterface};
+use landscape_common::domain::iface::{CreateDevType, IfaceZoneType, NetworkIfaceConfig, WifiMode};
+use landscape_common::domain::iface::{DevState, SysIface};
 use tracing::error;
 
 pub mod boot;
@@ -14,6 +12,8 @@ pub mod boot;
 pub mod arp;
 pub mod cert;
 pub mod config_service;
+#[cfg(feature = "container")]
+pub mod container;
 pub mod ddns;
 pub mod dns;
 pub mod docker;
@@ -25,6 +25,7 @@ pub mod netlink;
 pub use crate::netlink::observer;
 pub mod wan_link_service;
 pub mod wan_service;
+pub mod wan_shaper;
 pub mod wifi;
 
 pub mod lan_service;
@@ -41,15 +42,14 @@ pub use netlink::convert::{
     convert_link_kind, convert_link_state, convert_link_type, parse_link_message,
 };
 pub use netlink::link::{
-    change_dev_status, create_bridge, delete_bridge, get_all_devices, set_controller,
+    change_dev_status, create_bridge, create_vlan, delete_bridge, delete_vlan, get_all_devices,
+    set_controller,
 };
 pub use netlink::wifi::{convert_wifi_type, get_all_wifi_devices, parse_wifi_message};
 
-pub fn gen_default_config(
-    interface_map: &HashMap<String, LandscapeInterface>,
-) -> Vec<NetworkIfaceConfig> {
+pub fn gen_default_config(interface_map: &HashMap<String, SysIface>) -> Vec<NetworkIfaceConfig> {
     tracing::info!("Scanning all interfaces: {:?}", interface_map.keys().collect::<Vec<&String>>());
-    let interfaces: Vec<&LandscapeInterface> = interface_map
+    let interfaces: Vec<&SysIface> = interface_map
         .values()
         .filter(|ifce| !ifce.is_lo())
         .filter(|d| !d.is_virtual_dev())
@@ -60,7 +60,6 @@ pub fn gen_default_config(
         return vec![];
     }
 
-    let br = NetworkIfaceConfig::crate_default_br_lan();
     let mut dev_configs = vec![];
     let mut added_ifaces = vec![];
     for eth in interfaces {
@@ -68,19 +67,19 @@ pub fn gen_default_config(
         if eth.controller_id.is_some() {
             tracing::info!(
                 "Skip interface {} because it already has a controller (index: {:?})",
-                eth.name,
+                eth.iface_name,
                 eth.controller_id
             );
             continue;
         }
         let mut dev = config_service::iface_config::from_phy_dev(eth);
-        dev.controller_name = Some(br.name.clone());
+        dev.controller_name = None;
+        dev.zone_type = IfaceZoneType::Lan;
         dev.enable_in_boot = true;
-        added_ifaces.push(eth.name.clone());
+        added_ifaces.push(eth.iface_name.clone());
         dev_configs.push(dev);
     }
-    tracing::info!("Interfaces added to bridge {}: {:?}", br.name, added_ifaces);
-    dev_configs.push(br);
+    tracing::info!("Default LAN members: {:?}", added_ifaces);
     dev_configs
 }
 
@@ -95,10 +94,10 @@ pub async fn init_devs(network_config: Vec<NetworkIfaceConfig>) {
     };
     let mut links = handle.link().get().execute();
 
-    let mut interface_map: HashMap<String, LandscapeInterface> = HashMap::new();
+    let mut interface_map: HashMap<String, SysIface> = HashMap::new();
     while let Some(msg) = links.try_next().await.unwrap() {
         if let Some(data) = netlink::convert::parse_link_message(msg) {
-            interface_map.insert(data.name.clone(), data);
+            interface_map.insert(data.iface_name.clone(), data);
         }
     }
 
@@ -110,7 +109,7 @@ pub async fn init_devs(network_config: Vec<NetworkIfaceConfig>) {
 
         for config in network_config.iter() {
             // 检查 wifi 类型
-            using_iw_change_wifi_mode(&config.name, &config.wifi_mode);
+            let _ = using_iw_change_wifi_mode(&config.name, &config.wifi_mode);
 
             // Setting Iface Balance
             if let Some(balance) = &config.xps_rps
@@ -133,15 +132,43 @@ pub async fn init_devs(network_config: Vec<NetworkIfaceConfig>) {
             {
                 current_iface
             } else {
-                // TODO 依据网卡类型创建网卡
-                if matches!(&ifconfig.create_dev_type, CreateDevType::Bridge) {
-                    // 目前仅处理桥接设别的创建
-                    use rtnetlink::LinkBridge;
-                    if let Err(e) =
-                        handle.link().add(LinkBridge::new(&ifconfig.name).build()).execute().await
-                    {
-                        tracing::error!("create bridge error: {e:?}");
+                match &ifconfig.create_dev_type {
+                    CreateDevType::Bridge => {
+                        use rtnetlink::LinkBridge;
+                        if let Err(e) = handle
+                            .link()
+                            .add(LinkBridge::new(&ifconfig.name).build())
+                            .execute()
+                            .await
+                        {
+                            tracing::error!("create bridge error: {e:?}");
+                        }
                     }
+                    CreateDevType::Vlan { parent_iface_name, vlan_id } => {
+                        if let Some(parent_iface) = get_iface_by_name(parent_iface_name).await {
+                            use rtnetlink::LinkVlan;
+                            if let Err(e) = handle
+                                .link()
+                                .add(
+                                    LinkVlan::new(&ifconfig.name, parent_iface.index, *vlan_id)
+                                        .build(),
+                                )
+                                .execute()
+                                .await
+                            {
+                                tracing::error!(
+                                    "create vlan '{}' on '{}' (id={}) error: {e:?}",
+                                    ifconfig.name,
+                                    parent_iface_name,
+                                    vlan_id
+                                );
+                            }
+                        } else {
+                            dev_tx.send((time + 1, ifconfig)).unwrap();
+                            continue;
+                        }
+                    }
+                    CreateDevType::NoNeedToCreate => {}
                 }
                 // 创建后重新进行获取, 如果获取不到 进行下一轮
                 let Some(mut current_iface) = get_iface_by_name(&ifconfig.name).await else {
@@ -207,21 +234,33 @@ pub async fn init_devs(network_config: Vec<NetworkIfaceConfig>) {
     }
 }
 
-pub fn using_iw_change_wifi_mode(iface_name: &str, mode: &WifiMode) {
+#[allow(clippy::result_unit_err)]
+pub fn using_iw_change_wifi_mode(iface_name: &str, mode: &WifiMode) -> Result<(), ()> {
     tracing::debug!("setting {} to mode: {:?}", iface_name, mode);
-    match mode {
-        WifiMode::Undefined => {}
-        WifiMode::Client => {
-            std::process::Command::new("iw")
-                .args(["dev", iface_name, "set", "type", "managed"])
-                .output()
-                .unwrap();
+    let iw_type = match mode {
+        WifiMode::Undefined => return Ok(()),
+        WifiMode::Client => "managed",
+        WifiMode::AP => "__ap",
+    };
+
+    match std::process::Command::new("iw")
+        .args(["dev", iface_name, "set", "type", iw_type])
+        .output()
+    {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            tracing::error!(
+                "iw dev {} set type {} exited with {}: {}",
+                iface_name,
+                iw_type,
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            Err(())
         }
-        WifiMode::AP => {
-            std::process::Command::new("iw")
-                .args(["dev", iface_name, "set", "type", "__ap"])
-                .output()
-                .unwrap();
+        Err(e) => {
+            tracing::error!("failed to execute iw for {}: {}", iface_name, e);
+            Err(())
         }
     }
 }

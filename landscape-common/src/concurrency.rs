@@ -99,6 +99,10 @@ pub mod task_label {
         pub const ROUTE_KERNEL_DEFAULT_SYNC: &str = "route.kernel_default.sync";
         /// eBPF connect metric event source task that feeds userspace connect metric channels.
         pub const METRIC_EBPF_CONNECT_EVENT_SOURCE: &str = "metric.ebpf.connect.event.source";
+        /// eBPF DPI sample consumer (PoC): first-packet payloads -> L7 classifier.
+        pub const METRIC_EBPF_DPI_SAMPLE_SOURCE: &str = "metric.ebpf.dpi.sample.source";
+        /// Supervisor for the independent DPI sample source (spawn + restart + graceful stop).
+        pub const METRIC_EBPF_DPI_SOURCE_SUPERVISOR: &str = "metric.ebpf.dpi.source.supervisor";
         /// Background task that refreshes cached connect global stats.
         pub const METRIC_GLOBAL_STATS_REFRESH: &str = "metric.global_stats.refresh";
         /// Metric query executor task name used inside the dedicated query runtime.
@@ -193,6 +197,8 @@ pub mod task_label {
         pub const WAN_LINK_SECTION_SUPERVISOR: &str = "wan.link.section.supervisor";
         /// WAN link health-check probe loop.
         pub const WAN_LINK_HEALTH_CHECK: &str = "wan.link.health.check";
+        /// WAN egress shaper listener; reapplies after an iface comes up.
+        pub const WAN_SHAPER_OBSERVER: &str = "wan.shaper.observer";
         /// LAN hostname registry listener for device/DHCP events.
         pub const DNS_HOSTNAME_OBSERVER: &str = "dns.hostname.observer";
         /// LAN device directory projection listener for device/DHCP/discovery events.
@@ -201,6 +207,8 @@ pub mod task_label {
         pub const ARP_LEARN: &str = "arp.learn";
         /// Periodic ARP scan task.
         pub const ARP_SCAN: &str = "arp.scan";
+        /// Native container reconciler / restart-policy supervisor loop.
+        pub const CONTAINER_RECONCILER: &str = "container.reconciler";
 
         // ── 每连接/每请求任务 ───────────────────────────────────────
         /// DNS UDP/TCP socket serve loop.
@@ -227,10 +235,15 @@ pub mod task_label {
         pub const DOCKER_EVENT_LISTENER: &str = "docker.event.listen";
         /// Docker image pull/inspect background operation.
         pub const DOCKER_IMAGE_OP: &str = "docker.image.op";
+        /// Native container image pull background operation.
+        pub const CONTAINER_IMAGE_OP: &str = "container.image.op";
+        /// Long-lived native container task websocket fan-out loop.
+        pub const WS_CONTAINER_TASKS: &str = "ws.container.tasks";
 
         // ── metric 引擎内部 ─────────────────────────────────────────
         pub const METRIC_CONNECT_SERVICE: &str = "metric.connect.service";
         pub const METRIC_DNS_SERVICE: &str = "metric.dns.service";
+        pub const METRIC_SELF_MONITOR_SERVICE: &str = "metric.self_monitor.service";
         /// Metric connect aggregation worker.
         pub const METRIC_CONNECT_WORKER: &str = "metric.connect.worker";
         /// Metric DNS aggregation worker.

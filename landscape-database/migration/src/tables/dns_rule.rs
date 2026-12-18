@@ -10,12 +10,12 @@ pub enum DNSRuleConfigs {
     Filter,
     ResolveMode,
     UpstreamId,
-    WanUpstreams,
     Mark,
     Source,
     BindConfig,
     FlowId,
     UpdateAt,
+    Qos,
 }
 
 #[derive(Iden)]

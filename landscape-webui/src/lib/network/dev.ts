@@ -1,16 +1,21 @@
 import { IfaceZoneType, WifiMode } from "@landscape-router/types/api/schemas";
 import type {
+  CreateDevType,
   DeviceKind,
   DeviceType,
   DevState,
-  IfaceTopology,
+  IfacesInfo,
   LandscapeWifiInterface,
+  ManagedIface,
+  NetworkIfaceConfig,
+  SysIface,
+  UnmanagedIface,
 } from "@landscape-router/types/api/schemas";
-import type { WanLink } from "@/lib/wan/wan_link";
+import type { WanLink } from "@/lib/network/wan/wan_link";
 
-type TopologyNodeInput = Partial<IfaceTopology> &
+type TopologyNodeInput = Partial<NetworkIfaceConfig & SysIface> &
   Pick<
-    IfaceTopology,
+    NetworkIfaceConfig & SysIface,
     | "name"
     | "index"
     | "dev_type"
@@ -19,9 +24,36 @@ type TopologyNodeInput = Partial<IfaceTopology> &
     | "zone_type"
     | "enable_in_boot"
   > & {
+    wifi_info?: LandscapeWifiInterface;
+    managed?: boolean;
+    present?: boolean;
     virtual?: boolean;
     wan_link?: WanLink;
   };
+
+function stableOfflineIndex(name: string, used: Set<number>): number {
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) {
+    hash = (hash * 31 + name.charCodeAt(i)) | 0;
+  }
+  let index = -Math.abs(hash) - 1;
+  while (used.has(index)) {
+    index -= 1;
+  }
+  used.add(index);
+  return index;
+}
+
+function inferDevKindFromConfig(createDevType: CreateDevType): DeviceKind {
+  switch (createDevType.t) {
+    case "bridge":
+      return "bridge";
+    case "vlan":
+      return "vlan";
+    default:
+      return "unknow";
+  }
+}
 
 export class NetDev {
   name: string;
@@ -30,6 +62,7 @@ export class NetDev {
   perm_mac: string | undefined;
   dev_type: DeviceType;
   dev_kind: DeviceKind | undefined;
+  create_dev_type: CreateDevType | undefined;
   dev_status: DevState;
   controller_name: string | undefined;
   controller_id: number | undefined;
@@ -39,6 +72,10 @@ export class NetDev {
 
   netns_id: number | undefined;
   peer_link_id: number | undefined;
+  live_vlan_id: number | undefined;
+  managed: boolean;
+  /** Whether the corresponding kernel interface currently exists in the OS. */
+  present: boolean;
 
   wifi_info: LandscapeWifiInterface | undefined;
   wifi_mode: WifiMode | undefined;
@@ -54,12 +91,15 @@ export class NetDev {
     this.perm_mac = obj.perm_mac;
     this.dev_type = obj.dev_type;
     this.dev_kind = obj.dev_kind;
+    this.create_dev_type = obj.create_dev_type;
     this.dev_status = { ...obj.dev_status };
+
+    this.present = obj.present ?? true;
 
     const controller_id = obj.controller_id ?? undefined;
     this.controller_id = controller_id;
     this.controller_name =
-      controller_id !== undefined
+      controller_id !== undefined || !this.present
         ? (obj.controller_name ?? undefined)
         : undefined;
 
@@ -68,6 +108,8 @@ export class NetDev {
     this.enable_in_boot = obj.enable_in_boot;
     this.netns_id = obj.netns_id;
     this.peer_link_id = obj.peer_link_id;
+    this.live_vlan_id = obj.vlan_id;
+    this.managed = obj.managed ?? true;
     this.wifi_info =
       obj.wifi_info == null
         ? undefined
@@ -80,9 +122,105 @@ export class NetDev {
     this.wan_link = obj.wan_link;
     this.virtual = obj.virtual ?? false;
   }
+  static fromManaged(item: ManagedIface, usedIndices?: Set<number>): NetDev {
+    if (!item.status) {
+      const index = stableOfflineIndex(
+        item.config.name,
+        usedIndices ?? new Set<number>(),
+      );
+      return new NetDev({
+        ...item.config,
+        name: item.config.name,
+        index,
+        dev_type: "ethernet",
+        dev_kind: inferDevKindFromConfig(item.config.create_dev_type),
+        dev_status: { t: "notpresent" },
+        carrier: false,
+        managed: true,
+        present: false,
+      });
+    }
+    usedIndices?.add(item.status.index);
+    return new NetDev({
+      ...item.config,
+      ...item.status,
+      name: item.config.name,
+      wifi_info: item.wifi_info,
+      managed: true,
+      present: true,
+    });
+  }
+
+  static fromUnmanaged(item: UnmanagedIface): NetDev {
+    const { status, wifi_info } = item;
+    const zone_type =
+      status.dev_type === "ppp" ? IfaceZoneType.wan : IfaceZoneType.undefined;
+    const create_dev_type: CreateDevType =
+      status.dev_kind === "bridge"
+        ? { t: "bridge" }
+        : { t: "no_need_to_create" };
+    return new NetDev({
+      ...status,
+      name: status.iface_name,
+      zone_type,
+      enable_in_boot: status.dev_status.t === "up",
+      create_dev_type,
+      wifi_mode: WifiMode.undefined,
+      wifi_info,
+      managed: false,
+      present: true,
+    });
+  }
+
+  static fromIfacesInfo(info: IfacesInfo): NetDev[] {
+    const usedIndices = new Set<number>();
+    for (const item of info.managed) {
+      if (item.status) {
+        usedIndices.add(item.status.index);
+      }
+    }
+    for (const item of info.unmanaged) {
+      usedIndices.add(item.status.index);
+    }
+
+    const devs: NetDev[] = [];
+    for (const item of info.managed) {
+      devs.push(NetDev.fromManaged(item, usedIndices));
+    }
+    for (const item of info.unmanaged) {
+      devs.push(NetDev.fromUnmanaged(item));
+    }
+    return devs;
+  }
+
+  get can_create_dev(): boolean {
+    return (
+      this.managed &&
+      !this.present &&
+      (this.create_dev_type?.t === "bridge" ||
+        this.create_dev_type?.t === "vlan")
+    );
+  }
+
+  get can_delete_offline(): boolean {
+    return this.managed && !this.present;
+  }
+
+  get vlan_id(): number | undefined {
+    return this.create_dev_type?.t === "vlan"
+      ? this.create_dev_type.vlan_id
+      : this.live_vlan_id;
+  }
+
+  get vlan_parent_name(): string | undefined {
+    return this.create_dev_type?.t === "vlan"
+      ? this.create_dev_type.parent_iface_name
+      : undefined;
+  }
+
   // left Handle
   has_target_hook() {
-    if (this.virtual) {
+    if (this.virtual || !this.present) {
       return false;
     }
     if (this.dev_kind == "bridge") {
@@ -100,6 +238,9 @@ export class NetDev {
 
   // right Handle
   has_source_hook() {
+    if (!this.present) {
+      return false;
+    }
     if (this.dev_kind == "bridge") {
       return true;
     }

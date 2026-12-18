@@ -1,21 +1,21 @@
 use landscape_common::concurrency::{spawn_task, task_label};
-use landscape_common::database::error::DbError;
+use landscape_common::database::controller::ConfigStoreController;
 use landscape_common::database::store::ConfigStore as LandscapeDBStore;
-use landscape_common::event::hub::iface::IfaceObserverAction;
+use landscape_common::domain::lan::ipv6::dataplane::Ip6DaoFilterDataplane;
+use landscape_common::domain::lan::ipv6::{IPv6ServiceMode, LanIPv6ServiceConfigV2};
 use landscape_common::event::hub::{
     EnrolledDeviceEvent, EnrolledDeviceEventReader, IAPrefixEvent, IAPrefixEventReader,
-    IPv6AssignEvent, IPv6AssignEventSender, IPv6AssignInfo, IfaceEventReader,
+    IPv6AssignEvent, IPv6AssignEventSender, IPv6AssignInfo,
 };
-use landscape_common::lan_service::lan_ipv6::dataplane::Ip6DaoFilterDataplane;
-use landscape_common::lan_service::lan_ipv6::{IPv6ServiceMode, LanIPv6ServiceConfigV2};
 use landscape_common::net::MacAddr;
-use landscape_common::service::controller::{ConfigStoreController, ConfigStoreServiceController};
+use landscape_common::service::controller::ConfigStoreServiceController;
 use landscape_common::service::manager::ServiceManager;
 use landscape_common::service::manager::ServiceStarterTrait;
 use landscape_common::service::{ServiceHandle, ServiceStatus};
 use landscape_core::pd_prefix::IAPrefixMap;
 use landscape_database::enrolled_device::repository::EnrolledDeviceRepository;
 use landscape_database::lan_ipv6_v2::repository::LanIPv6V2ServiceRepository;
+use landscape_database::lan_network::repository::LanNetworkRepository;
 use landscape_database::provider::LandscapeDBServiceProvider;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +26,7 @@ use super::lan_ipv6_server::{Ipv6LanReplyParams, Ipv6ServerStatus, server::start
 use crate::get_iface_by_name;
 use crate::sys_service::route::IpRouteService;
 use dashmap::DashMap;
-use landscape_common::lan_service::mac_binding::MacBindingDataplane;
+use landscape_common::domain::lan::mac_binding::MacBindingDataplane;
 
 use landscape_ebpf::chain::ip6_dao_event::{Ip6DaoEvent, Ip6DaoEventSource};
 
@@ -34,13 +34,20 @@ mod mac_link_map;
 pub use self::mac_link_map::{MacLinkMapCache, start_periodic_scan};
 
 #[derive(Clone)]
+struct ActiveLanBindings {
+    iface_name: String,
+    devices: Arc<DashMap<MacAddr, Uuid>>,
+    status: Arc<Mutex<Ipv6ServerStatus>>,
+}
+
+#[derive(Clone)]
 pub struct LanIPv6Service {
     route_service: IpRouteService,
     prefix_map: IAPrefixMap,
+    networks: LanNetworkRepository,
     enrolled_device_store: EnrolledDeviceRepository,
     ipv6_assign_sender: IPv6AssignEventSender,
-    device_id_map: Arc<DashMap<MacAddr, Uuid>>,
-    status_map: Arc<DashMap<String, Arc<Mutex<Ipv6ServerStatus>>>>,
+    status_map: Arc<DashMap<Uuid, ActiveLanBindings>>,
     per_iface_txs: Arc<DashMap<String, watch::Sender<()>>>,
     mac_link_map_cache: Arc<MacLinkMapCache>,
     mac_binding: Arc<dyn MacBindingDataplane>,
@@ -52,9 +59,11 @@ pub struct LanIPv6Service {
 }
 
 impl LanIPv6Service {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         route_service: IpRouteService,
         prefix_map: IAPrefixMap,
+        networks: LanNetworkRepository,
         enrolled_device_store: EnrolledDeviceRepository,
         ipv6_assign_sender: IPv6AssignEventSender,
         mac_link_map_cache: Arc<MacLinkMapCache>,
@@ -64,9 +73,9 @@ impl LanIPv6Service {
         Self {
             route_service,
             prefix_map,
+            networks,
             enrolled_device_store,
             ipv6_assign_sender,
-            device_id_map: Arc::new(DashMap::new()),
             status_map: Arc::new(DashMap::new()),
             per_iface_txs: Arc::new(DashMap::new()),
             mac_link_map_cache,
@@ -161,13 +170,21 @@ impl ServiceStarterTrait for LanIPv6Service {
 
     async fn start(&self, config: LanIPv6ServiceConfigV2) -> ServiceHandle {
         let service_status = ServiceHandle::new();
+        let Ok(lan) = self.networks.resolve_interface(config.lan_network_id).await else {
+            tracing::warn!(network = %config.lan_network_id, "LAN network unavailable");
+            service_status.just_change_status(ServiceStatus::Staring);
+            service_status.just_change_status(ServiceStatus::Failed);
+            return service_status;
+        };
+        let iface_name = lan.iface_name;
+        let vid = lan.vid;
         if config.enable {
             service_status.just_change_status(ServiceStatus::Staring);
 
-            let iface = match get_iface_by_name(&config.iface_name).await {
+            let iface = match get_iface_by_name(&iface_name).await {
                 Some(i) => i,
                 None => {
-                    tracing::error!("interface {} not found", config.iface_name);
+                    tracing::error!("interface {} not found", iface_name);
                     service_status.just_change_status(ServiceStatus::Failed);
                     return service_status;
                 }
@@ -176,7 +193,7 @@ impl ServiceStarterTrait for LanIPv6Service {
             let mac_addr = match iface.mac {
                 Some(m) => m,
                 None => {
-                    tracing::error!("no MAC address for interface {}", config.iface_name);
+                    tracing::error!("no MAC address for interface {}", iface_name);
                     service_status.just_change_status(ServiceStatus::Failed);
                     return service_status;
                 }
@@ -186,12 +203,13 @@ impl ServiceStarterTrait for LanIPv6Service {
             let pd_config = config.config.dhcpv6.as_ref().and_then(|d| d.ia_pd.clone());
             let devices = self
                 .enrolled_device_store
-                .find_ipv6_bindings(config.iface_name.clone())
+                .find_ipv6_bindings(config.lan_network_id)
                 .await
                 .unwrap_or_default();
 
+            let device_id_map = Arc::new(DashMap::new());
             for d in &devices {
-                self.device_id_map.insert(d.mac, d.id);
+                device_id_map.insert(d.mac, d.id);
             }
 
             // ── Mode handling ──
@@ -248,11 +266,21 @@ impl ServiceStarterTrait for LanIPv6Service {
 
             // ── Prefix change notification channel ──
             let (prefix_tx, prefix_rx) = watch::channel(());
-            self.per_iface_txs.insert(config.iface_name.clone(), prefix_tx);
+            self.per_iface_txs.insert(iface_name.clone(), prefix_tx.clone());
+            let per_iface_txs = self.per_iface_txs.clone();
+            let status_map = self.status_map.clone();
+            let lan_id = config.lan_network_id;
+            let active_devices = device_id_map.clone();
 
             // ── Store status ──
-            let store_key = config.iface_name.clone();
-            self.status_map.insert(store_key, status.clone());
+            self.status_map.insert(
+                config.lan_network_id,
+                ActiveLanBindings {
+                    iface_name: iface_name.clone(),
+                    devices: device_id_map.clone(),
+                    status: status.clone(),
+                },
+            );
 
             // ── Spawn server ──
             let svc_status = service_status.clone();
@@ -260,7 +288,6 @@ impl ServiceStarterTrait for LanIPv6Service {
             let route_service = self.route_service.clone();
             let prefix_groups = config.config.prefix_groups.clone();
             let prefix_map = self.prefix_map.clone();
-            let device_id_map = self.device_id_map.clone();
             let mac_link_cache = self.mac_link_map_cache.clone();
             let mac_binding = self.mac_binding.clone();
 
@@ -275,7 +302,7 @@ impl ServiceStarterTrait for LanIPv6Service {
                     Ok(guard) => {
                         tracing::info!(
                             "tc_lan_dao attached on {} (ifindex {})",
-                            config.iface_name,
+                            iface_name,
                             iface.index
                         );
                         Some(guard)
@@ -283,7 +310,7 @@ impl ServiceStarterTrait for LanIPv6Service {
                     Err(e) => {
                         tracing::warn!(
                             "tc_lan_dao attach failed on {}: {e}; SLAAC DAD learning degraded",
-                            config.iface_name
+                            iface_name
                         );
                         None
                     }
@@ -291,7 +318,7 @@ impl ServiceStarterTrait for LanIPv6Service {
                 None => {
                     tracing::warn!(
                         "DAD observer disabled on {}: ip6_dao_event ringbuf consumer not running",
-                        config.iface_name
+                        iface_name
                     );
                     None
                 }
@@ -309,7 +336,8 @@ impl ServiceStarterTrait for LanIPv6Service {
                 let _dao_guard = dao_guard;
                 let _ = start_ipv6_lan_server(
                     ifindex,
-                    config.iface_name.clone(),
+                    vid,
+                    iface_name.clone(),
                     mac_addr,
                     svc_status,
                     icmp_ad_interval,
@@ -331,6 +359,8 @@ impl ServiceStarterTrait for LanIPv6Service {
                 // newer server may have already replaced this ifindex's entry;
                 // deleting it would close the new server's DAD channel.
                 dao_event_senders.remove_if(&ifindex, |_, v| v.same_channel(&dao_tx));
+                per_iface_txs.remove_if(&iface_name, |_, v| v.same_channel(&prefix_tx));
+                status_map.remove_if(&lan_id, |_, v| Arc::ptr_eq(&v.devices, &active_devices));
             });
         } else {
             // 契约:禁用汇报 Disabled(CleanStop),允许持久化
@@ -354,12 +384,16 @@ pub struct LanIPv6ManagerService {
 
 #[async_trait::async_trait]
 impl ConfigStoreController for LanIPv6ManagerService {
-    type Id = String;
+    type Id = uuid::Uuid;
     type Config = LanIPv6ServiceConfigV2;
     type Store = LanIPv6V2ServiceRepository;
 
     fn get_store(&self) -> &Self::Store {
         &self.store
+    }
+
+    fn not_found(_id: Self::Id) -> landscape_common::database::ServiceConfigError {
+        landscape_common::database::ServiceConfigError::NotFound { service_name: "LAN IPv6" }
     }
 }
 
@@ -372,28 +406,9 @@ impl ConfigStoreServiceController for LanIPv6ManagerService {
 }
 
 impl LanIPv6ManagerService {
-    pub async fn save_config(
-        &self,
-        config: LanIPv6ServiceConfigV2,
-    ) -> Result<LanIPv6ServiceConfigV2, landscape_common::lan_service::lan_ipv6::LanIPv6Error> {
-        Ok(self.handle_service_config(config).await?)
-    }
-
-    pub async fn get_config_by_name(&self, iface_name: String) -> Option<LanIPv6ServiceConfigV2> {
-        self.find_by_id(iface_name).await.ok().flatten()
-    }
-
-    pub async fn delete_and_stop_iface_service(
-        &self,
-        iface_name: String,
-    ) -> Result<Option<ServiceStatus>, DbError> {
-        self.delete_and_stop_service(iface_name).await
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
         store_service: LandscapeDBServiceProvider,
-        mut dev_observer: IfaceEventReader,
         mut device_reader: EnrolledDeviceEventReader,
         mut prefix_update_tx: IAPrefixEventReader,
         route_service: IpRouteService,
@@ -418,6 +433,7 @@ impl LanIPv6ManagerService {
         let server_starter = LanIPv6Service::new(
             route_service,
             prefix_map_for_starter,
+            store_service.lan_network_store(),
             enrolled_device_store,
             ipv6_assign_sender,
             mac_link_map_cache.clone(),
@@ -440,24 +456,7 @@ impl LanIPv6ManagerService {
         let service =
             ServiceManager::init(store.list().await.unwrap(), server_starter.clone()).await;
 
-        let service_clone = service.clone();
-        spawn_task(task_label::task::LAN_IPV6_SERVICE_OBSERVER, async move {
-            while let Ok(msg) = dev_observer.recv().await {
-                let IfaceObserverAction::Up(iface_name) = msg else {
-                    continue;
-                };
-                tracing::info!("restart {iface_name} LAN IPv6 service");
-                let Some(service_config) = store.find_by_id(iface_name.clone()).await.unwrap()
-                else {
-                    continue;
-                };
-
-                let _ = service_clone.update_service(service_config).await;
-            }
-        });
-
         let status_map = server_starter.status_map.clone();
-        let device_id_map = server_starter.device_id_map.clone();
         let per_iface_txs = server_starter.per_iface_txs.clone();
         let ipv6_assign_sender = server_starter.ipv6_assign_sender.clone();
         spawn_task(task_label::task::LAN_IPV6_SERVICE_OBSERVER, async move {
@@ -480,90 +479,32 @@ impl LanIPv6ManagerService {
                             Ok(e) => e,
                             Err(_) => break,
                         };
-                        match &event {
-                            EnrolledDeviceEvent::Updated { old, new } => {
-                                if let Some(d) = old.as_ref()
-                                    && d.mac != new.mac {
-                                        device_id_map.remove(&d.mac);
-                                    }
-                                device_id_map.insert(new.mac, new.id);
-                                let new_iface = new.iface_name.as_deref();
-                                let old_iface = old.as_ref().and_then(|d| d.iface_name.as_deref());
-                                let global = new_iface.is_none() && old_iface.is_none();
-                                let entries: Vec<_> = status_map
-                                    .iter()
-                                    .map(|e| (e.key().clone(), e.value().clone()))
-                                    .collect();
-                                for (name, status) in entries {
-                                    if !global && Some(name.as_str()) != new_iface && Some(name.as_str()) != old_iface {
-                                        continue;
-                                    }
-                                    let mut s = status.lock().await;
-                                    if let Some(d) = old.as_ref() {
-                                        let r = s.update_device_binding(d.mac, None);
-                                        s.trigger_reconfigure_for_changes(&r);
-                                        if !global {
-                                            let ips = s.all_assigned_addrs_for_mac(&d.mac);
-                                            let _ = ipv6_assign_sender.try_send(
-                                                IPv6AssignEvent::Flush(IPv6AssignInfo {
-                                                    iface_name: name.clone(),
-                                                    mac: d.mac,
-                                                    ips,
-                                                    device_id: Some(d.id),
-                                                }),
-                                            );
-                                        }
-                                    }
-                                    let r = s.update_device_binding(new.mac, new.ipv6);
-                                    s.trigger_reconfigure_for_changes(&r);
-                                    if !global {
-                                        let ips = s.all_assigned_addrs_for_mac(&new.mac);
-                                        let _ = ipv6_assign_sender.try_send(
-                                            IPv6AssignEvent::Flush(IPv6AssignInfo {
-                                                iface_name: name.clone(),
-                                                mac: new.mac,
-                                                ips,
-                                                device_id: Some(new.id),
-                                            }),
-                                        );
-                                    }
-                                }
+                        let (old, new) = match &event {
+                            EnrolledDeviceEvent::Updated { old, new } => (old.as_ref(), Some(new)),
+                            EnrolledDeviceEvent::Deleted { old } => (Some(old), None),
+                        };
+                        // On moves, clear only the old network and install only on the new one.
+                        for (device, add) in [(old, false), (new, true)] {
+                            let Some(d) = device else { continue };
+                            let Some(id) = d.lan_network_id else { continue };
+                            let Some(active) = status_map.get(&id).map(|e| e.value().clone()) else { continue };
+                            if add {
+                                active.devices.insert(d.mac, d.id);
+                            } else {
+                                active.devices.remove(&d.mac);
                             }
-                            EnrolledDeviceEvent::Deleted { old } => {
-                                device_id_map.remove(&old.mac);
-                                let global = old.iface_name.is_none();
-                                let entries: Vec<_> = status_map
-                                    .iter()
-                                    .map(|e| (e.key().clone(), e.value().clone()))
-                                    .collect();
-                                for (name, status) in entries {
-                                    if !global && old.iface_name.as_deref() != Some(name.as_str()) {
-                                        continue;
-                                    }
-                                    let mut s = status.lock().await;
-                                    let r = s.update_device_binding(old.mac, None);
-                                    s.trigger_reconfigure_for_changes(&r);
-                                    if !global {
-                                        let ips = s.all_assigned_addrs_for_mac(&old.mac);
-                                        let _ =
-                                            ipv6_assign_sender.try_send(IPv6AssignEvent::Flush(
-                                                IPv6AssignInfo {
-                                                    iface_name: name.clone(),
-                                                    mac: old.mac,
-                                                    ips,
-                                                    device_id: Some(old.id),
-                                                },
-                                            ));
-                                    }
-                                }
-                            }
+                            let mut s = active.status.lock().await;
+                            let r = s.update_device_binding(d.mac, if add { d.ipv6 } else { None });
+                            s.trigger_reconfigure_for_changes(&r);
+                            let _ = ipv6_assign_sender.try_send(IPv6AssignEvent::Flush(IPv6AssignInfo {
+                                iface_name: active.iface_name, mac: d.mac,
+                                ips: s.all_assigned_addrs_for_mac(&d.mac), device_id: add.then_some(d.id),
+                            }));
                         }
                     }
                 }
             }
         });
-
-        let store = store_service.lan_ipv6_v2_service_store();
 
         Self {
             service,
@@ -571,13 +512,6 @@ impl LanIPv6ManagerService {
             mac_link_map_cache,
             dao_event_source,
         }
-    }
-
-    pub async fn refresh_iface_service(&self, iface_name: String) {
-        let Some(service_config) = self.get_config_by_name(iface_name).await else {
-            return;
-        };
-        let _ = self.get_service().update_service(service_config).await;
     }
 }
 

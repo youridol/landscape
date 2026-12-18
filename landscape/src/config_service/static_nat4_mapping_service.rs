@@ -3,17 +3,15 @@ use std::sync::Arc;
 
 use landscape_common::LANDSCAPE_DEFAULE_DHCP_V4_CLIENT_PORT;
 use landscape_common::concurrency::{spawn_task, task_label};
-use landscape_common::config_service::static_nat::config::StaticMapPair;
-use landscape_common::config_service::static_nat::config4::{
-    StaticNatMappingV4Config, StaticNatV4Target,
-};
-use landscape_common::config_service::static_nat::error::StaticNatError;
+use landscape_common::database::controller::ConfigStoreController;
 use landscape_common::database::error::DbError;
 use landscape_common::database::store::{Change, ConfigStore};
+use landscape_common::domain::static_nat::config::StaticMapPair;
+use landscape_common::domain::static_nat::config4::{StaticNatMappingV4Config, StaticNatV4Target};
+use landscape_common::domain::static_nat::error::StaticNatConfigError;
+use landscape_common::domain::wan::nat::dataplane::NatDataplane;
 use landscape_common::event::hub::EnrolledDeviceEventReader;
-use landscape_common::service::controller::ConfigStoreController;
 use landscape_common::utils::time::get_f64_timestamp;
-use landscape_common::wan_service::nat::dataplane::NatDataplane;
 use landscape_database::provider::LandscapeDBServiceProvider;
 use landscape_database::static_nat_mapping_v4::repository::StaticNatMappingV4Repository;
 use uuid::Uuid;
@@ -22,8 +20,13 @@ use uuid::Uuid;
 pub struct StaticNat4MappingService {
     store: StaticNatMappingV4Repository,
     dataplane: Arc<dyn NatDataplane>,
-    last_runtime_configs:
-        Arc<std::sync::Mutex<Option<Vec<landscape_common::config_service::static_nat::config4::RuntimeStaticNatMappingV4Config>>>>,
+    last_runtime_configs: Arc<
+        std::sync::Mutex<
+            Option<
+                Vec<landscape_common::domain::static_nat::config4::RuntimeStaticNatMappingV4Config>,
+            >,
+        >,
+    >,
 }
 
 impl StaticNat4MappingService {
@@ -62,20 +65,11 @@ impl StaticNat4MappingService {
         }
     }
 
-    // --- V4 CRUD ---
-
-    pub async fn validate_runtime_target(
-        &self,
-        config: &StaticNatMappingV4Config,
-    ) -> Result<(), StaticNatError> {
-        self.store.validate_runtime_target_v4(config).await
-    }
-
     pub async fn check_port_conflict(
         &self,
         wan_port: u16,
         protocols: &[u8],
-    ) -> Result<Option<StaticNatError>, DbError> {
+    ) -> Result<Option<StaticNatConfigError>, DbError> {
         for (iface_name, nat_config) in self.store.enabled_link_nats().await? {
             for proto in protocols {
                 let range = match *proto {
@@ -84,7 +78,7 @@ impl StaticNat4MappingService {
                     _ => continue,
                 };
                 if wan_port >= range.start && wan_port <= range.end {
-                    return Ok(Some(StaticNatError::PortConflict {
+                    return Ok(Some(StaticNatConfigError::PortConflict {
                         port: wan_port,
                         iface_name,
                         protocol: *proto,
@@ -131,6 +125,10 @@ impl ConfigStoreController for StaticNat4MappingService {
 
     fn get_store(&self) -> &Self::Store {
         &self.store
+    }
+
+    fn not_found(id: Self::Id) -> landscape_common::database::ServiceConfigError {
+        StaticNatConfigError::NotFound(id).into()
     }
 
     async fn notify_changed(&self, _changes: Vec<Change<Self::Config>>) {

@@ -2,13 +2,12 @@ use std::collections::HashMap;
 
 use axum::extract::{Path, State};
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
-use landscape_common::lan_service::lan_dhcpv4::config::DHCPv4ServiceConfig;
+use landscape_common::database::controller::ConfigStoreController;
+use landscape_common::domain::lan::dhcpv4::config::DHCPv4ServiceConfig;
 use landscape_common::service::ServiceStatus;
 use landscape_common::service::controller::ConfigStoreServiceController;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
-
-use landscape_common::lan_service::lan_dhcpv4::DhcpError;
 
 use crate::LandscapeApp;
 use crate::api::JsonBody;
@@ -36,10 +35,10 @@ async fn get_all_iface_service_status(
 
 #[utoipa::path(
     get,
-    path = "/dhcp_v4/{iface_name}",
+    path = "/dhcp_v4/{lan_network_id}",
     tag = "DHCPv4",
     operation_id = "get_dhcp_v4_service_config",
-    params(("iface_name" = String, Path, description = "Interface name")),
+    params(("lan_network_id" = uuid::Uuid, Path, description = "LAN network ID")),
     responses(
         (status = 200, description = "Success", body = CommonApiResp<DHCPv4ServiceConfig>),
         (status = 404, description = "Not found")
@@ -47,15 +46,11 @@ async fn get_all_iface_service_status(
 )]
 async fn get_iface_service_config(
     State(state): State<LandscapeApp>,
-    Path(service_name): Path<String>,
+    Path(lan_network_id): Path<uuid::Uuid>,
 ) -> LandscapeApiResult<DHCPv4ServiceConfig> {
-    if let Some(iface_config) =
-        state.managed.dhcp_v4_server_service.get_config_by_name(service_name.clone()).await
-    {
-        LandscapeApiResp::success(iface_config)
-    } else {
-        Err(DhcpError::ConfigNotFound { id: service_name })?
-    }
+    LandscapeApiResp::success(
+        state.managed.dhcp_v4_server_service.find_or_err(lan_network_id).await?,
+    )
 }
 
 #[utoipa::path(
@@ -70,23 +65,27 @@ async fn handle_service_config(
     State(state): State<LandscapeApp>,
     JsonBody(config): JsonBody<DHCPv4ServiceConfig>,
 ) -> LandscapeApiResult<()> {
+    let mut applied = state.managed.lan_lifecycle.state.lock().await;
     state.managed.dhcp_v4_server_service.handle_service_config(config).await?;
+    state.apply_lan(&mut applied).await?;
     LandscapeApiResp::success(())
 }
 
 #[utoipa::path(
     delete,
-    path = "/dhcp_v4/{iface_name}",
+    path = "/dhcp_v4/{lan_network_id}",
     tag = "DHCPv4",
     operation_id = "delete_and_stop_dhcp_v4_service",
-    params(("iface_name" = String, Path, description = "Interface name")),
+    params(("lan_network_id" = uuid::Uuid, Path, description = "LAN network ID")),
     responses((status = 200, description = "Success", body = CommonApiResp<Option<ServiceStatus>>))
 )]
 async fn delete_and_stop_iface_service(
     State(state): State<LandscapeApp>,
-    Path(iface_name): Path<String>,
+    Path(lan_network_id): Path<uuid::Uuid>,
 ) -> LandscapeApiResult<Option<ServiceStatus>> {
-    LandscapeApiResp::success(
-        state.managed.dhcp_v4_server_service.delete_and_stop_service(iface_name).await?,
-    )
+    let mut applied = state.managed.lan_lifecycle.state.lock().await;
+    let result =
+        state.managed.dhcp_v4_server_service.delete_and_stop_service(lan_network_id).await?;
+    state.apply_lan(&mut applied).await?;
+    LandscapeApiResp::success(result)
 }

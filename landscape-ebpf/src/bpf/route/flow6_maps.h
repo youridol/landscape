@@ -4,12 +4,14 @@
 #include <bpf/bpf_helpers.h>
 
 #include "base/landscape.h"
+#include "route/flow_l4_maps.h"
 
 // reusable
 struct flow_dns_match_value_v6 {
     u32 mark;
     u16 priority;
-    u8 _pad[2];
+    u8 qos;
+    u8 _pad[1];
 } __flow_dns_match_value_v6;
 
 struct flow_dns_match_key_v6 {
@@ -41,7 +43,8 @@ struct flow_ip_trie_key_v6 {
 struct flow_ip_trie_value_v6 {
     u32 mark;
     u16 priority;
-    u8 _pad[2];
+    u8 qos;
+    u8 _pad[1];
 } __flow_ip_trie_value_v6;
 
 // 每个流中特定的 目标 IP 规则

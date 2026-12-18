@@ -1,5 +1,6 @@
-use crate::repository::UpdateActiveModel;
-use landscape_common::lan_service::lan_ipv6::LanIPv6ServiceConfigV2;
+use crate::repository::{TryFromModel, UpdateActiveModel, decode_json};
+use landscape_common::database::error::DbError;
+use landscape_common::domain::lan::ipv6::LanIPv6ServiceConfigV2;
 use sea_orm::{ActiveValue::Set, entity::prelude::*};
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +15,7 @@ pub type LanIPv6ServiceConfigV2ActiveModel = ActiveModel;
 #[cfg_attr(feature = "postgres", sea_orm(schema_name = "public"))]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
-    pub iface_name: String,
+    pub lan_network_id: Uuid,
     pub enable: bool,
     pub config: DBJson,
     pub update_at: DBTimestamp,
@@ -26,21 +27,21 @@ pub enum Relation {}
 #[async_trait::async_trait]
 impl ActiveModelBehavior for ActiveModel {}
 
-impl From<Model> for LanIPv6ServiceConfigV2 {
-    fn from(entity: Model) -> Self {
-        LanIPv6ServiceConfigV2 {
-            iface_name: entity.iface_name,
+impl TryFromModel<Model> for LanIPv6ServiceConfigV2 {
+    fn try_from_model(entity: Model) -> Result<Self, DbError> {
+        Ok(LanIPv6ServiceConfigV2 {
+            lan_network_id: entity.lan_network_id,
             enable: entity.enable,
             update_at: entity.update_at,
-            config: serde_json::from_value(entity.config).unwrap(),
-        }
+            config: decode_json(entity.config, "config")?,
+        })
     }
 }
 
 impl From<LanIPv6ServiceConfigV2> for ActiveModel {
     fn from(val: LanIPv6ServiceConfigV2) -> Self {
         let mut active = ActiveModel {
-            iface_name: Set(val.iface_name.clone()),
+            lan_network_id: Set(val.lan_network_id),
             ..Default::default()
         };
         val.update(&mut active);

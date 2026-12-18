@@ -4,9 +4,9 @@ use std::{
 };
 
 use landscape_common::{
-    config_service::geo::{GeoError, GeoIpFileFormat, GeoSiteFileConfig},
-    dns::rule::DomainMatchType,
-    flow::ip_mark::IpConfig,
+    domain::dns::rule::DomainMatchType,
+    domain::flow::ip_mark::IpConfig,
+    domain::geo::{GeoConfigError, GeoError, GeoIpFileFormat, GeoServiceError, GeoSiteFileConfig},
 };
 use protos::geo::{Domain, GeoIPListOwned, GeoSiteListOwned, mod_Domain::Type};
 
@@ -43,8 +43,8 @@ pub fn read_geo_sites_from_bytes(
     contents: impl Into<Vec<u8>>,
 ) -> Result<HashMap<String, Vec<GeoSiteFileConfig>>, GeoError> {
     let mut result = HashMap::new();
-    let list =
-        GeoSiteListOwned::try_from(contents.into()).map_err(|_| GeoError::SiteDatDecodeError)?;
+    let list = GeoSiteListOwned::try_from(contents.into())
+        .map_err(|_| GeoError::Config(GeoConfigError::SiteDatDecodeError))?;
 
     for entry in list.proto().entry.iter() {
         let domains = entry.domain.iter().map(convert_domain_from_proto).collect();
@@ -87,7 +87,8 @@ pub fn read_geo_ips_from_bytes_dat(
     contents: impl Into<Vec<u8>>,
 ) -> Result<HashMap<String, Vec<IpConfig>>, GeoError> {
     let mut result = HashMap::new();
-    let list = GeoIPListOwned::try_from(contents.into()).map_err(|_| GeoError::IpDatDecodeError)?;
+    let list = GeoIPListOwned::try_from(contents.into())
+        .map_err(|_| GeoError::Config(GeoConfigError::IpDatDecodeError))?;
 
     for entry in list.proto().entry.iter() {
         let domains = entry.cidr.iter().filter_map(convert_ipconfig_from_proto).collect();
@@ -114,7 +115,7 @@ pub fn read_geo_ips_from_bytes_txt(
 
     for line in text.lines() {
         if should_stop() {
-            return Err(GeoError::TaskCancelled);
+            return Err(GeoError::Service(GeoServiceError::TaskCancelled));
         }
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -129,7 +130,7 @@ pub fn read_geo_ips_from_bytes_txt(
     }
 
     if values.is_empty() {
-        return Err(GeoError::IpNoValidCidrFound);
+        return Err(GeoError::Config(GeoConfigError::IpNoValidCidrFound));
     }
 
     let valid_lines = values.len();
@@ -197,8 +198,8 @@ mod tests {
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
     };
 
-    use landscape_common::config_service::geo::GeoError;
-    use landscape_common::dns::rule::DomainMatchType;
+    use landscape_common::domain::dns::rule::DomainMatchType;
+    use landscape_common::domain::geo::{GeoError, GeoServiceError};
 
     use crate::{
         convert_domain_from_proto, convert_ipconfig_from_proto,
@@ -263,14 +264,14 @@ mod tests {
         let values = result.entries.get("CUSTOM").unwrap();
         assert_eq!(
             values[0],
-            landscape_common::flow::ip_mark::IpConfig {
+            landscape_common::domain::flow::ip_mark::IpConfig {
                 ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 0)),
                 prefix: 24,
             }
         );
         assert_eq!(
             values[1],
-            landscape_common::flow::ip_mark::IpConfig {
+            landscape_common::domain::flow::ip_mark::IpConfig {
                 ip: IpAddr::V6(Ipv6Addr::from([
                     0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 ])),
@@ -292,6 +293,6 @@ mod tests {
             Some("custom"),
             &|| true,
         );
-        assert!(matches!(result, Err(GeoError::TaskCancelled)));
+        assert!(matches!(result, Err(GeoError::Service(GeoServiceError::TaskCancelled))));
     }
 }

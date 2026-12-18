@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use landscape_common::{
-    config::InitConfig, database::error::DbError, sys_config::StoreRuntimeConfig,
+    database::{error::DbError, validator::ValidatableConfig},
+    domain::init::InitConfig,
+    system::config::StoreRuntimeConfig,
 };
 use migration::Migrator;
 use sea_orm::{
@@ -9,9 +11,12 @@ use sea_orm::{
     TransactionTrait,
 };
 
+use crate::lan_network::repository::{LanNetworkMemberRepository, LanNetworkRepository};
 use crate::{
     cert::repository::CertRepository, cert_account::repository::CertAccountRepository,
-    ddns::repository::DdnsJobRepository, dhcp_v4_server::repository::DHCPv4ServerRepository,
+    container::repository::ContainerRepository,
+    container_network::repository::ContainerNetworkRepository, ddns::repository::DdnsJobRepository,
+    dhcp_v4_server::repository::DHCPv4ServerRepository,
     dns_provider_profile::repository::DnsProviderProfileRepository,
     dns_redirect::repository::DNSRedirectRuleRepository, dns_rule::repository::DNSRuleRepository,
     dns_upstream::repository::DnsUpstreamRepository, dst_ip_rule::repository::DstIpRuleRepository,
@@ -22,11 +27,11 @@ use crate::{
     gateway::repository::GatewayHttpUpstreamRepository,
     geo_ip::repository::GeoIpSourceConfigRepository, geo_site::repository::GeoSiteConfigRepository,
     iface::repository::NetIfaceRepository, lan_ipv6_v2::repository::LanIPv6V2ServiceRepository,
-    route_lan::repository::RouteLanServiceRepository,
     route_wan::repository::RouteWanServiceRepository,
     static_nat_mapping_v4::repository::StaticNatMappingV4Repository,
     static_nat_mapping_v6::repository::StaticNatMappingV6Repository,
-    wan_link::repository::WanLinkRepository, wifi::repository::WifiServiceRepository,
+    static_route::repository::StaticRouteRepository, wan_link::repository::WanLinkRepository,
+    wan_link_shaper::repository::WanLinkShaperRepository, wifi::repository::WifiServiceRepository,
 };
 
 pub async fn db_action(
@@ -35,12 +40,16 @@ pub async fn db_action(
     steps: &u32,
 ) -> Result<(), DbError> {
     let opt: migration::sea_orm::ConnectOptions = config.database_path.clone().into();
-    let database = Database::connect(opt).await?;
+    let database = Database::connect(opt).await.map_err(DbError::database)?;
 
     if *rollback {
-        migration::runner::down_transactional::<Migrator, _>(&database, Some(*steps)).await?;
+        migration::runner::down_transactional::<Migrator, _>(&database, Some(*steps))
+            .await
+            .map_err(DbError::database)?;
     } else {
-        migration::runner::up_transactional::<Migrator, _>(&database, Some(*steps)).await?;
+        migration::runner::up_transactional::<Migrator, _>(&database, Some(*steps))
+            .await
+            .map_err(DbError::database)?;
     }
 
     Ok(())
@@ -53,7 +62,7 @@ pub async fn rollback_interactive(config: &StoreRuntimeConfig) -> Result<(), DbE
 /// Storage provider; to be abstracted further if needed.
 #[derive(Clone)]
 pub struct LandscapeDBServiceProvider {
-    database: DatabaseConnection,
+    pub(crate) database: DatabaseConnection,
 }
 
 /// All connection failures are retried with the bounded backoff below: during
@@ -88,7 +97,7 @@ async fn connect_with_retry(
         }
     }
 
-    Err(DbError::Database(last_err.expect("at least one attempt was made")))
+    Err(DbError::database(last_err.expect("at least one attempt was made")))
 }
 
 impl LandscapeDBServiceProvider {
@@ -110,7 +119,7 @@ impl LandscapeDBServiceProvider {
         if let Err(err) = migration::runner::up_transactional::<Migrator, _>(&database, None).await
         {
             tracing::error!("database migration failed: {err:?}");
-            return Err(err.into());
+            return Err(DbError::database(err));
         }
 
         Ok(Self { database })
@@ -156,7 +165,8 @@ macro_rules! truncate_tables_reverse {
         truncate_tables_reverse!($txn, $($rest)*);
         <<$repo_type as crate::repository::Repository>::Entity as EntityTrait>::delete_many()
             .exec($txn)
-            .await?;
+            .await
+            .map_err(DbError::database)?;
     }};
 }
 
@@ -173,6 +183,13 @@ macro_rules! define_store {
                 txn: &DatabaseTransaction,
                 cfg: InitConfig,
             ) -> Result<(), DbError> {
+                // Imports insert active models directly, bypassing checked_upsert.
+                for iface in &cfg.ifaces {
+                    iface.validate()?;
+                }
+                crate::wan_link::repository::validate_carrier_bindings(&cfg.wan_links)?;
+                for route in &cfg.static_routes {route.validate()?;}
+                crate::lan_network::orphan::replace(txn, cfg.orphan_lan_services).await?;
                 truncate_tables_reverse!(
                     txn,
                     $( $store_name : ($repo_type, $init_field), )*
@@ -182,10 +199,9 @@ macro_rules! define_store {
                     for each_config in cfg.$init_field {
                         let active_model: <$repo_type as crate::repository::Repository>::ActiveModel =
                             each_config.into();
-                        active_model.insert(txn).await?;
+                        active_model.insert(txn).await.map_err(DbError::database)?;
                     }
                 )*
-
                 Ok(())
             }
 
@@ -197,10 +213,10 @@ macro_rules! define_store {
             where
                 F: FnOnce() -> Result<(), DbError>,
             {
-                crate::dns_wan_validation::validate_network_snapshot(&config)?;
-                let txn = self.database.begin().await?;
+                let txn = self.database.begin().await.map_err(DbError::database)?;
                 let result = async {
                     Self::import_init_config_in_transaction(&txn, config).await?;
+                    crate::lan_network::repository::validate_import(&txn).await?;
                     before_commit()?;
                     Ok::<(), DbError>(())
                 }
@@ -208,7 +224,7 @@ macro_rules! define_store {
 
                 match result {
                     Ok(()) => {
-                        txn.commit().await?;
+                        txn.commit().await.map_err(DbError::database)?;
                         Ok(())
                     }
                     Err(e) => {
@@ -233,18 +249,21 @@ macro_rules! define_store {
 
 define_store!(
     iface_store: (NetIfaceRepository, ifaces),
+    lan_network_store: (LanNetworkRepository, lan_networks),
+    lan_network_member_store: (LanNetworkMemberRepository, lan_network_members),
     dhcp_v4_server_store: (DHCPv4ServerRepository, dhcpv4_services),
     wifi_service_store: (WifiServiceRepository, wifi_configs),
     firewall_rule_store: (FirewallRuleRepository, firewall_rules),
     firewall_blacklist_store: (FirewallBlacklistRepository, firewall_blacklists),
     wan_link_store: (WanLinkRepository, wan_links),
+    wan_link_shaper_store: (WanLinkShaperRepository, wan_link_shapers),
     flow_rule_store: (FlowConfigRepository, flow_rules),
     flow_wan_service_store: (FlowWanServiceRepository, marks),
     dst_ip_rule_store: (DstIpRuleRepository, dst_ip_mark),
     dns_rule_store: (DNSRuleRepository, dns_rules),
     geo_ip_rule_store: (GeoIpSourceConfigRepository, geo_ips),
     geo_site_rule_store: (GeoSiteConfigRepository, geo_sites),
-    route_lan_service_store: (RouteLanServiceRepository, route_lans),
+    static_route_store: (StaticRouteRepository, static_routes),
     route_wan_service_store: (RouteWanServiceRepository, route_wans),
     static_nat_mapping_v4_store: (StaticNatMappingV4Repository, static_nat_mappings_v4),
     static_nat_mapping_v6_store: (StaticNatMappingV6Repository, static_nat_mappings_v6),
@@ -257,6 +276,8 @@ define_store!(
     gateway_http_upstream_store: (GatewayHttpUpstreamRepository, gateway_rules),
     dns_provider_profile_store: (DnsProviderProfileRepository, dns_provider_profiles),
     ddns_job_store: (DdnsJobRepository, ddns_jobs),
+    container_network_store: (ContainerNetworkRepository, container_networks),
+    container_store: (ContainerRepository, containers),
 );
 
 impl LandscapeDBServiceProvider {
@@ -273,12 +294,12 @@ impl LandscapeDBServiceProvider {
 
 #[cfg(test)]
 mod tests {
-    use landscape_common::config::InitConfig;
-    use landscape_common::config_service::iface::{IfaceZoneType, NetworkIfaceConfig};
     use landscape_common::database::error::DbError;
     use landscape_common::database::store::ConfigStore;
-    use landscape_common::sys_config::StoreRuntimeConfig;
-    use landscape_common::wan_link::WanLinkConfig;
+    use landscape_common::domain::iface::{IfaceZoneType, NetworkIfaceConfig};
+    use landscape_common::domain::init::InitConfig;
+    use landscape_common::domain::wan::link::WanLinkConfig;
+    use landscape_common::system::config::StoreRuntimeConfig;
 
     use crate::provider::LandscapeDBServiceProvider;
 

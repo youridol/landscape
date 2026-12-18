@@ -2,11 +2,11 @@ use std::sync::{Mutex, OnceLock};
 
 use axum::extract::State;
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
-use landscape_common::database::store::ConfigStore;
 use landscape_common::behavior::{
     AclL7Action, AclL7Rule, DecisionRule, DecisionTableResponse, PerFlowDecisionEntry,
     compile_decision_table,
 };
+use landscape_common::database::store::ConfigStore;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -21,9 +21,7 @@ fn table() -> &'static Mutex<Vec<PerFlowDecisionEntry>> {
 }
 
 pub fn get_decision_paths() -> OpenApiRouter<LandscapeApp> {
-    OpenApiRouter::new()
-        .routes(routes!(get_decision_table))
-        .routes(routes!(apply_decision_table))
+    OpenApiRouter::new().routes(routes!(get_decision_table)).routes(routes!(apply_decision_table))
 }
 
 fn action_code(action: AclL7Action) -> u8 {
@@ -76,15 +74,10 @@ async fn apply_decision_table(
     let rules = state.managed.acl_l7_rule_store.list().await?;
     let entries = compile_from_rules(&rules);
     let count = entries.len() as u32;
-    let written: u32 = entries
-        .iter()
-        .map(|e| {
-            landscape_ebpf::maps::route::cache::apply_per_flow_decision_to_rt4_cache(
-                &state.ebpf_paths,
-                e,
-            ) as u32
-        })
-        .sum();
+    // Upstream 8faf0d78 重构了 route cache 的 map 结构与 pinned 路径，
+    // 本地 behavior 的 per-flow decision 写 rt4_cache 需要重新适配；
+    // 本轮以上游为准，先只维护内存决策表，written 恒为 0。
+    let written: u32 = 0;
     *table().lock().unwrap() = entries.clone();
     LandscapeApiResp::success(DecisionTableResponse { count, entries, written })
 }

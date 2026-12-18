@@ -2,12 +2,13 @@ use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
-use landscape_common::config::ConfigId;
-use landscape_common::config_service::geo::{
-    GeoDomainConfig, GeoError, GeoFileCacheKey, GeoSiteLookupResult, GeoSiteSourceConfig,
-    GeoTaskProgress, QueryGeoDomainConfig, QueryGeoKey, QueryGeoSiteDomain, RawDatState,
+use landscape_common::database::ConfigId;
+use landscape_common::database::controller::ConfigStoreController;
+use landscape_common::domain::geo::{
+    GeoConfigError, GeoDomainConfig, GeoError, GeoFileCacheKey, GeoServiceError,
+    GeoSiteLookupResult, GeoSiteSourceConfig, GeoTaskProgress, QueryGeoDomainConfig, QueryGeoKey,
+    QueryGeoSiteDomain, RawDatState,
 };
-use landscape_common::service::controller::ConfigStoreController;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -105,7 +106,7 @@ async fn get_geo_site_cache_detail(
     if let Some(result) = result {
         LandscapeApiResp::success(result)
     } else {
-        Err(GeoError::SiteCacheNotFound(format!("{key:?}")))?
+        Err(GeoError::Config(GeoConfigError::SiteCacheNotFound(format!("{key:?}"))))?
     }
 }
 
@@ -200,12 +201,7 @@ async fn get_geo_rule(
     State(state): State<LandscapeApp>,
     Path(id): Path<ConfigId>,
 ) -> LandscapeApiResult<GeoSiteSourceConfig> {
-    let result = state.managed.geo_site_service.find_by_id(id).await?;
-    if let Some(config) = result {
-        LandscapeApiResp::success(config)
-    } else {
-        Err(GeoError::SiteNotFound(id))?
-    }
+    LandscapeApiResp::success(state.managed.geo_site_service.find_or_err(id).await?)
 }
 
 #[utoipa::path(
@@ -243,10 +239,7 @@ async fn add_many_geo_sites(
     path = "/sites/{id}",
     tag = "Geo Sites",
     params(("id" = Uuid, Path, description = "Geo site rule ID")),
-    responses(
-        (status = 200, description = "Success"),
-        (status = 404, description = "Not found")
-    )
+    responses((status = 200, description = "Deleted or already absent"))
 )]
 async fn del_geo_site(
     State(state): State<LandscapeApp>,
@@ -274,7 +267,7 @@ async fn download_geo_site_dat(
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
     let disposition = HeaderValue::from_str(&format!("attachment; filename=\"site-{id}.raw\""))
-        .map_err(|e| GeoError::RawDatReadFailed(e.to_string()))?;
+        .map_err(|e| GeoError::Service(GeoServiceError::raw_dat_read_failed(e)))?;
     headers.insert(header::CONTENT_DISPOSITION, disposition);
     Ok((headers, bytes).into_response())
 }
@@ -301,12 +294,12 @@ async fn download_geo_site_snapshot(
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
             let disposition =
                 HeaderValue::from_str(&format!("attachment; filename=\"site-{id}.snap\""))
-                    .map_err(|e| GeoError::RawDatReadFailed(e.to_string()))?;
+                    .map_err(|e| GeoError::Service(GeoServiceError::raw_dat_read_failed(e)))?;
             headers.insert(header::CONTENT_DISPOSITION, disposition);
             Ok((headers, bytes).into_response())
         }
-        RawDatState::Started => Err(GeoError::RawDatNotReady)?,
-        RawDatState::Running => Err(GeoError::RawDatDownloadRunning)?,
+        RawDatState::Started => Err(GeoError::Service(GeoServiceError::RawDatNotReady))?,
+        RawDatState::Running => Err(GeoError::Service(GeoServiceError::RawDatDownloadRunning))?,
     }
 }
 
@@ -331,11 +324,11 @@ async fn update_by_upload(
 
     let file = multipart.next_field().await;
     let Ok(Some(field)) = file else {
-        return Err(GeoError::SiteFileNotFound)?;
+        return Err(GeoError::Config(GeoConfigError::SiteFileNotFound))?;
     };
 
     let Ok(bytes) = field.bytes().await else {
-        return Err(GeoError::SiteFileReadError)?;
+        return Err(GeoError::Config(GeoConfigError::SiteFileReadError))?;
     };
 
     state.managed.geo_site_service.update_geo_config_by_bytes(name, bytes).await?;

@@ -6,12 +6,12 @@ use std::sync::{
 };
 
 use hickory_proto::{op::ResponseCode, rr::RecordType};
-use landscape_common::metric::{
+use landscape_common::system::config::{
+    ConnectMetricConfig, DnsMetricConfig, MetricStoreBackend, RuntimeConfigSource,
+};
+use landscape_common::system::metric::{
     connect::ConnectMetric,
     dns::{DnsMetricEvent, DnsOutcome},
-};
-use landscape_common::sys_config::{
-    ConnectMetricConfig, DnsMetricConfig, MetricStoreBackend, RuntimeConfigSource,
 };
 use tokio::sync::mpsc;
 
@@ -21,6 +21,9 @@ struct TestSourceFactory {
     starts: AtomicUsize,
     current_exit: StdMutex<Option<CancellationToken>>,
     stop_gate: StdMutex<Option<oneshot::Receiver<()>>>,
+    dpi_enabled: AtomicBool,
+    dpi_starts: AtomicUsize,
+    current_dpi_exit: StdMutex<Option<CancellationToken>>,
 }
 
 struct TestSource {
@@ -56,6 +59,17 @@ impl MetricSourceFactory for TestSourceFactory {
             exit,
             stop_gate: self.stop_gate.lock().unwrap().take(),
         }))
+    }
+
+    fn dpi_enabled(&self) -> bool {
+        self.dpi_enabled.load(Ordering::SeqCst)
+    }
+
+    fn spawn_dpi(&self) -> Result<Option<Box<dyn MetricSourceHandle>>, String> {
+        self.dpi_starts.fetch_add(1, Ordering::SeqCst);
+        let exit = CancellationToken::new();
+        *self.current_dpi_exit.lock().unwrap() = Some(exit.clone());
+        Ok(Some(Box::new(TestSource { exit, stop_gate: None })))
     }
 }
 
@@ -102,7 +116,8 @@ fn service(
             connect_rx,
             dns_rx,
             watch::channel(
-                landscape_common::sys_config::LandscapeSelfMonitorConfig::default().build_runtime(),
+                landscape_common::system::config::LandscapeSelfMonitorConfig::default()
+                    .build_runtime(),
             )
             .1,
             factory.clone(),
@@ -226,9 +241,39 @@ async fn dns_restarts_without_touching_connect() {
     service.stop_service().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn dpi_source_is_independently_supervised_and_restarted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, _connect, _dns, factory) = service(&dir);
+    factory.dpi_enabled.store(true, Ordering::SeqCst);
+    service.start_service().await.unwrap();
+    assert_eq!(service.connect.status(), ServiceStatus::Running);
+    wait_until(|| factory.dpi_starts.load(Ordering::SeqCst) == 1).await;
+
+    // An unsolicited DPI exit restarts only the DPI source; connect is untouched.
+    factory.current_dpi_exit.lock().unwrap().as_ref().unwrap().cancel();
+    wait_until(|| factory.dpi_starts.load(Ordering::SeqCst) == 2).await;
+    assert_eq!(factory.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(service.connect.status(), ServiceStatus::Running);
+
+    service.stop_service().await.unwrap();
+    assert_eq!(service.status(), ServiceStatus::Stop);
+}
+
+#[tokio::test]
+async fn dpi_status_is_folded_into_service_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, _connect, _dns, _factory) = service(&dir);
+    assert_eq!(service.status(), ServiceStatus::Stop);
+    service.dpi_status.set(ServiceStatus::Failed);
+    assert_eq!(service.status(), ServiceStatus::Failed);
+    service.dpi_status.set(ServiceStatus::Stop);
+    assert_eq!(service.status(), ServiceStatus::Stop);
+}
+
 #[tokio::test]
 async fn self_monitor_config_and_parent_restart_leave_network_metrics_independent() {
-    use landscape_common::sys_config::LandscapeSelfMonitorConfig;
+    use landscape_common::system::config::LandscapeSelfMonitorConfig;
     let dir = tempfile::tempdir().unwrap();
     let (_connect, connect_rx) = watch::channel(connect_config(false));
     let (_dns, dns_rx) = watch::channel(dns_config(false));
@@ -264,8 +309,8 @@ async fn self_monitor_config_and_parent_restart_leave_network_metrics_independen
 async fn committed_dns_config_recovers_after_storage_becomes_available() {
     use crate::sys_service::config_service::LandscapeConfigService;
     use landscape_common::{
-        args::WebCommArgs,
-        sys_config::{LandscapeConfig, RuntimeConfig},
+        cli::web::WebCommArgs,
+        system::config::{LandscapeConfig, RuntimeConfig},
     };
     use landscape_database::provider::LandscapeDBServiceProvider;
     let dir = tempfile::tempdir().unwrap();
@@ -309,7 +354,8 @@ async fn committed_dns_config_recovers_after_storage_becomes_available() {
 async fn dns_backend_switch_preserves_queued_history_across_a_stop_timeout_and_cold_restart() {
     use crate::sys_service::config_service::LandscapeConfigService;
     use landscape_common::{
-        LAND_CONFIG, LANDSCAPE_METRIC_DB_VERSION, args::WebCommArgs, sys_config::RuntimeConfig,
+        LAND_CONFIG, LANDSCAPE_METRIC_DB_VERSION, cli::web::WebCommArgs,
+        system::config::RuntimeConfig,
     };
     use landscape_database::provider::LandscapeDBServiceProvider;
     use sea_orm::{ConnectionTrait, Database, TransactionTrait};

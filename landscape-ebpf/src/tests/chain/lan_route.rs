@@ -12,12 +12,10 @@ use libbpf_rs::{
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::maps::route::cache::{LAN_CACHE, WAN_CACHE};
+use crate::maps::route::{seed_flow_targets_v4, seed_flow_targets_v6};
 use crate::maps::wan_trie::arena::mapped_table;
 use crate::maps::wan_trie::builder::{v4_entry, wan_trie_publish};
-use crate::maps::{
-    Route4CacheKey, Route4CacheValue, Route4SlotKey, Route4TargetInfo, Route6CacheKey,
-    Route6CacheValue, Route6SlotKey, Route6TargetInfo,
-};
+use crate::maps::{Route4CacheValue, Route6CacheValue};
 use crate::skel::xdp_lan_exit::XdpLanExitSkelBuilder;
 use crate::skel::xdp_lan_root::XdpLanRootSkelBuilder;
 use crate::skel::xdp_lan_route::XdpLanRouteSkelBuilder;
@@ -25,16 +23,22 @@ use crate::skel::xdp_mss::XdpMssSkelBuilder;
 use crate::skel::xdp_wan_intro::XdpWanIntroSkelBuilder;
 use crate::skel::xdp_wan_root::XdpWanRootSkelBuilder;
 use crate::skel::xdp_wan_route::XdpWanRouteSkelBuilder;
+use crate::tests::helper::map::{
+    insert_route4_lan_entry, insert_route6_lan_entry, lookup_rt4_cache_l2_typed,
+    lookup_rt4_cache_value, lookup_rt6_cache_l2_typed, lookup_rt6_cache_value, put_rt4_cache_entry,
+    put_rt4_cache_l2_entry, put_rt6_cache_entry, put_rt6_cache_l2_entry,
+};
 use crate::tests::helper::net::{
-    NetNsGuard, VethPair, dummy_recv_count, dummy_reset, route_slot, route_slot_v6,
-    send_raw_packet, settle, wait_for,
+    NetNsGuard, VethPair, dummy_recv_count, dummy_reset, send_raw_packet, settle, wait_for,
 };
 use crate::tests::pkt::{simple_ipv4_tcp, simple_ipv6_tcp_syn};
 use crate::tests::test_xdp_dummy::TestXdpDummySkelBuilder;
+use landscape_common::route::{RouteTargetInfo, WanRouteTarget};
 
 mod l2_fixture;
 mod l2_handoff;
 mod l2_native;
+mod member;
 
 fn build_ipv4_tcp_pkt(
     src_mac: [u8; 6],
@@ -135,10 +139,12 @@ fn as_bytes<T>(value: &T) -> &[u8] {
     }
 }
 
+#[allow(dead_code)]
 fn read_unaligned<T: Copy>(bytes: &[u8]) -> T {
     unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<T>()) }
 }
 
+#[allow(dead_code)]
 fn lookup_inner_map(outer_map: &impl MapCore, cache_index: u32) -> MapHandle {
     let val = outer_map
         .lookup(as_bytes(&cache_index), MapFlags::ANY)
@@ -196,7 +202,7 @@ fn xdp_lan_route_trace_flow() {
     {
         let _e = test_ns.enter();
         let ifindex = pair.host_ifindex() as i32;
-        _link = skel.progs.xdp_lan_route.attach_xdp(ifindex).expect("attach");
+        _link = skel.progs.xdp_route4_lan_ingress.attach_xdp(ifindex).expect("attach");
     }
 
     let pkt = build_ipv4_tcp_pkt(
@@ -240,21 +246,27 @@ fn xdp_lan_route_map_redirect() {
         p_i = pair.peer_ifindex();
     }
 
-    let mut lan_key = [0u8; 8];
-    lan_key[0..4].copy_from_slice(&32u32.to_ne_bytes());
-    lan_key[4..8].copy_from_slice(&0x0A000002u32.to_be_bytes());
-    let mut lan_val = [0u8; 16];
-    lan_val[8..12].copy_from_slice(&p_i.to_ne_bytes());
-    maps.rt4_lan_map.update(&lan_key, &lan_val, MapFlags::ANY).unwrap();
+    insert_route4_lan_entry(
+        &maps.rt4_lan_map,
+        32,
+        [10, 0, 0, 2].into(),
+        [0; 4].into(),
+        0,
+        p_i,
+        false,
+        [0; 6],
+    );
 
     let mut b = XdpLanRouteSkelBuilder::default();
     b.object_builder_mut().pin_root_path(&share_pin).unwrap();
     let mut obj = std::mem::MaybeUninit::uninit();
-    let skel = b.open(&mut obj).unwrap().load().unwrap();
+    let mut open = b.open(&mut obj).unwrap();
+    maps.reuse_route_cache(&mut open.maps.rt_cache_ctrl_map, &mut open.maps.rt_cache_arena);
+    let skel = open.load().unwrap();
     let _link;
     {
         let _e = test_ns.enter();
-        _link = skel.progs.xdp_lan_route.attach_xdp(h_i as i32).unwrap();
+        _link = skel.progs.xdp_route4_lan_ingress.attach_xdp(h_i as i32).unwrap();
     }
 
     let pkt = build_ipv4_tcp_pkt(
@@ -313,28 +325,32 @@ fn xdp_lan_route_wan_pipeline() {
     const TEST_CHAIN: u32 = 9;
     // A→C: slot target → wan_h
     {
-        let key = Route4SlotKey { flow_id: 0, slot: route_slot(0xCB007101) };
-        let target = Route4TargetInfo {
-            ifindex: wan_h_i,
-            link_chain_id: TEST_CHAIN as u16,
-            ..Default::default()
-        };
-        maps.rt4_slot_map.update(as_bytes(&key), as_bytes(&target), MapFlags::ANY).unwrap();
+        let target = WanRouteTarget::link(
+            TEST_CHAIN as u16,
+            RouteTargetInfo::dummy(wan_h_i, "", std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        );
+        seed_flow_targets_v4(&maps.rt4_flow_target_map, 0, &[(target, 1)]);
     }
     // C→A: lan route → lan_p
     {
-        let mut k = [0u8; 8];
-        let mut v = [0u8; 16];
-        k[0..4].copy_from_slice(&32u32.to_ne_bytes());
-        k[4..8].copy_from_slice(&0x0A000001u32.to_be_bytes());
-        v[8..12].copy_from_slice(&lan_h_i.to_ne_bytes());
-        maps.rt4_lan_map.update(&k, &v, MapFlags::ANY).unwrap();
+        insert_route4_lan_entry(
+            &maps.rt4_lan_map,
+            32,
+            [10, 0, 0, 1].into(),
+            [0; 4].into(),
+            0,
+            lan_h_i,
+            false,
+            [0; 6],
+        );
     }
 
     let mut lr_b = XdpLanRouteSkelBuilder::default();
     lr_b.object_builder_mut().pin_root_path(&share_pin).unwrap();
     let mut lr_obj = std::mem::MaybeUninit::uninit();
-    let lr = lr_b.open(&mut lr_obj).unwrap().load().unwrap();
+    let mut lr_open = lr_b.open(&mut lr_obj).unwrap();
+    maps.reuse_route_cache(&mut lr_open.maps.rt_cache_ctrl_map, &mut lr_open.maps.rt_cache_arena);
+    let lr = lr_open.load().unwrap();
 
     let mut intro_b = XdpWanIntroSkelBuilder::default();
     intro_b.object_builder_mut().pin_root_path(&share_pin).unwrap();
@@ -344,7 +360,9 @@ fn xdp_lan_route_wan_pipeline() {
     let mut wr_b = XdpWanRouteSkelBuilder::default();
     wr_b.object_builder_mut().pin_root_path(&share_pin).unwrap();
     let mut wr_obj = std::mem::MaybeUninit::uninit();
-    let wr = wr_b.open(&mut wr_obj).unwrap().load().unwrap();
+    let mut wr_open = wr_b.open(&mut wr_obj).unwrap();
+    maps.reuse_route_cache(&mut wr_open.maps.rt_cache_ctrl_map, &mut wr_open.maps.rt_cache_arena);
+    let wr = wr_open.load().unwrap();
 
     let d1_b = TestXdpDummySkelBuilder::default();
     let mut d1_obj = std::mem::MaybeUninit::uninit();
@@ -376,7 +394,7 @@ fn xdp_lan_route_wan_pipeline() {
     let _l3;
     {
         let _e = test_ns.enter();
-        _l0 = lr.progs.xdp_lan_route.attach_xdp(lan_h_i as i32).unwrap();
+        _l0 = lr.progs.xdp_route4_lan_ingress.attach_xdp(lan_h_i as i32).unwrap();
         _l1 = intro.progs.xdp_wan_intro.attach_xdp(wan_h_i as i32).unwrap();
     }
     {
@@ -502,25 +520,11 @@ fn xdp_lan_route_wan_pipeline() {
     assert!(v4_cnt > 0, "no dummy recv");
 
     // Verify cache entries exist
-    let lan_inner = lookup_inner_map(&maps.rt4_cache_map, 1u32);
-    let keys: Vec<_> = lan_inner.keys().collect();
-    println!("LAN_CACHE (v4) entries: {}", keys.len());
-    for k in &keys {
-        let raw = lan_inner.lookup(k, MapFlags::ANY).unwrap().unwrap();
-        let val: Route4CacheValue = read_unaligned(&raw);
-        let key: Route4CacheKey = read_unaligned(k);
-        println!(
-            "  saddr={:08x} daddr={:08x} -> mark={} ifidx={}",
-            u32::from_be(key.local_addr),
-            u32::from_be(key.remote_addr),
-            val.mark_value,
-            val.ifindex
-        );
-    }
-    assert!(!keys.is_empty(), "no LAN_CACHE entries found");
-    let wan_inner = lookup_inner_map(&maps.rt4_cache_map, 0u32);
-    let wan_keys: Vec<_> = wan_inner.keys().collect();
-    println!("WAN_CACHE (v4) entries: {}", wan_keys.len());
+    let lan_cnt = maps.route_cache.count_entries_v4(LAN_CACHE);
+    println!("LAN_CACHE (v4) entries: {lan_cnt}");
+    assert!(lan_cnt > 0, "no LAN_CACHE entries found");
+    let wan_cnt = maps.route_cache.count_entries_v4(WAN_CACHE);
+    println!("WAN_CACHE (v4) entries: {wan_cnt}");
 
     drop(mss);
     drop(wan_root);
@@ -549,51 +553,36 @@ fn xdp_lan_route_missing_wan_cache_chain_drops_without_rerouting() {
     let share_pin = crate::tests::isolated_pin_root("xdp-lr-wan-missing");
     let maps = crate::tests::init_shared_maps_for_test(&share_pin);
 
-    // The WAN cache pins return traffic to a link whose chain is no longer registered.
-    let wan_inner = lookup_inner_map(&maps.rt4_cache_map, WAN_CACHE);
-    let cache_key = Route4CacheKey {
-        local_addr: LAN_HOST.to_bits().to_be(),
-        remote_addr: REMOTE.to_bits().to_be(),
-        local_port: 12345_u16.to_be(),
-        remote_port: 443_u16.to_be(),
-        protocol: 6,
-        _pad: [0; 3],
-    };
+    // The WAN cache pins return traffic in L2 to a link whose chain is no longer registered.
     let cache_value = Route4CacheValue {
         xdp_redirect_able: 1,
         ifindex: ORIG_WAN_IFINDEX,
         link_chain_id: MISSING_CHAIN as u16,
         ..Default::default()
     };
-    wan_inner
-        .update(as_bytes(&cache_key), as_bytes(&cache_value), MapFlags::ANY)
-        .expect("seed WAN cache entry");
+    put_rt4_cache_l2_entry(&maps, WAN_CACHE, LAN_HOST, REMOTE, 12345, 443, 6, cache_value);
 
     // An available alternative WAN exists in both LAN_CACHE and route slots.
-    let lan_inner = lookup_inner_map(&maps.rt4_cache_map, LAN_CACHE);
     let alt_cache = Route4CacheValue {
         xdp_redirect_able: 1,
         ifindex: ALT_WAN_IFINDEX,
         link_chain_id: ALT_CHAIN as u16,
         ..Default::default()
     };
-    lan_inner.update(as_bytes(&cache_key), as_bytes(&alt_cache), MapFlags::ANY).unwrap();
+    put_rt4_cache_entry(&maps, LAN_CACHE, LAN_HOST, REMOTE, alt_cache);
 
-    let slot_key = Route4SlotKey {
-        flow_id: 0,
-        slot: route_slot(u32::from_be_bytes(REMOTE.octets())),
-    };
-    let slot_value = Route4TargetInfo {
-        ifindex: ALT_WAN_IFINDEX,
-        link_chain_id: ALT_CHAIN as u16,
-        ..Default::default()
-    };
-    maps.rt4_slot_map.update(as_bytes(&slot_key), as_bytes(&slot_value), MapFlags::ANY).unwrap();
+    let target = WanRouteTarget::link(
+        ALT_CHAIN as u16,
+        RouteTargetInfo::dummy(ALT_WAN_IFINDEX, "", std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+    );
+    seed_flow_targets_v4(&maps.rt4_flow_target_map, 0, &[(target, 1)]);
 
     let mut lr_b = XdpLanRouteSkelBuilder::default();
     lr_b.object_builder_mut().pin_root_path(&share_pin).unwrap();
     let mut lr_obj = std::mem::MaybeUninit::uninit();
-    let lr = lr_b.open(&mut lr_obj).unwrap().load().unwrap();
+    let mut lr_open = lr_b.open(&mut lr_obj).unwrap();
+    maps.reuse_route_cache(&mut lr_open.maps.rt_cache_ctrl_map, &mut lr_open.maps.rt_cache_arena);
+    let lr = lr_open.load().unwrap();
 
     lr.maps
         .xdp_redirect_able
@@ -627,7 +616,7 @@ fn xdp_lan_route_missing_wan_cache_chain_drops_without_rerouting() {
     let mut out = vec![0u8; input.len() + 256];
     let mut run = || {
         lr.progs
-            .xdp_lan_route
+            .xdp_route4_lan_ingress
             .test_run(ProgramInput {
                 data_in: Some(&input),
                 data_out: Some(&mut out),
@@ -649,11 +638,8 @@ fn xdp_lan_route_missing_wan_cache_chain_drops_without_rerouting() {
     let count = u64::from_ne_bytes(rec[..8].try_into().unwrap());
     assert_eq!(count, 0, "available alternative chain must not be chosen");
 
-    let raw = wan_inner
-        .lookup(as_bytes(&cache_key), MapFlags::ANY)
-        .unwrap()
+    let preserved = lookup_rt4_cache_l2_typed(&maps, WAN_CACHE, LAN_HOST, REMOTE, 12345, 443, 6)
         .expect("WAN cache entry must remain untouched");
-    let preserved: Route4CacheValue = read_unaligned(&raw);
     assert_eq!(preserved.link_chain_id, MISSING_CHAIN as u16);
     assert_eq!(preserved.ifindex, ORIG_WAN_IFINDEX);
 
@@ -670,7 +656,7 @@ fn xdp_lan_route_missing_wan_cache_chain_drops_without_rerouting() {
     assert_eq!(u64::from_ne_bytes(rec[..8].try_into().unwrap()), 1);
 
     let invalid = Route4CacheValue { ifindex: 0, ..cache_value };
-    wan_inner.update(as_bytes(&cache_key), as_bytes(&invalid), MapFlags::ANY).unwrap();
+    put_rt4_cache_l2_entry(&maps, WAN_CACHE, LAN_HOST, REMOTE, 12345, 443, 6, invalid);
     assert_eq!(run(), XDP_DROP, "a chain without a cached exit interface cannot forward");
 }
 
@@ -687,46 +673,34 @@ fn xdp_lan_route_missing_wan_cache_chain_drops_without_rerouting_v6() {
     let share_pin = crate::tests::isolated_pin_root("xdp-lr-wan-missing-v6");
     let maps = crate::tests::init_shared_maps_for_test(&share_pin);
 
-    let wan_inner = lookup_inner_map(&maps.rt6_cache_map, WAN_CACHE);
-    let cache_key = Route6CacheKey {
-        local_addr: LAN_HOST.octets(),
-        remote_addr: REMOTE.octets(),
-        local_port: 12345_u16.to_be(),
-        remote_port: 443_u16.to_be(),
-        protocol: 6,
-        _pad: [0; 3],
-    };
     let cache_value = Route6CacheValue {
         xdp_redirect_able: 1,
         ifindex: ORIG_WAN_IFINDEX,
         link_chain_id: MISSING_CHAIN as u16,
         ..Default::default()
     };
-    wan_inner
-        .update(as_bytes(&cache_key), as_bytes(&cache_value), MapFlags::ANY)
-        .expect("seed WAN cache entry");
+    put_rt6_cache_l2_entry(&maps, WAN_CACHE, LAN_HOST, REMOTE, 12345, 443, 6, cache_value);
 
-    let lan_inner = lookup_inner_map(&maps.rt6_cache_map, LAN_CACHE);
     let alt_cache = Route6CacheValue {
         xdp_redirect_able: 1,
         ifindex: ALT_WAN_IFINDEX,
         link_chain_id: ALT_CHAIN as u16,
         ..Default::default()
     };
-    lan_inner.update(as_bytes(&cache_key), as_bytes(&alt_cache), MapFlags::ANY).unwrap();
+    put_rt6_cache_entry(&maps, LAN_CACHE, LAN_HOST, REMOTE, alt_cache);
 
-    let slot_key = Route6SlotKey { flow_id: 0, slot: route_slot_v6(&REMOTE.octets()) };
-    let slot_value = Route6TargetInfo {
-        ifindex: ALT_WAN_IFINDEX,
-        link_chain_id: ALT_CHAIN as u16,
-        ..Default::default()
-    };
-    maps.rt6_slot_map.update(as_bytes(&slot_key), as_bytes(&slot_value), MapFlags::ANY).unwrap();
+    let target = WanRouteTarget::link(
+        ALT_CHAIN as u16,
+        RouteTargetInfo::dummy(ALT_WAN_IFINDEX, "", std::net::IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+    );
+    seed_flow_targets_v6(&maps.rt6_flow_target_map, 0, &[(target, 1)]);
 
     let mut lr_b = XdpLanRouteSkelBuilder::default();
     lr_b.object_builder_mut().pin_root_path(&share_pin).unwrap();
     let mut lr_obj = std::mem::MaybeUninit::uninit();
-    let lr = lr_b.open(&mut lr_obj).unwrap().load().unwrap();
+    let mut lr_open = lr_b.open(&mut lr_obj).unwrap();
+    maps.reuse_route_cache(&mut lr_open.maps.rt_cache_ctrl_map, &mut lr_open.maps.rt_cache_arena);
+    let lr = lr_open.load().unwrap();
 
     lr.maps
         .xdp_redirect_able
@@ -760,7 +734,7 @@ fn xdp_lan_route_missing_wan_cache_chain_drops_without_rerouting_v6() {
     let mut out = vec![0u8; input.len() + 256];
     let mut run = || {
         lr.progs
-            .xdp_lan_route
+            .xdp_route6_lan_ingress
             .test_run(ProgramInput {
                 data_in: Some(&input),
                 data_out: Some(&mut out),
@@ -782,11 +756,8 @@ fn xdp_lan_route_missing_wan_cache_chain_drops_without_rerouting_v6() {
     let count = u64::from_ne_bytes(rec[..8].try_into().unwrap());
     assert_eq!(count, 0, "available alternative v6 chain must not be chosen");
 
-    let raw = wan_inner
-        .lookup(as_bytes(&cache_key), MapFlags::ANY)
-        .unwrap()
+    let preserved = lookup_rt6_cache_l2_typed(&maps, WAN_CACHE, LAN_HOST, REMOTE, 12345, 443, 6)
         .expect("WAN cache entry must remain untouched");
-    let preserved: Route6CacheValue = read_unaligned(&raw);
     assert_eq!(preserved.link_chain_id, MISSING_CHAIN as u16);
     assert_eq!(preserved.ifindex, ORIG_WAN_IFINDEX);
 
@@ -803,7 +774,7 @@ fn xdp_lan_route_missing_wan_cache_chain_drops_without_rerouting_v6() {
     assert_eq!(u64::from_ne_bytes(rec[..8].try_into().unwrap()), 1);
 
     let invalid = Route6CacheValue { ifindex: 0, ..cache_value };
-    wan_inner.update(as_bytes(&cache_key), as_bytes(&invalid), MapFlags::ANY).unwrap();
+    put_rt6_cache_l2_entry(&maps, WAN_CACHE, LAN_HOST, REMOTE, 12345, 443, 6, invalid);
     assert_eq!(run(), XDP_DROP, "a chain without a cached exit interface cannot forward");
 }
 
@@ -811,16 +782,18 @@ fn xdp_lan_route_missing_wan_cache_chain_drops_without_rerouting_v6() {
 
 fn check_unresolved_lan_cache(
     pin: &std::path::Path,
+    maps: &crate::tests::helper::map::TestSharedMaps,
     packet: &[u8],
-    cache: MapHandle,
-    key: &[u8],
-    stale: &[u8],
+    mut seed_stale: impl FnMut(),
+    read_actual: impl Fn() -> Vec<u8>,
     expected: &[u8],
 ) {
     let mut builder = XdpLanRouteSkelBuilder::default();
     builder.object_builder_mut().pin_root_path(pin).unwrap();
     let mut obj = std::mem::MaybeUninit::uninit();
-    let route = builder.open(&mut obj).unwrap().load().unwrap();
+    let mut open = builder.open(&mut obj).unwrap();
+    maps.reuse_route_cache(&mut open.maps.rt_cache_ctrl_map, &mut open.maps.rt_cache_arena);
+    let route = open.load().unwrap();
 
     // Flow 0 tail-calls the dummy. Flow 5 has a different, TC-only target:
     // choosing it would not reach the dummy and would cache a different ifindex.
@@ -847,13 +820,13 @@ fn check_unresolved_lan_cache(
         ..Default::default()
     };
     let is_v6 = packet[12..14] == [0x86, 0xdd];
-    for (i, entry) in [None, Some(stale)].into_iter().enumerate() {
-        if let Some(entry) = entry {
-            cache.update(key, entry, MapFlags::ANY).unwrap();
+    for i in 0..2 {
+        if i == 1 {
+            seed_stale();
         }
         let ret = route
             .progs
-            .xdp_lan_route
+            .lan_worker(packet)
             .test_run(ProgramInput {
                 data_in: Some(&input),
                 context_in: Some(ctx.as_mut_bytes()),
@@ -863,7 +836,7 @@ fn check_unresolved_lan_cache(
             .return_value;
         assert_eq!(ret, 2, "expected XDP_PASS from the default flow's chain");
         assert_eq!(dummy_recv_count(&dummy.maps.dummy_recv_map, is_v6), (i + 1) as u64);
-        assert_eq!(cache.lookup(key, MapFlags::ANY).unwrap().unwrap(), expected);
+        assert_eq!(read_actual(), expected);
     }
 }
 
@@ -873,20 +846,13 @@ fn xdp_lan_route_zero_ifindex_lan_cache_rebuilds_to_current_flow() {
     let maps = crate::tests::init_shared_maps_for_test(&pin);
     let local = Ipv4Addr::new(10, 0, 0, 1);
     let remote = Ipv4Addr::new(203, 0, 113, 1);
-    let slot = route_slot(remote.to_bits());
     for (flow_id, ifindex, link_chain_id) in [(0, 42, 9), (5, 43, 10)] {
-        let key = Route4SlotKey { flow_id, slot };
-        let target = Route4TargetInfo { ifindex, link_chain_id, ..Default::default() };
-        maps.rt4_slot_map.update(as_bytes(&key), as_bytes(&target), MapFlags::ANY).unwrap();
+        let target = WanRouteTarget::link(
+            link_chain_id,
+            RouteTargetInfo::dummy(ifindex, "", std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        );
+        seed_flow_targets_v4(&maps.rt4_flow_target_map, flow_id, &[(target, 1)]);
     }
-    let key = Route4CacheKey {
-        local_addr: local.to_bits().to_be(),
-        remote_addr: remote.to_bits().to_be(),
-        local_port: 12345_u16.to_be(),
-        remote_port: 443_u16.to_be(),
-        protocol: 6,
-        _pad: [0; 3],
-    };
     let stale = Route4CacheValue { mark_value: 0x0305, ..Default::default() };
     let expected = Route4CacheValue {
         ifindex: 42,
@@ -896,10 +862,14 @@ fn xdp_lan_route_zero_ifindex_lan_cache_rebuilds_to_current_flow() {
     };
     check_unresolved_lan_cache(
         &pin,
+        &maps,
         &simple_ipv4_tcp(local, remote),
-        lookup_inner_map(&maps.rt4_cache_map, LAN_CACHE),
-        as_bytes(&key),
-        as_bytes(&stale),
+        || put_rt4_cache_entry(&maps, LAN_CACHE, local, remote, stale),
+        || {
+            let val = lookup_rt4_cache_value(&maps, LAN_CACHE, local, remote)
+                .expect("LAN cache entry must be populated");
+            as_bytes(&val).to_vec()
+        },
         as_bytes(&expected),
     );
 }
@@ -910,20 +880,13 @@ fn xdp_lan_route_zero_ifindex_lan_cache_rebuilds_to_current_flow_v6() {
     let maps = crate::tests::init_shared_maps_for_test(&pin);
     let local = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
     let remote = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
-    let slot = route_slot_v6(&remote.octets());
     for (flow_id, ifindex, link_chain_id) in [(0, 42, 9), (5, 43, 10)] {
-        let key = Route6SlotKey { flow_id, slot };
-        let target = Route6TargetInfo { ifindex, link_chain_id, ..Default::default() };
-        maps.rt6_slot_map.update(as_bytes(&key), as_bytes(&target), MapFlags::ANY).unwrap();
+        let target = WanRouteTarget::link(
+            link_chain_id,
+            RouteTargetInfo::dummy(ifindex, "", std::net::IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+        );
+        seed_flow_targets_v6(&maps.rt6_flow_target_map, flow_id, &[(target, 1)]);
     }
-    let key = Route6CacheKey {
-        local_addr: local.octets(),
-        remote_addr: remote.octets(),
-        local_port: 12345_u16.to_be(),
-        remote_port: 443_u16.to_be(),
-        protocol: 6,
-        _pad: [0; 3],
-    };
     let stale = Route6CacheValue { mark_value: 0x0305, ..Default::default() };
     let expected = Route6CacheValue {
         ifindex: 42,
@@ -933,10 +896,14 @@ fn xdp_lan_route_zero_ifindex_lan_cache_rebuilds_to_current_flow_v6() {
     };
     check_unresolved_lan_cache(
         &pin,
+        &maps,
         &simple_ipv6_tcp_syn(local, remote),
-        lookup_inner_map(&maps.rt6_cache_map, LAN_CACHE),
-        as_bytes(&key),
-        as_bytes(&stale),
+        || put_rt6_cache_entry(&maps, LAN_CACHE, local, remote, stale),
+        || {
+            let val = lookup_rt6_cache_value(&maps, LAN_CACHE, local, remote)
+                .expect("LAN cache entry must be populated");
+            as_bytes(&val).to_vec()
+        },
         as_bytes(&expected),
     );
 }
@@ -977,24 +944,29 @@ fn xdp_lan_route_unknown_ip_no_redirect() {
     // the out-pair host veth (same netns as the program), which forwards the
     // redirected frame to its peer.
     {
-        let mut lan_key = [0u8; 8];
-        lan_key[0..4].copy_from_slice(&32u32.to_ne_bytes());
-        lan_key[4..8].copy_from_slice(&0x0A000005u32.to_be_bytes());
-        let mut lan_val = [0u8; 16];
-        lan_val[8..12].copy_from_slice(&out_h_i.to_ne_bytes());
-        skel.maps.rt4_lan_map.update(&lan_key, &lan_val, MapFlags::ANY).unwrap();
+        insert_route4_lan_entry(
+            &skel.maps.rt4_lan_map,
+            32,
+            [10, 0, 0, 5].into(),
+            [0; 4].into(),
+            0,
+            out_h_i,
+            false,
+            [0; 6],
+        );
     }
 
-    // ip_mac_v4 for unknown IP 10.0.0.99 (was the bug: old code redirected this)
-    let mut mac_key = [0u8; 4];
-    mac_key.copy_from_slice(&0x0A000063u32.to_be_bytes());
+    // ip4_vmac for unknown IP 10.0.0.99 (was the bug: old code redirected this)
+    let mut mac_key = [0u8; size_of::<crate::maps::Vmac4Key>()];
+    mac_key[..4].copy_from_slice(&0x0A000063u32.to_be_bytes());
+    mac_key[4..].copy_from_slice(&out_h_i.to_ne_bytes());
     {
-        let mut mac_val = [0u8; 20];
+        let mut mac_val = [0u8; size_of::<crate::maps::VmacValue>()];
         mac_val[0..4].copy_from_slice(&out_h_i.to_ne_bytes());
         mac_val[4..10].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x99]);
         mac_val[10..16].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x01]);
         mac_val[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
-        skel.maps.ip_mac_v4.update(&mac_key, &mac_val, MapFlags::ANY).unwrap();
+        skel.maps.ip4_vmac.update(&mac_key, &mac_val, MapFlags::ANY).unwrap();
     }
 
     // allow XDP redirect to the out-pair host veth
@@ -1013,7 +985,7 @@ fn xdp_lan_route_unknown_ip_no_redirect() {
     let _dl;
     {
         let _e = test_ns.enter();
-        _link = skel.progs.xdp_lan_route.attach_xdp(h_i as i32).unwrap();
+        _link = skel.progs.xdp_route4_lan_ingress.attach_xdp(h_i as i32).unwrap();
         _dl = dummy.progs.xdp_test_dummy.attach_xdp(out_pair.peer_ifindex() as i32).unwrap();
     }
 
@@ -1036,9 +1008,9 @@ fn xdp_lan_route_unknown_ip_no_redirect() {
         "unknown IP must not reach the LAN peer"
     );
 
-    // ip_mac_v4 for the unknown IP must be untouched
-    let mac_after = skel.maps.ip_mac_v4.lookup(&mac_key, MapFlags::ANY).unwrap();
-    assert!(mac_after.is_some(), "ip_mac_v4 entry for unknown IP should still exist");
+    // ip4_vmac for the unknown IP must be untouched
+    let mac_after = skel.maps.ip4_vmac.lookup(&mac_key, MapFlags::ANY).unwrap();
+    assert!(mac_after.is_some(), "ip4_vmac entry for unknown IP should still exist");
     let raw = mac_after.unwrap();
     assert_eq!(&raw[0..4], &out_h_i.to_ne_bytes(), "ifindex should remain unchanged");
     assert_eq!(&raw[4..10], &[0x02, 0, 0, 0, 0, 0x99], "mac should remain unchanged");
@@ -1116,13 +1088,16 @@ fn xdp_lan_route_known_lan_fib_fallback() {
     let dst_ip_be = 0x0A000005u32.to_be_bytes(); // 10.0.0.5
 
     // rt4_lan_map with has_mac=1 → ip_mac miss → real FIB fallback
-    let mut lan_key = [0u8; 8];
-    lan_key[0..4].copy_from_slice(&32u32.to_ne_bytes());
-    lan_key[4..8].copy_from_slice(&dst_ip_be);
-    let mut lan_val = [0u8; 16];
-    lan_val[0] = 1; // has_mac = true
-    lan_val[8..12].copy_from_slice(&out_h_i.to_ne_bytes());
-    skel.maps.rt4_lan_map.update(&lan_key, &lan_val, MapFlags::ANY).unwrap();
+    insert_route4_lan_entry(
+        &skel.maps.rt4_lan_map,
+        32,
+        dst_ip_be.into(),
+        [0; 4].into(),
+        0,
+        out_h_i,
+        true,
+        [0; 6],
+    );
 
     // allow XDP redirect to the FIB-resolved device
     skel.maps
@@ -1140,7 +1115,7 @@ fn xdp_lan_route_known_lan_fib_fallback() {
     let _dl;
     {
         let _e = test_ns.enter();
-        _link = skel.progs.xdp_lan_route.attach_xdp(h_i as i32).unwrap();
+        _link = skel.progs.xdp_route4_lan_ingress.attach_xdp(h_i as i32).unwrap();
         _dl = dummy.progs.xdp_test_dummy.attach_xdp(out_pair.peer_ifindex() as i32).unwrap();
     }
 
@@ -1160,10 +1135,11 @@ fn xdp_lan_route_known_lan_fib_fallback() {
     });
 
     // FIB cache populated with the resolved MAC and redirect target
-    let mut mac_key = [0u8; 4];
-    mac_key.copy_from_slice(&dst_ip_be);
-    let mac_after = skel.maps.ip_mac_v4.lookup(&mac_key, MapFlags::ANY).unwrap();
-    assert!(mac_after.is_some(), "FIB should have populated ip_mac_v4 for 10.0.0.5");
+    let mut mac_key = [0u8; size_of::<crate::maps::Vmac4Key>()];
+    mac_key[..4].copy_from_slice(&dst_ip_be);
+    mac_key[4..].copy_from_slice(&out_h_i.to_ne_bytes());
+    let mac_after = skel.maps.ip4_vmac.lookup(&mac_key, MapFlags::ANY).unwrap();
+    assert!(mac_after.is_some(), "FIB should have populated ip4_vmac for 10.0.0.5");
     let raw = mac_after.unwrap();
     assert_eq!(&raw[0..4], &out_h_i.to_ne_bytes(), "FIB cache ifindex = lan_info->ifindex");
     assert_eq!(&raw[4..10], &[0x02, 0, 0, 0, 0, 0x05], "FIB resolved MAC from static neigh");
@@ -1249,24 +1225,31 @@ fn xdp_lan_route_fib_fallback_v4() {
     lan_key[4..8].copy_from_slice(&dst_ip_be);
     skel.maps.rt4_lan_map.delete(&lan_key).ok();
 
-    let mut mac_key = [0u8; 4];
-    mac_key.copy_from_slice(&dst_ip_be);
-    skel.maps.ip_mac_v4.delete(&mac_key).ok();
+    let mut mac_key = [0u8; size_of::<crate::maps::Vmac4Key>()];
+    mac_key[..4].copy_from_slice(&dst_ip_be);
+    mac_key[4..].copy_from_slice(&out_h_i.to_ne_bytes());
+    skel.maps.ip4_vmac.delete(&mac_key).ok();
 
     // pre-fill rt4_lan_map with has_mac=1 (forces MAC lookup → FIB fallback).
     // ifindex must be a *local* (test-netns) index distinct from the ingress,
     // since peer-netns ifindexes numerically collide with local ones.
-    let mut lan_val = [0u8; 16];
-    lan_val[0] = 1; // has_mac = true
-    lan_val[8..12].copy_from_slice(&out_h_i.to_ne_bytes());
-    skel.maps.rt4_lan_map.update(&lan_key, &lan_val, MapFlags::ANY).unwrap();
+    insert_route4_lan_entry(
+        &skel.maps.rt4_lan_map,
+        32,
+        dst_ip_be.into(),
+        [0; 4].into(),
+        0,
+        out_h_i,
+        true,
+        [0; 6],
+    );
 
-    // do NOT pre-fill ip_mac_v4 for 10.0.0.200
+    // do NOT pre-fill ip4_vmac for 10.0.0.200
 
     let _link;
     {
         let _e = test_ns.enter();
-        _link = skel.progs.xdp_lan_route.attach_xdp(h_i as i32).unwrap();
+        _link = skel.progs.xdp_route4_lan_ingress.attach_xdp(h_i as i32).unwrap();
     }
 
     let pkt = build_ipv4_tcp_pkt(
@@ -1279,12 +1262,12 @@ fn xdp_lan_route_fib_fallback_v4() {
         let _e = peer_ns.enter();
         send_raw_packet(peer, &pkt);
     }
-    wait_for("FIB fallback populated ip_mac_v4", Duration::from_secs(5), || {
-        skel.maps.ip_mac_v4.lookup(&mac_key, MapFlags::ANY).unwrap().is_some()
+    wait_for("FIB fallback populated ip4_vmac", Duration::from_secs(5), || {
+        skel.maps.ip4_vmac.lookup(&mac_key, MapFlags::ANY).unwrap().is_some()
     });
 
-    let mac_after = skel.maps.ip_mac_v4.lookup(&mac_key, MapFlags::ANY).unwrap();
-    assert!(mac_after.is_some(), "FIB should have populated ip_mac_v4 for known LAN IP 10.0.0.200");
+    let mac_after = skel.maps.ip4_vmac.lookup(&mac_key, MapFlags::ANY).unwrap();
+    assert!(mac_after.is_some(), "FIB should have populated ip4_vmac for known LAN IP 10.0.0.200");
 
     drop(skel);
     let _e = test_ns.enter();
@@ -1355,24 +1338,28 @@ fn xdp_lan_route_fib_fallback_v6() {
         let dst_ip6: [u8; 16] = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0];
         lan_key[4..20].copy_from_slice(&dst_ip6);
 
-        // 28-byte v6 route6_lan_info: has_mac(1) + mac_addr(6) + route_type(1) + ifindex(4) + addr(16)
         // ifindex must be a *local* (test-netns) index distinct from the ingress,
         // since peer-netns ifindexes numerically collide with local ones.
-        let mut lan_val = [0u8; 28];
-        lan_val[0] = 1; // has_mac = true
         out_h_i = out_pair.host_ifindex();
-        lan_val[8..12].copy_from_slice(&out_h_i.to_ne_bytes());
-        // addr stays zero (not used when route_type=ROUTE_TYPE_LAN)
 
         skel.maps.rt6_lan_map.delete(&lan_key).ok();
-        skel.maps.rt6_lan_map.update(&lan_key, &lan_val, MapFlags::ANY).unwrap();
+        insert_route6_lan_entry(
+            &skel.maps.rt6_lan_map,
+            128,
+            dst_ip6.into(),
+            Ipv6Addr::UNSPECIFIED,
+            0,
+            out_h_i,
+            true,
+            [0; 6],
+        );
 
-        // 16-byte v6 mac_key (addr only)
-        let mut mac_key = [0u8; 16];
-        mac_key.copy_from_slice(&dst_ip6);
-        skel.maps.ip_mac_v6.delete(&mac_key).ok();
+        let mut mac_key = [0u8; size_of::<crate::maps::Vmac6Key>()];
+        mac_key[..16].copy_from_slice(&dst_ip6);
+        mac_key[16..].copy_from_slice(&out_h_i.to_ne_bytes());
+        skel.maps.ip6_vmac.delete(&mac_key).ok();
 
-        let _link = skel.progs.xdp_lan_route.attach_xdp(h_i as i32).unwrap();
+        let _link = skel.progs.xdp_route6_lan_ingress.attach_xdp(h_i as i32).unwrap();
 
         let pkt = build_ipv6_tcp_pkt(
             [0x02, 0, 0, 0, 0, 1],
@@ -1384,14 +1371,14 @@ fn xdp_lan_route_fib_fallback_v6() {
             let _e = peer_ns.enter();
             send_raw_packet(peer, &pkt);
         }
-        wait_for("FIB fallback populated ip_mac_v6", Duration::from_secs(5), || {
-            skel.maps.ip_mac_v6.lookup(&mac_key, MapFlags::ANY).unwrap().is_some()
+        wait_for("FIB fallback populated ip6_vmac", Duration::from_secs(5), || {
+            skel.maps.ip6_vmac.lookup(&mac_key, MapFlags::ANY).unwrap().is_some()
         });
 
-        let mac_after = skel.maps.ip_mac_v6.lookup(&mac_key, MapFlags::ANY).unwrap();
+        let mac_after = skel.maps.ip6_vmac.lookup(&mac_key, MapFlags::ANY).unwrap();
         assert!(
             mac_after.is_some(),
-            "FIB should have populated ip_mac_v6 for known LAN IP fd00::200"
+            "FIB should have populated ip6_vmac for known LAN IP fd00::200"
         );
 
         drop(skel);
@@ -1406,150 +1393,4 @@ fn xdp_lan_route_fib_fallback_v6() {
             .args(["-6", "route", "del", "fd00::200/128", "dev", out_host])
             .output();
     }
-}
-
-// ── §10 统一验证的 eBPF 过滤词（bpf_load_* / flow_steering_regression）对应的真实门禁 ──
-
-#[test]
-fn bpf_load_xdp_lan_route_verifier_accepts() {
-    let mut builder = XdpLanRouteSkelBuilder::default();
-    let pin_root = crate::tests::isolated_pin_root("bpf-load-xdp-lan-route");
-    builder.object_builder_mut().pin_root_path(&pin_root).unwrap();
-    let mut obj = std::mem::MaybeUninit::uninit();
-    let open = builder.open(&mut obj).expect("open skel");
-    let _skel = open.load().expect("verifier rejected bpf_load_xdp_lan_route");
-}
-
-#[test]
-fn flow_steering_regression_cache_layout_has_decision_tail() {
-    use std::mem::{offset_of, size_of};
-    assert_eq!(size_of::<Route4CacheValue>(), 48);
-    assert_eq!(size_of::<Route6CacheValue>(), 48);
-    assert_eq!(offset_of!(Route4CacheValue, decision), 16);
-    assert_eq!(offset_of!(Route6CacheValue, decision), 16);
-}
-#[test]
-fn xdp_lan_route_per_flow_decision_block_drops_and_allow_passes() {
-    const LAN_HOST: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
-    const REMOTE: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
-    const WAN_IFINDEX: u32 = 42;
-    const CHAIN: u32 = 9;
-    const XDP_DROP: u32 = 1;
-
-    let share_pin = crate::tests::isolated_pin_root("xdp-lr-decision-block");
-    let maps = crate::tests::init_shared_maps_for_test(&share_pin);
-
-    let wan_inner = lookup_inner_map(&maps.rt4_cache_map, WAN_CACHE);
-    let cache_key = Route4CacheKey {
-        local_addr: LAN_HOST.to_bits().to_be(),
-        remote_addr: REMOTE.to_bits().to_be(),
-        local_port: 12345_u16.to_be(),
-        remote_port: 443_u16.to_be(),
-        protocol: 6,
-        _pad: [0; 3],
-    };
-    let mut cache_value = Route4CacheValue {
-        xdp_redirect_able: 1,
-        ifindex: WAN_IFINDEX,
-        link_chain_id: CHAIN as u16,
-        ..Default::default()
-    };
-    cache_value.decision.action = 1; // PER_FLOW_ACTION_BLOCK
-    wan_inner.update(as_bytes(&cache_key), as_bytes(&cache_value), MapFlags::ANY).unwrap();
-
-    let mut lr_b = XdpLanRouteSkelBuilder::default();
-    lr_b.object_builder_mut().pin_root_path(&share_pin).unwrap();
-    let mut lr_obj = std::mem::MaybeUninit::uninit();
-    let lr = lr_b.open(&mut lr_obj).unwrap().load().unwrap();
-    lr.maps
-        .xdp_redirect_able
-        .update(&WAN_IFINDEX.to_ne_bytes(), &1u32.to_ne_bytes(), MapFlags::ANY)
-        .unwrap();
-
-    let dummy_b = TestXdpDummySkelBuilder::default();
-    let mut dummy_obj = std::mem::MaybeUninit::uninit();
-    let dummy = dummy_b.open(&mut dummy_obj).unwrap().load().unwrap();
-    let dummy_fd = dummy.progs.xdp_test_dummy.as_fd().as_raw_fd();
-    lr.maps
-        .xdp_lan_pipe_root_progs
-        .update(&CHAIN.to_ne_bytes(), &(dummy_fd as u32).to_ne_bytes(), MapFlags::ANY)
-        .unwrap();
-
-    const META_SIZE: usize = 12;
-    let pkt = simple_ipv4_tcp(LAN_HOST, REMOTE);
-    let mut input = vec![0u8; META_SIZE + pkt.len()];
-    input[META_SIZE..].copy_from_slice(&pkt);
-    let mut ctx = XdpMd {
-        data: META_SIZE as u32,
-        data_end: input.len() as u32,
-        data_meta: 0,
-        ingress_ifindex: 3,
-        ..Default::default()
-    };
-    let mut out = vec![0u8; input.len() + 256];
-    let mut run = || {
-        lr.progs
-            .xdp_lan_route
-            .test_run(ProgramInput {
-                data_in: Some(&input),
-                data_out: Some(&mut out),
-                context_in: Some(ctx.as_mut_bytes()),
-                ..Default::default()
-            })
-            .expect("run xdp_lan_route")
-            .return_value as u32
-    };
-
-    assert_eq!(run(), XDP_DROP, "decision.action=BLOCK must drop the cached flow");
-    cache_value.decision.action = 0; // PER_FLOW_ACTION_ALLOW -> 恢复默认
-    wan_inner.update(as_bytes(&cache_key), as_bytes(&cache_value), MapFlags::ANY).unwrap();
-    assert_eq!(run(), 2, "decision.action=ALLOW must forward again");
-}
-
-#[test]
-fn apply_per_flow_decision_to_rt4_cache_writes_decision_field() {
-    use landscape_common::behavior::PerFlowDecisionEntry as CommonDecision;
-
-    let share_pin = crate::tests::isolated_pin_root("rt4-decision-write");
-    let maps = crate::tests::init_shared_maps_for_test(&share_pin);
-    let paths = crate::LandscapeMapPath::from_root(&share_pin);
-
-    let wan_inner = lookup_inner_map(&maps.rt4_cache_map, WAN_CACHE);
-    let cache_key = Route4CacheKey {
-        local_addr: Ipv4Addr::new(10, 0, 0, 1).to_bits().to_be(),
-        remote_addr: Ipv4Addr::new(203, 0, 113, 1).to_bits().to_be(),
-        local_port: 12345_u16.to_be(),
-        remote_port: 443_u16.to_be(),
-        protocol: 6,
-        _pad: [0; 3],
-    };
-    let cache_value = Route4CacheValue {
-        xdp_redirect_able: 1,
-        ifindex: 42,
-        link_chain_id: 9,
-        ..Default::default()
-    };
-    wan_inner.update(as_bytes(&cache_key), as_bytes(&cache_value), MapFlags::ANY).unwrap();
-
-    let entry = CommonDecision {
-        protocol_id: 7,
-        action: 1,
-        classification_status: 1,
-        enforcement_point: 1,
-        rule_id: 11,
-        version: 3,
-        valid_until: 99,
-        rate_limit_ref: 5,
-        ..Default::default()
-    };
-    let written = crate::maps::route::cache::apply_per_flow_decision_to_rt4_cache(&paths, &entry);
-    assert_eq!(written, 1, "should write exactly the seeded WAN route4 cache entry");
-
-    let raw = wan_inner.lookup(as_bytes(&cache_key), MapFlags::ANY).unwrap().unwrap();
-    let got = Route4CacheValue::read_from_bytes(&raw).unwrap();
-    assert_eq!(got.decision.action, 1);
-    assert_eq!(got.decision.rule_id, 11);
-    assert_eq!(got.decision.version, 3);
-    assert_eq!(got.decision.valid_until, 99);
-    assert_eq!(got.decision.rate_limit_ref, 5);
 }

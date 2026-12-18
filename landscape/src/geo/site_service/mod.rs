@@ -1,13 +1,14 @@
 use landscape_common::{
     concurrency::task_label,
-    config_service::geo::{
-        GeoDomainConfig, GeoError, GeoFileCacheKey, GeoSiteFileConfig, GeoSiteLookupResult,
-        GeoSiteSource, GeoSourceKind, GeoTaskPhase, GeoTaskProgress, QueryGeoKey, RawDatState,
-    },
+    database::controller::ConfigStoreController,
     database::store::{Change, ConfigStore},
-    dns::domain::normalize_domain_name,
+    domain::dns::domain::normalize_domain_name,
+    domain::geo::{
+        GeoConfigError, GeoDomainConfig, GeoError, GeoFileCacheKey, GeoServiceError,
+        GeoSiteFileConfig, GeoSiteLookupResult, GeoSiteSource, GeoSourceKind, GeoTaskPhase,
+        GeoTaskProgress, QueryGeoKey, RawDatState,
+    },
     memtrack::{TaggedFuture, subsystem_from_task_label},
-    service::controller::ConfigStoreController,
     utils::time::get_f64_timestamp,
 };
 use uuid::Uuid;
@@ -21,7 +22,7 @@ use std::{
 };
 
 use landscape_common::{
-    args::LAND_HOME_PATH, config_service::geo::GeoSiteSourceConfig, event::dns::DnsEvent,
+    cli::web::LAND_HOME_PATH, domain::geo::GeoSiteSourceConfig, event::dns::DnsEvent,
 };
 use landscape_core::geo_cache::{
     CacheWriteOutcome, GeoCacheDatabase, SiteCacheRepository, SiteMatcherRegistry, SiteRuleRow,
@@ -267,28 +268,34 @@ impl GeoSiteService {
     pub async fn get_raw_dat(&self, id: Uuid) -> Result<Vec<u8>, GeoError> {
         let dat_path = raw_dat_path("site", id);
         if dat_path.exists() {
-            return fs::read(&dat_path)
-                .map_err(|e| GeoError::RawDatReadFailed(format!("{dat_path:?}: {e}")));
+            return fs::read(&dat_path).map_err(|e| {
+                GeoError::Service(GeoServiceError::raw_dat_read_failed(format_args!(
+                    "{dat_path:?}: {e}"
+                )))
+            });
         }
         if self.find_by_id(id).await?.is_none() {
-            return Err(GeoError::SiteNotFound(id));
+            return Err(GeoError::Config(GeoConfigError::SiteNotFound(id)));
         }
-        Err(GeoError::RawDatMissing)
+        Err(GeoError::Config(GeoConfigError::RawDatMissing))
     }
 
     pub async fn get_snapshot_or_start_download(&self, id: Uuid) -> Result<RawDatState, GeoError> {
         let snapshot_path = geo_snapshot_path("site", id);
         if snapshot_path.exists() {
-            let bytes = fs::read(&snapshot_path)
-                .map_err(|e| GeoError::RawDatReadFailed(format!("{snapshot_path:?}: {e}")))?;
+            let bytes = fs::read(&snapshot_path).map_err(|e| {
+                GeoError::Service(GeoServiceError::raw_dat_read_failed(format_args!(
+                    "{snapshot_path:?}: {e}"
+                )))
+            })?;
             return Ok(RawDatState::Ready(bytes));
         }
 
         let Some(config) = self.find_by_id(id).await? else {
-            return Err(GeoError::SiteNotFound(id));
+            return Err(GeoError::Config(GeoConfigError::SiteNotFound(id)));
         };
         if !matches!(config.source, GeoSiteSource::Url { .. } | GeoSiteSource::AdguardHome { .. }) {
-            return Err(GeoError::RawDatMissing);
+            return Err(GeoError::Config(GeoConfigError::RawDatMissing));
         }
 
         match self.tasks.insert(id, GeoSourceKind::Site, GeoTaskPhase::Downloading) {
@@ -384,13 +391,13 @@ impl GeoSiteService {
     pub async fn refresh_one(&self, name: &str) -> Result<(), GeoError> {
         let configs: Vec<GeoSiteSourceConfig> = self.store.list().await?;
         let Some(config) = configs.into_iter().find(|c| c.name == name) else {
-            return Err(GeoError::SiteConfigNotFound(name.to_string()));
+            return Err(GeoError::Config(GeoConfigError::SiteConfigNotFound(name.to_string())));
         };
 
         match &config.source {
             GeoSiteSource::Url { .. } | GeoSiteSource::AdguardHome { .. } => {
                 if !self.try_spawn_download_task(config) {
-                    return Err(GeoError::TaskAlreadyRunning);
+                    return Err(GeoError::Service(GeoServiceError::TaskAlreadyRunning));
                 }
             }
             GeoSiteSource::Direct { .. } => {
@@ -404,7 +411,7 @@ impl GeoSiteService {
     async fn write_direct_to_cache(
         &self,
         name: &str,
-        data: &[landscape_common::config_service::geo::GeoSiteDirectItem],
+        data: &[landscape_common::domain::geo::GeoSiteDirectItem],
     ) -> GeoCacheApplyResult {
         self.apply_geo_values(
             name,
@@ -445,8 +452,9 @@ impl GeoSiteService {
     }
 
     pub async fn lookup_domain(&self, domain: &str) -> Result<Vec<GeoSiteLookupResult>, GeoError> {
-        let normalized = normalize_domain_name(domain)
-            .map_err(|_| GeoError::SiteInvalidLookupDomain(domain.to_string()))?;
+        let normalized = normalize_domain_name(domain).map_err(|_| {
+            GeoError::Config(GeoConfigError::SiteInvalidLookupDomain(domain.to_string()))
+        })?;
 
         let hits = self.cache.lookup_rules_by_domain(&normalized).await.map_err(GeoError::from)?;
 
@@ -477,12 +485,12 @@ impl GeoSiteService {
             .find(|config| config.name == name)
         else {
             tracing::warn!("update_geo_config_by_bytes: config '{}' not found", name);
-            return Err(GeoError::SiteConfigNotFound(name));
+            return Err(GeoError::Config(GeoConfigError::SiteConfigNotFound(name)));
         };
         let cancel = self
             .tasks
             .insert(config.id, GeoSourceKind::Site, GeoTaskPhase::Verifying)
-            .map_err(|()| GeoError::TaskAlreadyRunning)?;
+            .map_err(|()| GeoError::Service(GeoServiceError::TaskAlreadyRunning))?;
         self.spawn_geo_task(config, GeoTaskMode::Upload(file_bytes.into()), cancel);
         Ok(())
     }
@@ -498,6 +506,10 @@ impl ConfigStoreController for GeoSiteService {
 
     fn get_store(&self) -> &Self::Store {
         &self.store
+    }
+
+    fn not_found(id: Self::Id) -> landscape_common::database::ServiceConfigError {
+        landscape_common::domain::geo::GeoConfigError::SiteNotFound(id).into()
     }
 
     async fn notify_changed(&self, changes: Vec<Change<Self::Config>>) {

@@ -1,8 +1,8 @@
 use arc_swap::ArcSwap;
-use landscape_common::config::{InitConfig, InitConfigError};
 use landscape_common::database::error::DbError;
 use landscape_common::database::store::ConfigStore;
-use landscape_common::sys_config::{
+use landscape_common::domain::init::{InitConfig, InitConfigError};
+use landscape_common::system::config::{
     AuthRuntimeConfig, CacheRuntimeConfig, ChangePasswordRequest, ConfigUpdateError,
     ConnectMetricConfig, ConnectMetricRuntimeConfig, DnsMetricConfig, DnsMetricRuntimeConfig,
     DohRuntimeConfig, GatewayRuntimeConfig, LanHostnameRuntimeConfig, LandscapeConfig,
@@ -11,6 +11,7 @@ use landscape_common::sys_config::{
     LandscapeTimeConfig, LandscapeUiConfig, RuntimeConfig, RuntimeConfigSource,
     SelfMonitorRuntimeConfig, TimeRuntimeConfig, config_toml_diagnostic,
 };
+use landscape_common::system::ui::dashboard::{DashboardLayout, DashboardProfile};
 use landscape_database::provider::LandscapeDBServiceProvider;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -285,8 +286,12 @@ impl LandscapeConfigService {
             version: landscape_common::VERSION.to_string(),
             config,
             ifaces: self.store.iface_store().list().await?,
+            lan_networks: self.store.lan_network_store().list().await?,
+            lan_network_members: self.store.lan_network_member_store().list().await?,
+            orphan_lan_services: self.store.lan_network_store().list_orphans().await?,
             marks: self.store.flow_wan_service_store().list().await?,
             wan_links: self.store.wan_link_store().list().await?,
+            wan_link_shapers: self.store.wan_link_shaper_store().list().await?,
             flow_rules: self.store.flow_rule_store().list().await?,
             dns_rules: self.store.dns_rule_store().list().await?,
             dst_ip_mark: self.store.dst_ip_rule_store().list().await?,
@@ -296,7 +301,7 @@ impl LandscapeConfigService {
             dhcpv4_services: self.store.dhcp_v4_server_store().list().await?,
             geo_ips: self.store.geo_ip_rule_store().list().await?,
             geo_sites: self.store.geo_site_rule_store().list().await?,
-            route_lans: self.store.route_lan_service_store().list().await?,
+            static_routes: self.store.static_route_store().list().await?,
             route_wans: self.store.route_wan_service_store().list().await?,
             static_nat_mappings_v4: self.store.static_nat_mapping_v4_store().list().await?,
             static_nat_mappings_v6: self.store.static_nat_mapping_v6_store().list().await?,
@@ -306,9 +311,11 @@ impl LandscapeConfigService {
             lan_ipv6s: self.store.lan_ipv6_v2_service_store().list().await?,
             cert_accounts: self.store.cert_account_store().list().await?,
             certs: self.store.cert_store().list().await?,
-            gateway_rules: self.store.gateway_http_upstream_store().list_checked().await?,
+            gateway_rules: self.store.gateway_http_upstream_store().list().await?,
             ddns_jobs: self.store.ddns_job_store().list().await?,
             dns_provider_profiles: self.store.dns_provider_profile_store().list().await?,
+            container_networks: self.store.container_network_store().list().await?,
+            containers: self.store.container_store().list().await?,
         })
     }
 
@@ -394,6 +401,29 @@ impl LandscapeConfigService {
         &self,
     ) -> Result<(LandscapeGatewayConfig, String), DbError> {
         self.read_section_from_file(&["gateway"], |config| config.gateway)
+    }
+
+    pub async fn dashboard_layout(
+        &self,
+        profile: DashboardProfile,
+    ) -> Result<Option<DashboardLayout>, DbError> {
+        self.store.dashboard_layout(profile).await
+    }
+
+    pub async fn save_dashboard_layout(
+        &self,
+        profile: DashboardProfile,
+        layout: DashboardLayout,
+    ) -> Result<DashboardLayout, DbError> {
+        self.store.save_dashboard_layout(profile, layout).await
+    }
+
+    pub async fn reset_dashboard_layout(
+        &self,
+        profile: DashboardProfile,
+        updated_at: i64,
+    ) -> Result<(), DbError> {
+        self.store.reset_dashboard_layout(profile, updated_at).await
     }
 
     pub async fn get_ui_config_from_file(&self) -> Result<(LandscapeUiConfig, String), DbError> {
@@ -688,8 +718,7 @@ impl LandscapeConfigService {
         let snapshot = self.config.load();
         if snapshot.admin_password_overridden {
             return Err(
-                landscape_common::sys_config::auth::api::PasswordChangeError::ManagedExternally
-                    .into(),
+                landscape_common::system::auth::PasswordChangeError::ManagedExternally.into()
             );
         }
         request.validate(&snapshot.auth.admin_pass)?;
@@ -722,7 +751,7 @@ impl LandscapeConfigService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use landscape_common::args::WebCommArgs;
+    use landscape_common::cli::web::WebCommArgs;
 
     async fn service() -> (tempfile::TempDir, LandscapeConfigService) {
         let dir = tempfile::tempdir().unwrap();
@@ -897,7 +926,7 @@ mod tests {
         assert!(matches!(
             result,
             Err(ConfigUpdateError::Password(
-                landscape_common::sys_config::auth::api::PasswordChangeError::ManagedExternally
+                landscape_common::system::auth::PasswordChangeError::ManagedExternally
             ))
         ));
         assert!(!service.get_config_path().exists());
@@ -906,7 +935,7 @@ mod tests {
 
     #[tokio::test]
     async fn export_reports_malformed_gateway_rule_by_id() {
-        use landscape_common::sys_service::gateway::GatewayError;
+        use landscape_common::domain::gateway::GatewayRuleConfigError;
         use landscape_database::repository::Repository;
         use sea_orm::ConnectionTrait;
 
@@ -924,7 +953,9 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(service.export_init_config().await,
-            Err(InitConfigError::Gateway(GatewayError::InvalidStoredRule { id: bad_id, .. })) if bad_id == id));
+            Err(InitConfigError::Gateway(
+                GatewayRuleConfigError::InvalidStoredRule { id: bad_id, .. }
+            )) if bad_id == id));
     }
 
     #[tokio::test]
@@ -943,7 +974,7 @@ mod tests {
         let result = service
             .update_connect_metric_config(
                 ConnectMetricConfig {
-                    store: landscape_common::sys_config::MetricStoreConfig {
+                    store: landscape_common::system::config::MetricStoreConfig {
                         cleanup_time_budget_secs: Some(61),
                         ..Default::default()
                     },
@@ -1191,7 +1222,7 @@ mod tests {
         assert!(matches!(
             rejected,
             Err(ConfigUpdateError::Time(
-                landscape_common::sys_service::time_sync::TimeSyncError::InvalidServers
+                landscape_common::system::time::TimeSyncError::InvalidServers
             ))
         ));
         assert_eq!(service.get_time_runtime_config(), previous);
@@ -1221,7 +1252,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_password_changes_only_accept_the_old_password_once() {
-        use landscape_common::sys_config::auth::api::PasswordChangeError;
+        use landscape_common::system::auth::PasswordChangeError;
         let (_dir, service) = service().await;
         let shared = service.shared_auth();
         let previous = shared.load().admin_pass.clone();

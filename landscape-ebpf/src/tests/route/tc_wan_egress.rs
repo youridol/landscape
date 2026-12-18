@@ -33,13 +33,13 @@ use std::{
 };
 
 use landscape_common::{
-    flow::{
+    domain::flow::{
         FlowMarkInfo,
         ip_mark::{IpConfig, IpMarkInfo},
         mark::{FlowMark, FlowMarkAction, MarkType, SocketMark},
     },
     net::MacAddr,
-    sys_service::route_service::{RouteTargetInfo, WanRouteTarget},
+    route::{RouteTargetInfo, WanRouteTarget},
 };
 use libbpf_rs::{
     MapCore, MapFlags, ProgramInput,
@@ -49,15 +49,16 @@ use zerocopy::IntoBytes;
 
 use crate::{
     maps::{
-        flow_dns::create_flow_dns_inner_map_v4, flow_wanip::create_inner_flow_match_map_v4,
-        route::replace_wan_route_slots_v4_with_map,
+        Route4CacheValue, flow_dns::create_flow_dns_inner_map_v4,
+        flow_wanip::create_inner_flow_match_map_v4, route::seed_flow_targets_v4,
     },
     tests::{
         TestSkb,
         helper::map::{
-            LAN_CACHE, LAN_ROUTE_TYPE, ROUTE_TYPE_NEXTHOP, TARGET_IFINDEX, WAN_ROUTE_TYPE,
-            create_route4_cache_inner_map, insert_ip_mac_v4, insert_route4_lan_entry,
-            lookup_rt4_cache_value, normal_mark, seed_flow_match_ip_v4, seed_flow_match_mac,
+            LAN_CACHE, LAN_ROUTE_TYPE, ROUTE_TYPE_NEXTHOP, TARGET_IFINDEX, WAN_CACHE,
+            WAN_ROUTE_TYPE, create_route4_cache_inner_map, insert_ip4_vmac,
+            insert_route4_lan_entry, lookup_rt4_cache_l2_typed, lookup_rt4_cache_value,
+            normal_mark, put_rt4_cache_l2_entry, seed_flow_match_ip_v4, seed_flow_match_mac,
         },
         isolated_pin_root,
         pkt::{simple_ipv4_tcp, simple_ipv6_tcp_syn},
@@ -107,6 +108,7 @@ macro_rules! load_skel {
         builder.object_builder_mut().pin_root_path(&pin_root).unwrap();
         let mut open_object = std::mem::MaybeUninit::uninit();
         let $skel = builder.open(&mut open_object).unwrap().load().unwrap();
+        create_route4_cache_inner_map(&$skel.maps, LAN_CACHE);
     };
     ($pin:expr, $skel:ident, $l3_offset:expr) => {
         let pin_root = isolated_pin_root($pin);
@@ -116,6 +118,7 @@ macro_rules! load_skel {
         let mut open_skel = builder.open(&mut open_object).unwrap();
         open_skel.maps.rodata_data.as_deref_mut().unwrap().current_l3_offset = $l3_offset;
         let $skel = open_skel.load().unwrap();
+        create_route4_cache_inner_map(&$skel.maps, LAN_CACHE);
     };
 }
 
@@ -155,6 +158,7 @@ fn seed_flow_rule_under(skel: &TcWanEgressRouteSkel<'_>, flow_id: u32, dst: Ipv4
         mark: FlowMark::from(mark as u16),
         cidr: IpConfig { ip: IpAddr::V4(dst), prefix: 32 },
         priority: 100,
+        qos: 0,
     }];
     create_inner_flow_match_map_v4(&skel.maps.flow4_ip_map, flow_id, &rules).unwrap();
 }
@@ -172,27 +176,22 @@ fn seed_wan_slots(
     info.is_docker = is_docker;
     info.gateway_ip = IpAddr::V4(wan_gateway());
     let targets = [(WanRouteTarget::link(chain, info), 1)];
-    replace_wan_route_slots_v4_with_map(&skel.maps.rt4_slot_map, flow_id, &targets);
+    seed_flow_targets_v4(&skel.maps.rt4_flow_target_map, flow_id, &targets);
 }
 
 fn assert_no_route_cache(skel: &TcWanEgressRouteSkel<'_>) {
-    create_route4_cache_inner_map(&skel.maps.rt4_cache_map, LAN_CACHE);
-    create_route4_cache_inner_map(&skel.maps.rt4_cache_map, crate::tests::helper::map::WAN_CACHE);
     assert!(
-        lookup_rt4_cache_value(
-            &skel.maps.rt4_cache_map,
-            LAN_CACHE,
-            local_addr(),
-            remote_wan_addr()
-        )
-        .is_none()
+        lookup_rt4_cache_value(&skel.maps, LAN_CACHE, local_addr(), remote_wan_addr()).is_none()
     );
     assert!(
-        lookup_rt4_cache_value(
-            &skel.maps.rt4_cache_map,
-            crate::tests::helper::map::WAN_CACHE,
+        lookup_rt4_cache_l2_typed(
+            &skel.maps,
+            WAN_CACHE,
             local_addr(),
-            remote_wan_addr()
+            remote_wan_addr(),
+            12345,
+            443,
+            6
         )
         .is_none()
     );
@@ -234,7 +233,11 @@ fn wan_egress_flow_redirect_sets_forwarded_cb() {
     assert_eq!(mark, normal_mark(FlowMarkAction::Redirect, 5, false), "mark = rule flow mark");
     assert_eq!(forwarded, 1, "pick_wan must set the forwarded cb flag");
     assert_eq!(chain_id, 9, "pick_wan must stash the target chain id in cb");
-    assert_no_route_cache(&skel);
+    let cached = lookup_rt4_cache_value(&skel.maps, LAN_CACHE, local_addr(), remote_wan_addr())
+        .expect("egress pick_wan must populate LAN route cache");
+    assert_eq!(cached.ifindex, TARGET_IFINDEX);
+    assert_eq!(cached.link_chain_id, 9);
+    assert_eq!(cached.mark_value, normal_mark(FlowMarkAction::Redirect, 5, false));
 }
 
 #[test]
@@ -248,7 +251,7 @@ fn wan_egress_slot_with_mac_defers_header_rewrite_to_root() {
     // the target link's from-LAN egress root.
     let gw_mac = MacAddr::from_str("02:55:66:77:88:99").unwrap();
     let gw_dev = MacAddr::from_str("02:aa:bb:cc:dd:f0").unwrap();
-    insert_ip_mac_v4(&skel.maps.ip_mac_v4, wan_gateway(), gw_mac, gw_dev, TARGET_IFINDEX);
+    insert_ip4_vmac(&skel.maps.ip4_vmac, wan_gateway(), gw_mac, gw_dev, TARGET_IFINDEX);
 
     let pkt = simple_ipv4_tcp(local_addr(), remote_wan_addr());
     let (ret, out, _mark, forwarded, chain_id) = run_wan_egress(&skel, &pkt, &mut egress_ctx());
@@ -550,7 +553,7 @@ fn wan_egress_flow_drop_shots_with_untouched_mark() {
 
 #[test]
 fn wan_egress_lan_entry_with_mac_rewrites_header() {
-    // F3 LAN-type with has_mac: dst mac from ip_mac_v4[daddr], src mac from
+    // F3 LAN-type with has_mac: dst mac from ip4_vmac[daddr], src mac from
     // the entry, then plain redirect.
     load_skel!("tc-wan-eg-lan-mac", skel);
     let entry_mac = [0x02, 0xee, 0xdd, 0xcc, 0xbb, 0xaa];
@@ -566,7 +569,7 @@ fn wan_egress_lan_entry_with_mac_rewrites_header() {
     );
     let host_mac = MacAddr::from_str("02:11:22:33:44:55").unwrap();
     let dev_mac = MacAddr::from_str("02:aa:bb:cc:dd:ee").unwrap();
-    insert_ip_mac_v4(&skel.maps.ip_mac_v4, remote_wan_addr(), host_mac, dev_mac, TARGET_IFINDEX);
+    insert_ip4_vmac(&skel.maps.ip4_vmac, remote_wan_addr(), host_mac, dev_mac, TARGET_IFINDEX);
 
     let pkt = simple_ipv4_tcp(local_addr(), remote_wan_addr());
     let (ret, out, mark, _forwarded, _chain_id) = run_wan_egress(&skel, &pkt, &mut egress_ctx());
@@ -580,7 +583,7 @@ fn wan_egress_lan_entry_with_mac_rewrites_header() {
 
 #[test]
 fn wan_egress_lan_entry_with_mac_without_ip_mac_falls_to_neigh() {
-    // F3 has_mac entry with no ip_mac_v4[daddr]: like F1, the check ends in
+    // F3 has_mac entry with no ip4_vmac[daddr]: like F1, the check ends in
     // the bpf_redirect_neigh fallback (param = daddr) instead of falling
     // through to the verdict.
     load_skel!("tc-wan-eg-lan-macmiss", skel);
@@ -594,7 +597,7 @@ fn wan_egress_lan_entry_with_mac_without_ip_mac_falls_to_neigh() {
         true,
         [0x02, 0xee, 0xdd, 0xcc, 0xbb, 0xaa],
     );
-    // no ip_mac_v4 entry for daddr
+    // no ip4_vmac entry for daddr
 
     let pkt = simple_ipv4_tcp(local_addr(), remote_wan_addr());
     let (ret, out, mark, _forwarded, _chain_id) = run_wan_egress(&skel, &pkt, &mut egress_ctx());
@@ -619,7 +622,7 @@ fn wan_egress_flow_redirect_without_slot_target_drops() {
     load_skel!("tc-wan-eg-flow-noslot", skel);
     assert_no_route_cache(&skel);
     seed_flow_rule(&skel, remote_wan_addr(), FLOW_REDIRECT_MARK);
-    // rt4_slot_map intentionally left empty for flow 5
+    // rt4_flow_target_map intentionally left empty for flow 5
 
     let pkt = simple_ipv4_tcp(local_addr(), remote_wan_addr());
     let (ret, out, mark, forwarded, _chain_id) = run_wan_egress(&skel, &pkt, &mut egress_ctx());
@@ -675,8 +678,8 @@ fn wan_egress_lan_entry_nexthop_resolves_gateway_mac() {
     );
     let gw_mac = MacAddr::from_str("02:55:66:77:88:99").unwrap();
     let gw_dev = MacAddr::from_str("02:aa:bb:cc:dd:f0").unwrap();
-    insert_ip_mac_v4(
-        &skel.maps.ip_mac_v4,
+    insert_ip4_vmac(
+        &skel.maps.ip4_vmac,
         Ipv4Addr::from_str("192.168.1.1").unwrap(),
         gw_mac,
         gw_dev,
@@ -733,6 +736,7 @@ fn wan_egress_dns_rule_redirects_when_no_ip_rule() {
             ip: IpAddr::V4(remote_wan_addr()),
             mark: FLOW_REDIRECT_MARK,
             priority: 100,
+            qos: 0,
         }],
     );
     seed_wan_slots(&skel, 5, TARGET_IFINDEX, false, None, 0);
@@ -758,6 +762,7 @@ fn wan_egress_dns_rule_lower_or_equal_priority_wins() {
             ip: IpAddr::V4(remote_wan_addr()),
             mark: FLOW_DROP_MARK,
             priority: 100, // equal → dns wins
+            qos: 0,
         }],
     );
 
@@ -779,6 +784,7 @@ fn wan_egress_dns_rule_higher_priority_loses_to_ip_rule() {
             ip: IpAddr::V4(remote_wan_addr()),
             mark: FLOW_DROP_MARK,
             priority: 200, // higher → ip rule wins
+            qos: 0,
         }],
     );
     seed_wan_slots(&skel, 5, TARGET_IFINDEX, false, None, 0);
@@ -860,7 +866,7 @@ fn wan_egress_slot_with_mac_gateway_miss_defers_to_root() {
     seed_flow_rule(&skel, remote_wan_addr(), FLOW_REDIRECT_MARK);
     let target_mac = MacAddr::from_str("02:22:33:44:55:66").unwrap();
     seed_wan_slots(&skel, 5, TARGET_IFINDEX, false, Some(target_mac), 9);
-    // no ip_mac_v4 entry for the slot gate address
+    // no ip4_vmac entry for the slot gate address
 
     let pkt = simple_ipv4_tcp(local_addr(), remote_wan_addr());
     let (ret, out, mark, forwarded, chain_id) = run_wan_egress(&skel, &pkt, &mut egress_ctx());
@@ -918,4 +924,91 @@ fn wan_egress_truncated_ip_header_passes_to_stack() {
     assert_eq!(ret, RET_OK, "truncated IP header must pass, not drop");
     assert_eq!(out, pkt);
     assert_eq!(mark, 0);
+}
+
+#[test]
+fn wan_egress_cache_pins_local_flow_across_cross_and_same_wan() {
+    load_skel!("tc-wan-eg-cache-pin", skel);
+    seed_flow_rule(&skel, remote_wan_addr(), FLOW_REDIRECT_MARK);
+    seed_wan_slots(&skel, 5, TARGET_IFINDEX, false, None, 9);
+
+    let pkt = simple_ipv4_tcp(local_addr(), remote_wan_addr());
+
+    // 1. Cold packet on WAN1 (ifindex=1) resolves flow 5 -> TARGET_IFINDEX (11), chain 9.
+    let (ret1, _out1, mark1, fwd1, chain1) = run_wan_egress(&skel, &pkt, &mut egress_ctx());
+    assert_eq!(ret1, RET_REDIRECT);
+    assert_eq!(mark1, normal_mark(FlowMarkAction::Redirect, 5, false));
+    assert_eq!(fwd1, 1);
+    assert_eq!(chain1, 9);
+
+    // Replace rule with FLOW_DROP and clear flow-5 target bank: subsequent packets
+    // can ONLY succeed via the cached egress verdict.
+    seed_flow_rule(&skel, remote_wan_addr(), FLOW_DROP_MARK);
+    seed_flow_targets_v4(&skel.maps.rt4_flow_target_map, 5, &[]);
+
+    // 2. Warm packet still arriving on WAN1 (ifindex=1) redirects to TARGET_IFINDEX via cache.
+    let (ret2, _out2, mark2, fwd2, chain2) = run_wan_egress(&skel, &pkt, &mut egress_ctx());
+    assert_eq!(ret2, RET_REDIRECT, "warm cross-WAN packet must redirect from cache");
+    assert_eq!(mark2, normal_mark(FlowMarkAction::Redirect, 5, false));
+    assert_eq!(fwd2, 1);
+    assert_eq!(chain2, 9);
+
+    // 3. If multipath default routing hands a later packet directly to TARGET_IFINDEX,
+    // `cached.ifindex == skb->ifindex` tail-calls straight into `tc_wan_egress_roots[9]`
+    // (empty here -> SHOT, with `mark` already stamped and `forwarded == 0`, proving no
+    // self-redirect loop!).
+    let mut same_wan_ctx = TestSkb {
+        ifindex: TARGET_IFINDEX,
+        ingress_ifindex: 0,
+        ..Default::default()
+    };
+    let (ret3, _out3, mark3, fwd3, _chain3) = run_wan_egress(&skel, &pkt, &mut same_wan_ctx);
+    assert_eq!(ret3, RET_SHOT, "same-WAN cache hit must tail-call tc_wan_egress_roots[9]");
+    assert_eq!(mark3, normal_mark(FlowMarkAction::Redirect, 5, false));
+    assert_eq!(fwd3, 0, "same-WAN cache hit must not self-redirect");
+}
+
+#[test]
+fn wan_egress_honors_wan_pin_and_drops_when_pinned_ifindex_zero() {
+    load_skel!("tc-wan-eg-wan-pin", skel);
+    // Competing policy rule points to flow 5 / Drop, while WAN_PIN pins to chain 12 on TARGET_IFINDEX.
+    seed_flow_rule(&skel, remote_wan_addr(), FLOW_DROP_MARK);
+    put_rt4_cache_l2_entry(
+        &skel.maps,
+        WAN_CACHE,
+        local_addr(),
+        remote_wan_addr(),
+        12345,
+        443,
+        6,
+        Route4CacheValue {
+            ifindex: TARGET_IFINDEX,
+            link_chain_id: 12,
+            ..Default::default()
+        },
+    );
+
+    let pkt = simple_ipv4_tcp(local_addr(), remote_wan_addr());
+    let (ret, _out, _mark, fwd, chain) = run_wan_egress(&skel, &pkt, &mut egress_ctx());
+    assert_eq!(ret, RET_REDIRECT, "WAN_PIN must steer egress before flow_verdict");
+    assert_eq!(fwd, 1);
+    assert_eq!(chain, 12);
+
+    // Unresolved WAN_PIN (`ifindex == 0`) must drop instead of falling back to another WAN.
+    put_rt4_cache_l2_entry(
+        &skel.maps,
+        WAN_CACHE,
+        local_addr(),
+        remote_wan_addr(),
+        12345,
+        443,
+        6,
+        Route4CacheValue {
+            ifindex: 0,
+            link_chain_id: 12,
+            ..Default::default()
+        },
+    );
+    let (ret_drop, _, _, _, _) = run_wan_egress(&skel, &pkt, &mut egress_ctx());
+    assert_eq!(ret_drop, RET_SHOT, "WAN_PIN with ifindex==0 must drop");
 }

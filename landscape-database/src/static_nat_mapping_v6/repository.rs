@@ -3,21 +3,22 @@ use std::{
     net::Ipv6Addr,
 };
 
-use landscape_common::config_service::enrolled_device::EnrolledDevice;
-use landscape_common::config_service::static_nat::config6::{
-    RuntimeStaticNatMappingV6Config, StaticNatMappingV6Config, StaticNatV6Target,
-};
-use landscape_common::config_service::static_nat::error::StaticNatError;
 use landscape_common::database::error::DbError;
 use landscape_common::database::store::ConfigStore;
-use sea_orm::DatabaseConnection;
+use landscape_common::domain::device::EnrolledDevice;
+use landscape_common::domain::static_nat::config6::{
+    RuntimeStaticNatMappingV6Config, StaticNatMappingV6Config, StaticNatV6Target,
+};
+use landscape_common::domain::static_nat::error::StaticNatConfigError;
+use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction};
 
 use super::entity::{
     StaticNatMappingV6ConfigActiveModel, StaticNatMappingV6ConfigEntity,
     StaticNatMappingV6ConfigModel,
 };
 use crate::DBId;
-use crate::enrolled_device::repository::EnrolledDeviceRepository;
+use crate::enrolled_device::repository::find_devices_by_ids;
+use crate::validator::{RepoValidator, reject};
 
 #[derive(Clone)]
 pub struct StaticNatMappingV6Repository {
@@ -44,44 +45,39 @@ impl StaticNatMappingV6Repository {
             })
             .collect())
     }
+}
 
-    async fn load_devices_for_configs(
-        &self,
-        configs: &[StaticNatMappingV6Config],
-    ) -> Result<HashMap<DBId, EnrolledDevice>, DbError> {
-        let mut device_ids = HashSet::new();
-        for config in configs {
-            if let Some(StaticNatV6Target::Device { device_ids: ids }) = config.lan_target.as_ref()
-            {
-                device_ids.extend(ids);
+async fn load_devices_for_configs<C: ConnectionTrait>(
+    db: &C,
+    configs: &[StaticNatMappingV6Config],
+) -> Result<HashMap<DBId, EnrolledDevice>, DbError> {
+    let mut device_ids = HashSet::new();
+    for config in configs {
+        if let Some(StaticNatV6Target::Device { device_ids: ids }) = config.lan_target.as_ref() {
+            device_ids.extend(ids);
+        }
+    }
+    find_devices_by_ids(db, device_ids).await
+}
+
+async fn validate_runtime_target_v6<C: ConnectionTrait>(
+    db: &C,
+    config: &StaticNatMappingV6Config,
+) -> Result<(), DbError> {
+    let devices = load_devices_for_configs(db, std::slice::from_ref(config)).await?;
+
+    if let Some(StaticNatV6Target::Device { device_ids }) = config.lan_target.as_ref()
+        && config.enable
+        && !config.l4_protocols.is_empty()
+    {
+        for device_id in device_ids {
+            if !device_id.is_nil() && !devices.contains_key(device_id) {
+                return Err(reject(StaticNatConfigError::DeviceNotFound(*device_id)));
             }
         }
-
-        let devices = EnrolledDeviceRepository::new(self.db.clone())
-            .find_ids(device_ids.into_iter().collect())
-            .await?;
-        Ok(devices.into_iter().map(|device| (device.id, device)).collect())
     }
 
-    pub async fn validate_runtime_target_v6(
-        &self,
-        config: &StaticNatMappingV6Config,
-    ) -> Result<(), StaticNatError> {
-        let devices = self.load_devices_for_configs(std::slice::from_ref(config)).await?;
-
-        if let Some(StaticNatV6Target::Device { device_ids }) = config.lan_target.as_ref()
-            && config.enable
-            && !config.l4_protocols.is_empty()
-        {
-            for device_id in device_ids {
-                if !device_id.is_nil() && !devices.contains_key(device_id) {
-                    return Err(StaticNatError::DeviceNotFound(*device_id));
-                }
-            }
-        }
-
-        Ok(())
-    }
+    Ok(())
 }
 
 fn resolve_static_nat_mapping_v6_configs(
@@ -174,36 +170,34 @@ crate::impl_repository!(
 );
 
 #[async_trait::async_trait]
-impl landscape_common::database::validator::StoreValidator<StaticNatMappingV6Config>
-    for StaticNatMappingV6Repository
-{
+impl RepoValidator<StaticNatMappingV6Config> for StaticNatMappingV6Repository {
     async fn check_zone(
         &self,
+        _txn: &DatabaseTransaction,
         _config: &StaticNatMappingV6Config,
-    ) -> Result<(), landscape_common::service::ServiceConfigError> {
+    ) -> Result<(), DbError> {
         Ok(())
     }
 
     async fn validate_cross(
         &self,
+        txn: &DatabaseTransaction,
         config: &mut StaticNatMappingV6Config,
-    ) -> Result<(), landscape_common::service::ServiceConfigError> {
+    ) -> Result<(), DbError> {
         crate::wan_link::repository::resolve_wan_link_binding(
-            self.db.clone(),
+            txn,
             &mut config.wan_link_id,
             &mut config.wan_iface_name,
         )
         .await?;
-        self.validate_runtime_target_v6(config).await.map_err(|e| {
-            landscape_common::service::ServiceConfigError::InvalidConfig { reason: e.to_string() }
-        })
+        validate_runtime_target_v6(txn, config).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use landscape_common::config_service::static_nat::config6::StaticNatV6PortConfig;
+    use landscape_common::domain::static_nat::config6::StaticNatV6PortConfig;
     use sea_orm::prelude::Uuid;
 
     fn config(target: StaticNatV6Target) -> StaticNatMappingV6Config {

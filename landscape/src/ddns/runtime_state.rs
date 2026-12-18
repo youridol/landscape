@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use landscape_common::cert::order::DnsProviderConfig;
-use landscape_common::ddns::{
+use landscape_common::domain::cert::order::DnsProviderConfig;
+use landscape_common::domain::ddns::{
     DdnsFamilyRuntime, DdnsJob, DdnsJobRuntime, DdnsJobStatus, DdnsRecordRuntime,
     DdnsRuntimeReason, DdnsSource, IpFamily, fqdn_for_zone_record,
 };
-use landscape_common::dns::provider_profile::DnsProviderProfile;
-use landscape_common::sys_service::route_service::RouteOwner;
+use landscape_common::domain::dns::provider_profile::DnsProviderProfile;
+use landscape_common::route::RouteOwner;
 use uuid::Uuid;
 
 use super::{DDNS_RETRY_INTERVAL_SECS, DDNS_SYNC_INTERVAL_SECS, DEFAULT_DDNS_RECORD_TTL};
@@ -387,7 +387,7 @@ pub(super) fn runtime_message_for_reason(reason: DdnsRuntimeReason) -> &'static 
 }
 
 fn relative_record_name_for_ddns(zone_name: &str, record_name: &str) -> Result<String, String> {
-    let fqdn = fqdn_for_zone_record(zone_name, record_name)?;
+    let fqdn = fqdn_for_zone_record(zone_name, record_name).map_err(|e| e.to_string())?;
     if fqdn == zone_name {
         Ok("@".to_string())
     } else {

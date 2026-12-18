@@ -7,14 +7,13 @@ use std::{
 
 use landscape_common::LANDSCAPE_DEFAULE_DHCP_V6_CLIENT_PORT;
 use landscape_common::concurrency::{spawn_task, task_label};
-use landscape_common::config_service::static_nat::config6::{
+use landscape_common::database::controller::ConfigStoreController;
+use landscape_common::database::store::{Change, ConfigStore};
+use landscape_common::domain::static_nat::config6::{
     StaticNatMappingV6Config, StaticNatV6PortConfig, StaticNatV6Target,
 };
-use landscape_common::config_service::static_nat::error::StaticNatError;
-use landscape_common::database::store::{Change, ConfigStore};
-use landscape_common::service::controller::ConfigStoreController;
+use landscape_common::domain::wan::nat::dataplane::NatDataplane;
 use landscape_common::utils::time::get_f64_timestamp;
-use landscape_common::wan_service::nat::dataplane::NatDataplane;
 use landscape_core::lan_device::LanDeviceDirectory;
 use landscape_database::provider::LandscapeDBServiceProvider;
 use landscape_database::static_nat_mapping_v6::repository::StaticNatMappingV6Repository;
@@ -102,15 +101,6 @@ impl StaticNat6MappingService {
         }
     }
 
-    // --- V6 CRUD ---
-
-    pub async fn validate_runtime_target(
-        &self,
-        config: &StaticNatMappingV6Config,
-    ) -> Result<(), StaticNatError> {
-        self.store.validate_runtime_target_v6(config).await
-    }
-
     // --- Runtime ---
 
     pub fn request_refresh(&self) {
@@ -153,6 +143,10 @@ impl ConfigStoreController for StaticNat6MappingService {
 
     fn get_store(&self) -> &Self::Store {
         &self.store
+    }
+
+    fn not_found(id: Self::Id) -> landscape_common::database::ServiceConfigError {
+        landscape_common::domain::static_nat::error::StaticNatConfigError::NotFound(id).into()
     }
 
     async fn notify_changed(&self, _changes: Vec<Change<Self::Config>>) {

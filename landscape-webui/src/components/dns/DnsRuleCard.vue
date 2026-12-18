@@ -1,14 +1,26 @@
 <script setup lang="ts">
+import type { DNSRuleConfig } from "@landscape-router/types/api/schemas";
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import RoutingRuleCard from "@/components/flow/RoutingRuleCard.vue";
-import { DnsServices } from "@vicons/carbon";
+import { UpstreamIcon } from "@/icons";
 import DnsRuleEditModal from "@/components/dns/DnsRuleEditModal.vue";
 import { delDnsRules } from "@landscape-router/types/api/dns-rules/dns-rules";
 import FlowMarkExhibit from "@/components/flow/FlowMarkExhibit.vue";
-import type { DnsRuleConfigWithWan } from "@/lib/dns";
+import { isCatchAllDnsRule } from "@/lib/dns/rules";
 
-const { rule } = defineProps<{ rule: DnsRuleConfigWithWan }>();
+const props = withDefaults(
+  defineProps<{
+    rule: DNSRuleConfig;
+    flowRules?: DNSRuleConfig[];
+    isLastEnabledCatchAll?: boolean;
+    isShadowed?: boolean;
+  }>(),
+  {
+    isLastEnabledCatchAll: false,
+    isShadowed: false,
+  },
+);
 const { t } = useI18n();
 const emit = defineEmits<{ refresh: [] }>();
 const showEditor = ref(false);
@@ -18,11 +30,17 @@ const filterDisplay = {
   only_ipv6: { label: "dns.rule_edit.filter_ipv6", tone: "success" },
 } as const;
 
-const filter = computed(() => filterDisplay[rule.filter ?? "unfilter"]);
+const filter = computed(() => filterDisplay[props.rule.filter ?? "unfilter"]);
+const isCatchAll = computed(() => isCatchAllDnsRule(props.rule));
+const deleteConfirmText = computed(() =>
+  props.isLastEnabledCatchAll
+    ? t("dns.rule_card.confirm_delete_last_catch_all")
+    : undefined,
+);
 
 async function deleteRule() {
-  if (rule.id) {
-    await delDnsRules(rule.id);
+  if (props.rule.id) {
+    await delDnsRules(props.rule.id);
     emit("refresh");
   }
 }
@@ -35,21 +53,15 @@ async function deleteRule() {
     :priority="rule.index"
     :sources="rule.source"
     :delete-rule="deleteRule"
+    :delete-confirm="deleteConfirmText"
+    :delete-confirm-danger="isLastEnabledCatchAll"
     @edit="showEditor = true"
   >
     <template #summary>
       <div class="upstream">
-        <n-icon aria-hidden="true"><DnsServices /></n-icon>
+        <n-icon aria-hidden="true"><UpstreamIcon /></n-icon>
         <span>{{ t("dns.rule_card.upstream_config") }}</span>
-        <strong v-if="!rule.wan_upstreams?.length">
-          <UpstreamExhibit :rule_id="rule.upstream_id" />
-        </strong>
-        <WanUpstreamMapping
-          v-else
-          :model-value="rule.wan_upstreams"
-          class="wan-summary"
-          readonly
-        />
+        <strong><UpstreamExhibit :rule_id="rule.upstream_id" /></strong>
       </div>
     </template>
 
@@ -57,6 +69,14 @@ async function deleteRule() {
       <div>
         <dt>{{ t("flow.rule_card.traffic_routing") }}</dt>
         <dd><FlowMarkExhibit :mark="rule.mark" :flow_id="rule.flow_id" /></dd>
+      </div>
+      <div v-if="rule.qos">
+        <dt>{{ t("dns.rule_edit.qos") }}</dt>
+        <dd>
+          <n-tag size="small" :bordered="false" type="info">
+            {{ t(`flow.qos.${rule.qos}`) }}
+          </n-tag>
+        </dd>
       </div>
       <div>
         <dt>{{ t("dns.rule_card.answer_filter") }}</dt>
@@ -72,21 +92,37 @@ async function deleteRule() {
       <RuleSourceExhibit :source="source" show-geo-details />
     </template>
     <template #empty>
-      <n-text>{{ t("dns.rule_card.no_match_rules") }}</n-text>
+      <div class="catch-all-empty">
+        <n-tag
+          v-if="isCatchAll"
+          size="small"
+          :bordered="false"
+          :type="rule.enable ? 'info' : 'default'"
+        >
+          {{ t("dns.rule_card.catch_all_badge") }}
+        </n-tag>
+        <n-text>{{ t("dns.rule_card.no_match_rules") }}</n-text>
+      </div>
+    </template>
+    <template v-if="isShadowed" #footer>
+      <div class="shadowed-hint">
+        <n-alert type="warning" :bordered="false">
+          {{ t("dns.rule_card.shadowed_warning") }}
+        </n-alert>
+      </div>
     </template>
   </RoutingRuleCard>
   <DnsRuleEditModal
     v-model:show="showEditor"
     :flow_id="rule.flow_id"
     :rule_id="rule.id"
+    :flow-rules="flowRules"
     @refresh="emit('refresh')"
   />
 </template>
 
 <style scoped>
 .upstream {
-  display: flex;
-  align-items: center;
   min-width: 0;
   color: var(--muted);
   font-size: 12px;
@@ -99,11 +135,6 @@ async function deleteRule() {
 .upstream strong {
   margin-inline-start: 4px;
   font-weight: 500;
-}
-.upstream .wan-summary {
-  flex: 1;
-  min-width: 0;
-  margin-inline-start: 4px;
 }
 .rule-facts {
   display: grid;
@@ -131,5 +162,14 @@ async function deleteRule() {
   max-width: 100%;
   line-height: 1.35;
   white-space: normal;
+}
+.catch-all-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.shadowed-hint {
+  margin: 0 12px 12px;
 }
 </style>

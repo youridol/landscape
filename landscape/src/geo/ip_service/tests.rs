@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use landscape_common::flow::{ip_mark::IpConfig, mark::FlowMark, runtime::IpMarkInfo};
+use landscape_common::domain::flow::{ip_mark::IpConfig, mark::FlowMark, runtime::IpMarkInfo};
 
 use super::finalize_runtime_rules;
 use super::snapshot_pipeline::stream_snapshot_cache_events;
@@ -53,16 +53,19 @@ fn runtime_dedup_keeps_lowest_priority_number() {
             mark: FlowMark::default(),
             cidr: cidr.clone(),
             priority: 20,
+            qos: 0,
         },
         IpMarkInfo {
             mark: FlowMark::default(),
             cidr: cidr.clone(),
             priority: 5,
+            qos: 0,
         },
         IpMarkInfo {
             mark: FlowMark::default(),
             cidr: IpConfig { ip: "2001:db8::".parse().unwrap(), prefix: 32 },
             priority: 10,
+            qos: 0,
         },
     ];
 

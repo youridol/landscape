@@ -1,100 +1,12 @@
 use std::collections::HashMap;
-use std::fmt::Debug;
 use std::time::Duration;
 
-use crate::config::FlowId;
+use crate::database::controller::ConfigStoreController;
 use crate::database::error::DbError;
 use crate::database::repository::LandscapeDBStore;
-use crate::database::store::{Change, ConfigFlowStore, ConfigStore};
-
-use super::{
-    ServiceStatus,
-    manager::{ServiceKeyProvider, ServiceManager, ServiceStarterTrait},
-};
-
-/// Controller over [`ConfigStore`]: shared write orchestration (transactional,
-/// atomic optimistic lock, typed `DbError`) plus a minimal per-domain
-/// notification slot.
-///
-/// # Write semantics
-///
-/// Every write in this trait **notifies**: `checked_set`/`checked_set_list`/
-/// `delete` dispatch to `notify_changed`/`notify_deleted` after the write
-/// succeeds. Domains that do not care (no overridden hook, or a no-op) simply
-/// ignore the notification. Blind server-authoritative writes (seeding, state
-/// machines, link-event sync) are deliberately NOT part of this trait: they go
-/// straight to the underlying [`ConfigStore`] primitives
-/// (`upsert`/`upsert_many`/`delete_and_get`) which never notify.
-///
-/// # Change delivery
-///
-/// `notify_changed` receives the full before/after (`Change { old, new }`) per
-/// item, so a domain can scope its reaction precisely (e.g. DNS redirects
-/// refreshing only `old.apply_flows ∪ new.apply_flows`). Reads (`list`/`find_by_id`) live on
-/// this trait as well and return `Result` so DB errors propagate to the caller
-/// instead of being swallowed; flow-scoped reads are provided by the
-/// [`ConfigStoreFlowController`] subtrait.
-#[async_trait::async_trait]
-pub trait ConfigStoreController: Send + Sync {
-    type Id: Clone + Send + Sync + Debug;
-    type Config: Send + Sync + Clone + Debug;
-    type Store: ConfigStore<Data = Self::Config, Id = Self::Id> + Send + Sync;
-
-    fn get_store(&self) -> &Self::Store;
-
-    /// Domain notification slot: translate the changes into the domain's own
-    /// events (or run any rebuild). Single writes arrive as `vec![change]`;
-    /// domains distinguishing single vs batch branch on `changes.len()`.
-    async fn notify_changed(&self, _changes: Vec<Change<Self::Config>>) {}
-
-    /// Domain notification slot for deletes; `old` is the deleted value.
-    async fn notify_deleted(&self, _old: Self::Config) {}
-
-    /// Optimistic-lock write, then notify. Returns the saved config with the
-    /// refreshed `update_at` for the client to echo back.
-    async fn checked_set(&self, config: Self::Config) -> Result<Self::Config, DbError> {
-        let change = self.get_store().checked_upsert(config).await?;
-        self.notify_changed(vec![change.clone()]).await;
-        Ok(change.new)
-    }
-
-    /// Atomic batch optimistic-lock write in one transaction, then notify.
-    async fn checked_set_list(&self, configs: Vec<Self::Config>) -> Result<(), DbError> {
-        let changes = self.get_store().checked_upsert_many(configs).await?;
-        self.notify_changed(changes).await;
-        Ok(())
-    }
-
-    /// Read and delete atomically, then notify; `Ok(None)` if the id was missing.
-    async fn delete(&self, id: Self::Id) -> Result<Option<Self::Config>, DbError> {
-        let old = self.get_store().delete_and_get(id).await?;
-        if let Some(old) = &old {
-            self.notify_deleted(old.clone()).await;
-        }
-        Ok(old)
-    }
-
-    /// Lists all configs; DB errors propagate instead of being swallowed.
-    async fn list(&self) -> Result<Vec<Self::Config>, DbError> {
-        self.get_store().list().await
-    }
-
-    /// Finds one config; `Ok(None)` if missing. DB errors propagate.
-    async fn find_by_id(&self, id: Self::Id) -> Result<Option<Self::Config>, DbError> {
-        self.get_store().find_by_id(id).await
-    }
-}
-
-/// Flow-scoped reads for configs that belong to a [`FlowId`].
-#[async_trait::async_trait]
-pub trait ConfigStoreFlowController: ConfigStoreController
-where
-    Self::Store: ConfigFlowStore,
-{
-    async fn list_flow_configs(&self, id: FlowId) -> Result<Vec<Self::Config>, DbError> {
-        self.get_store().find_by_flow_id(id).await
-    }
-}
+use crate::database::store::ConfigStore;
+use crate::service::ServiceStatus;
+use crate::service::manager::{ServiceKeyProvider, ServiceManager, ServiceStarterTrait};
 
 /// Service-managed controller over [`ConfigStoreController`]: orchestrates a
 /// running service (through [`ServiceManager`]) around the transactional
@@ -117,12 +29,6 @@ where
 ///    replay, netlink observers). A failing start is NOT an error here —
 ///    the config stays stored and the service reports `Failed` through the
 ///    status API.
-///
-/// Validation is an existence guarantee, not an atomicity guarantee: the
-/// validation reads happen before the write transaction, so concurrent
-/// writers may both pass cross-domain checks (same window as the previous
-/// handler-level validation). Moving validation inside the write
-/// transaction is a possible hardening, at the cost of longer write locks.
 ///
 /// Every successful write notifies through the base trait's
 /// `notify_changed`/`notify_deleted` slots.
@@ -150,6 +56,15 @@ where
         Ok(saved)
     }
 
+    /// Applies post-commit runtime cleanup after the config row has already
+    /// been deleted from the store (for example inside a multi-table cascade
+    /// transaction). Stops the running service and dispatches `notify_deleted`.
+    async fn apply_deleted(&self, old: Self::Config) -> Option<ServiceStatus> {
+        let status = self.get_service().stop_service(old.service_key()).await;
+        self.notify_deleted(old).await;
+        status
+    }
+
     /// Delete from the store, stop the running service, then notify;
     /// `Ok(None)` if the id was missing (the store is left untouched).
     async fn delete_and_stop_service(
@@ -158,9 +73,7 @@ where
     ) -> Result<Option<ServiceStatus>, DbError> {
         let old = self.get_store().delete_and_get(id).await?;
         let Some(old) = old else { return Ok(None) };
-        let status = self.get_service().stop_service(old.service_key()).await;
-        self.notify_deleted(old).await;
-        Ok(status)
+        Ok(self.apply_deleted(old).await)
     }
 
     /// Status snapshot of every running service, keyed by service key.
@@ -177,6 +90,7 @@ mod service_controller_tests {
 
     use super::*;
     use crate::database::repository::LandscapeDBStore;
+    use crate::database::store::Change;
     use crate::service::ServiceHandle;
 
     #[derive(Clone, Debug, PartialEq)]

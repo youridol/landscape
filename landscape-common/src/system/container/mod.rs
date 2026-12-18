@@ -1,0 +1,212 @@
+//! Shared, serializable types for the native container subsystem.
+//!
+//! This module describes the persisted container/network configuration.
+//! Keeping these types here lets the HTTP layer, config store and database
+//! consume them without pulling in runtime dependencies.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+pub mod error;
+pub mod image;
+pub mod network;
+pub mod store;
+
+pub use error::ContainerApiError;
+pub use image::{
+    ContainerImageEvent, ContainerImagePullReq, ContainerImageSummary, ContainerImageTask,
+    ContainerImageTaskItem,
+};
+pub use network::{ContainerNetworkConfig, ContainerNetworkMode};
+pub use store::{Container, ContainerNetwork};
+
+/// Directory (under the Landscape home path) holding the native container
+/// image store (`images/`, `layers/`, `refs/`, `tmp/`).
+pub const LANDSCAPE_CONTAINER_DIR_NAME: &str = "container";
+
+/// Restart behaviour of a managed container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum RestartPolicy {
+    #[default]
+    No,
+    Always,
+    OnFailure,
+}
+
+/// A bind mount injected into the container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct MountSpec {
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub readonly: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Default per-container PIDs limit to guard routers against fork bombs.
+pub const DEFAULT_PIDS_LIMIT: i64 = 512;
+
+fn default_pids_limit() -> Option<i64> {
+    Some(DEFAULT_PIDS_LIMIT)
+}
+
+/// Per-container cgroup v2 resource limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ContainerResources {
+    /// Hard memory limit in bytes (`memory.max`). `None` leaves memory uncapped.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub memory_limit_bytes: Option<u64>,
+
+    /// Total memory + swap limit in bytes. Must be `>= memory_limit_bytes` when both are set.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub memory_swap_bytes: Option<u64>,
+
+    /// CPU quota in millicores (1000 = 1 full CPU core, mapped to `cpu.max`).
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub cpu_quota_millicores: Option<u32>,
+
+    /// Maximum number of processes/threads (`pids.max`). Defaults to 512.
+    #[serde(default = "default_pids_limit")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub pids_limit: Option<i64>,
+}
+
+impl Default for ContainerResources {
+    fn default() -> Self {
+        Self {
+            memory_limit_bytes: None,
+            memory_swap_bytes: None,
+            cpu_quota_millicores: None,
+            pids_limit: default_pids_limit(),
+        }
+    }
+}
+
+/// Per-container security policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ContainerSecurity {
+    /// Explicit user to run as: a host user name, `uid`, or `uid:gid`.
+    ///
+    /// When unset, the image's non-root `User` is honoured, otherwise the
+    /// dedicated `landscape-app` account is used (falling back to the numeric
+    /// `65532:65532` if the installer has not created the account yet).
+    #[serde(default)]
+    pub run_as: Option<String>,
+
+    /// Allow running as uid 0. Defaults to false (use `landscape-app`).
+    #[serde(default)]
+    pub run_as_root: bool,
+
+    /// Mount the container root filesystem read-only.
+    #[serde(default)]
+    pub readonly_rootfs: bool,
+
+    /// Prevent privilege escalation through setuid/setgid binaries.
+    #[serde(default = "default_true")]
+    pub no_new_privileges: bool,
+
+    /// Extra capabilities added on top of the profile base set.
+    #[serde(default)]
+    pub cap_add: Vec<String>,
+
+    /// Capabilities removed from the profile base set.
+    #[serde(default)]
+    pub cap_drop: Vec<String>,
+}
+
+impl Default for ContainerSecurity {
+    fn default() -> Self {
+        Self {
+            run_as: None,
+            run_as_root: false,
+            readonly_rootfs: false,
+            no_new_privileges: true,
+            cap_add: Vec::new(),
+            cap_drop: Vec::new(),
+        }
+    }
+}
+
+/// User-facing declaration of a container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ContainerConfig {
+    pub name: String,
+    /// OCI image reference, e.g. `docker.io/library/busybox:latest`.
+    pub image: String,
+    #[serde(default)]
+    pub entrypoint: Option<Vec<String>>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub mounts: Vec<MountSpec>,
+    #[serde(default)]
+    pub labels: HashMap<String, String>,
+    #[serde(default)]
+    pub restart: RestartPolicy,
+    #[serde(default)]
+    pub security: ContainerSecurity,
+    #[serde(default)]
+    pub resources: ContainerResources,
+    /// Max bytes per rotated log file (up to 3 files kept on disk). `None` uses
+    /// the 5 MiB default; `Some(0)` disables capture (redirect stdout/stderr to
+    /// `/dev/null`).
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub log_max_bytes: Option<u64>,
+}
+
+/// Live lifecycle status of a managed native container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum ContainerRunStatus {
+    #[default]
+    Stopped,
+    Creating,
+    Created,
+    Running,
+    Paused,
+}
+
+/// Runtime state snapshot returned alongside persisted container configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ContainerRuntimeState {
+    pub status: ContainerRunStatus,
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub pid: Option<i32>,
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub created: Option<String>,
+}
+
+/// Combined persisted configuration + live runtime state of a managed container.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ContainerDetail {
+    pub container: Container,
+    pub runtime: ContainerRuntimeState,
+}
+
+/// Captured container stdout/stderr log payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ContainerLogsResp {
+    pub logs: String,
+}

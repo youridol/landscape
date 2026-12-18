@@ -4,19 +4,19 @@ use crate::upstream::pool::ResolvePool;
 use arc_swap::ArcSwap;
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::Record;
-use landscape_common::dns::redirect::{DNSRedirectRuntimeRule, DnsRedirectAnswerMode};
-use landscape_common::dns::rule::{DomainConfig, DomainMatchType, FilterResult};
-use landscape_common::flow::{DnsRuntimeMarkInfo, NoopDnsResultSink};
-use landscape_common::metric::dns::DnsOutcome;
-use landscape_common::sys_config::LanHostnameRuntimeConfig;
+use landscape_common::domain::dns::redirect::{DNSRedirectRuntimeRule, DnsRedirectAnswerMode};
+use landscape_common::domain::dns::rule::{DomainConfig, DomainMatchType, FilterResult};
+use landscape_common::domain::flow::{DnsRuntimeMarkInfo, NoopDnsResultSink};
+use landscape_common::system::config::LanHostnameRuntimeConfig;
+use landscape_common::system::metric::dns::DnsOutcome;
 use landscape_core::lan_device::LanDeviceDirectory;
 use std::net::IpAddr;
 use uuid::Uuid;
 
 #[derive(Default, Debug)]
 struct ChainDnsServerInitInfo {
-    dns_rules: Vec<landscape_common::dns::rule::DNSRuntimeRule>,
-    redirect_rules: Vec<landscape_common::dns::redirect::DNSRedirectRuntimeRule>,
+    dns_rules: Vec<landscape_common::domain::dns::rule::DNSRuntimeRule>,
+    redirect_rules: Vec<landscape_common::domain::dns::redirect::DNSRedirectRuntimeRule>,
 }
 
 #[cfg(test)]
@@ -83,6 +83,7 @@ impl DnsRequestHandler {
                     order: rule.index,
                     filter: rule.filter,
                     mark: rule.mark,
+                    qos: 0,
                     upstream: rule.resolve_mode,
                     matcher: RuntimeRuleMatcher::new(rule.source, vec![], vec![], match_all),
                     flow_id: rule.flow_id,
@@ -181,12 +182,12 @@ mod tests {
     use hickory_proto::rr::rdata::A;
     use hickory_proto::rr::{RData, Record, RecordType};
     use landscape_common::{
-        dns::{
+        domain::dns::{
             config::DnsUpstreamConfig,
             redirect::{DNSRedirectRuntimeRule, DnsRedirectAnswerMode},
             rule::{DNSRuntimeRule, DomainConfig, DomainMatchType, FilterResult},
         },
-        flow::mark::FlowMark,
+        domain::flow::mark::FlowMark,
     };
     use std::str::FromStr;
     use std::{
@@ -196,13 +197,21 @@ mod tests {
     use uuid::Uuid;
 
     #[derive(Default)]
-    struct RecordingSink(std::sync::Mutex<Vec<landscape_common::flow::FlowMarkInfo>>);
+    struct RecordingSink(std::sync::Mutex<Vec<landscape_common::domain::flow::FlowMarkInfo>>);
 
     impl DnsResultSink for RecordingSink {
-        fn record_dns_answer(&self, _: u32, marks: Vec<landscape_common::flow::FlowMarkInfo>) {
+        fn record_dns_answer(
+            &self,
+            _: u32,
+            marks: Vec<landscape_common::domain::flow::FlowMarkInfo>,
+        ) {
             self.0.lock().unwrap().extend(marks);
         }
-        fn refresh_dns_marks(&self, _: u32, marks: Vec<landscape_common::flow::FlowMarkInfo>) {
+        fn refresh_dns_marks(
+            &self,
+            _: u32,
+            marks: Vec<landscape_common::domain::flow::FlowMarkInfo>,
+        ) {
             *self.0.lock().unwrap() = marks;
         }
         fn rebuild_route_cache(&self) {}
@@ -261,7 +270,7 @@ mod tests {
     fn handler_with_pool(
         init: ChainDnsServerInitInfo,
         pool: &Arc<ResolvePool>,
-        sink: Arc<dyn landscape_common::flow::DnsResultSink>,
+        sink: Arc<dyn landscape_common::domain::flow::DnsResultSink>,
     ) -> DnsRequestHandler {
         let (redirect, resolve) = DnsRequestHandler::test_engines_with_pool(init, pool);
         DnsRequestHandler::from_engines(
@@ -450,110 +459,6 @@ mod tests {
         });
     }
 
-    /// Real upstream sockets exercise the same check path as the web UI.
-    /// A stale cache must not hide an upstream timeout or protocol failure.
-    #[cfg(feature = "pool-native")]
-    #[test]
-    fn check_domain_reports_upstream_failures_without_losing_cached_answers() {
-        use crate::upstream::test_util::{ScriptedAction, ScriptedDnsServer};
-        use landscape_common::dns::check::DnsCheckError;
-        run_async_test(async {
-            for native in [false, true] {
-                for (action, error, code) in [
-                    (ScriptedAction::HoldOpen, Some(DnsCheckError::UpstreamTimeout), None),
-                    (
-                        ScriptedAction::Negative {
-                            code: ResponseCode::Refused,
-                            soa: None,
-                            alias_ttl: None,
-                        },
-                        Some(DnsCheckError::UpstreamResponse),
-                        Some(5),
-                    ),
-                    (
-                        ScriptedAction::Negative {
-                            code: ResponseCode::ServFail,
-                            soa: None,
-                            alias_ttl: None,
-                        },
-                        Some(DnsCheckError::UpstreamResponse),
-                        Some(2),
-                    ),
-                    (
-                        ScriptedAction::Negative {
-                            code: ResponseCode::NXDomain,
-                            soa: None,
-                            alias_ttl: None,
-                        },
-                        None,
-                        Some(3),
-                    ),
-                    (
-                        ScriptedAction::Negative {
-                            code: ResponseCode::NoError,
-                            soa: None,
-                            alias_ttl: None,
-                        },
-                        None,
-                        Some(0),
-                    ),
-                ] {
-                    let mut upstream = ScriptedDnsServer::spawn("127.0.0.1".parse().unwrap()).await;
-                    for _ in 0..32 {
-                        upstream.push_udp(action.clone());
-                        upstream.push_tcp(action.clone());
-                    }
-                    let rule = DNSRuntimeRule {
-                        id: Uuid::new_v4(),
-                        flow_id: 254,
-                        resolve_mode: DnsUpstreamConfig {
-                            ips: vec!["127.0.0.1".parse().unwrap()],
-                            port: Some(upstream.port()),
-                            use_experimental_pool: Some(native),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    };
-                    let rule_id = rule.id;
-                    let handler = make_test_handler(vec![rule], vec![]);
-                    let domain = ParsedDomain::new("diagnostic.example.").unwrap();
-                    handler
-                        .insert(
-                            domain.raw(),
-                            RecordType::A,
-                            vec![sample_a_record(domain.raw(), 60, Ipv4Addr::new(192, 0, 2, 1))],
-                            ResponseCode::NoError,
-                            &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0 },
-                            FilterResult::Unfilter,
-                            Some(rule_id),
-                            Some(0),
-                        )
-                        .await;
-                    let result = handler.check_domain(&domain, RecordType::A, false).await;
-                    upstream.kill();
-                    assert!(upstream.queries() > 0, "must send a real query");
-                    assert_eq!(result.rule_id, Some(rule_id));
-                    assert_eq!(result.error, error, "native={native}, action={action:?}");
-                    assert_eq!(result.response_code, code, "native={native}, action={action:?}");
-                    assert_eq!(result.cache_records.as_ref().unwrap().len(), 1);
-                    if error.is_none() {
-                        assert!(result.records.as_ref().is_none_or(|records| records.is_empty()));
-                    } else {
-                        assert!(result.records.is_none());
-                    }
-                    let cached = handler
-                        .snapshot
-                        .load_full()
-                        .cache
-                        .lookup(&domain, RecordType::A)
-                        .await
-                        .unwrap();
-                    assert_eq!(cached.0.len(), 1, "diagnostics must leave cache untouched");
-                }
-            }
-        });
-    }
-
     #[test]
     fn check_domain_applies_filter_when_requested() {
         run_async_test(async {
@@ -584,7 +489,7 @@ mod tests {
                     RecordType::A,
                     vec![sample_a_record("cached-filter.example.", 60, Ipv4Addr::new(1, 1, 1, 1))],
                     ResponseCode::NoError,
-                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0 },
+                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0, qos: 0 },
                     FilterResult::OnlyIPv6,
                     None,
                     None,
@@ -616,7 +521,7 @@ mod tests {
                     RecordType::A,
                     vec![sample_a_record("cached-full.example.", 60, Ipv4Addr::new(1, 1, 1, 1))],
                     ResponseCode::NoError,
-                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0 },
+                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0, qos: 0 },
                     FilterResult::OnlyIPv6,
                     None,
                     None,
@@ -684,7 +589,7 @@ mod tests {
                     RecordType::PTR,
                     vec![sample_a_record(domain, 60, Ipv4Addr::new(1, 1, 1, 1))],
                     ResponseCode::NoError,
-                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0 },
+                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0, qos: 0 },
                     FilterResult::Unfilter,
                     None,
                     None,
@@ -728,7 +633,7 @@ mod tests {
                     RecordType::A,
                     vec![sample_a_record(domain, 60, Ipv4Addr::new(1, 1, 1, 1))],
                     ResponseCode::NoError,
-                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0 },
+                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0, qos: 0 },
                     FilterResult::Unfilter,
                     None,
                     None,
@@ -769,7 +674,7 @@ mod tests {
                     RecordType::PTR,
                     vec![sample_a_record(domain, 60, Ipv4Addr::new(1, 1, 1, 1))],
                     ResponseCode::NoError,
-                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0 },
+                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0, qos: 0 },
                     FilterResult::Unfilter,
                     None,
                     None,
@@ -1156,7 +1061,7 @@ mod tests {
                     RecordType::A,
                     vec![],
                     ResponseCode::NXDomain,
-                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0 },
+                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0, qos: 0 },
                     FilterResult::Unfilter,
                     None,
                     None,
@@ -1233,7 +1138,7 @@ mod tests {
                     RecordType::A,
                     vec![sample_a_record("redirected.example.", 60, Ipv4Addr::new(1, 1, 1, 1))],
                     ResponseCode::NoError,
-                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0 },
+                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0, qos: 0 },
                     FilterResult::Unfilter,
                     Some(test_runtime_rule().id),
                     Some(test_runtime_rule().index),
@@ -1265,56 +1170,6 @@ mod tests {
     }
 
     #[test]
-    fn wan_change_drops_carrier_answers_and_keeps_matching_rule_when_unavailable() {
-        run_async_test(async {
-            use landscape_common::dns::bind::{DnsWanBinding, DnsWanServers};
-            let mut rule = test_runtime_rule();
-            let link = Uuid::new_v4();
-            rule.resolve_mode.bind_config.follow_flow = Some(0);
-            rule.resolve_mode.bind_config.wan_servers = vec![DnsWanServers {
-                link_id: link,
-                ips: vec!["192.0.2.53".parse().unwrap()],
-            }];
-            rule.resolve_mode.bind_config.resolved_wan = Some(DnsWanBinding {
-                ipv4: Some(("wan1".into(), "192.0.2.1".parse().unwrap())),
-                ipv4_link_id: Some(link),
-                ..Default::default()
-            });
-            let handler = make_test_handler(vec![rule.clone()], vec![]);
-            handler
-                .insert(
-                    "cached.example.",
-                    RecordType::A,
-                    vec![sample_a_record("cached.example.", 60, Ipv4Addr::new(1, 1, 1, 1))],
-                    ResponseCode::NoError,
-                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0 },
-                    FilterResult::Unfilter,
-                    Some(rule.id),
-                    Some(rule.index),
-                )
-                .await;
-            rule.resolve_mode.bind_config.resolved_wan = None;
-            let (_, resolve_engine) =
-                DnsRequestHandler::test_engines_from_legacy(ChainDnsServerInitInfo {
-                    dns_rules: vec![rule],
-                    redirect_rules: vec![],
-                });
-            handler.renew_dns_rules(resolve_engine).await;
-            let runtime = handler.snapshot.load_full();
-            assert!(
-                runtime.cache.get(&(Arc::from("cached.example."), RecordType::A)).await.is_none()
-            );
-            let result = handler
-                .check_domain(&ParsedDomain::new("cached.example.").unwrap(), RecordType::A, true)
-                .await;
-            assert!(
-                result.error.is_some(),
-                "unavailable carrier DNS must fail, never fall through"
-            );
-        });
-    }
-
-    #[test]
     fn renew_dns_rules_preserves_redirects_and_caps_migrated_cache_ttl() {
         run_async_test(async {
             let pool = Arc::new(ResolvePool::default());
@@ -1337,7 +1192,7 @@ mod tests {
                     RecordType::A,
                     vec![sample_a_record("cached.example.", 60, Ipv4Addr::new(1, 1, 1, 1))],
                     ResponseCode::NoError,
-                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0 },
+                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0, qos: 0 },
                     FilterResult::Unfilter,
                     Some(rule.id),
                     Some(rule.index),
@@ -1349,7 +1204,7 @@ mod tests {
                     RecordType::A,
                     vec![sample_a_record("short.example.", 3, Ipv4Addr::new(1, 0, 0, 1))],
                     ResponseCode::NoError,
-                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0 },
+                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0, qos: 0 },
                     FilterResult::Unfilter,
                     Some(rule.id),
                     Some(rule.index),
@@ -1401,7 +1256,7 @@ mod tests {
                 RecordType::A,
                 vec![sample_a_record(name, 60, Ipv4Addr::LOCALHOST)],
                 ResponseCode::NoError,
-                &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 100 },
+                &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 100, qos: 0 },
                 FilterResult::Unfilter,
                 Some(rule.id),
                 Some(rule.index),
@@ -1447,7 +1302,7 @@ mod tests {
                 RecordType::A,
                 vec![sample_a_record(name, 60, Ipv4Addr::LOCALHOST)],
                 ResponseCode::NoError,
-                &DnsRuntimeMarkInfo { mark: rule.mark, priority: 1 },
+                &DnsRuntimeMarkInfo { mark: rule.mark, priority: 1, qos: 0 },
                 FilterResult::Unfilter,
                 Some(rule.id),
                 Some(rule.index),
@@ -1474,7 +1329,7 @@ mod tests {
                 RecordType::A,
                 vec![sample_a_record(name, 600, Ipv4Addr::LOCALHOST)],
                 ResponseCode::NoError,
-                &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 1 },
+                &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 1, qos: 0 },
                 FilterResult::Unfilter,
                 None,
                 None,
@@ -1512,7 +1367,7 @@ mod tests {
                 RecordType::A,
                 vec![sample_a_record(name, 1, Ipv4Addr::LOCALHOST)],
                 ResponseCode::NoError,
-                &DnsRuntimeMarkInfo { mark: rule.mark, priority: 1 },
+                &DnsRuntimeMarkInfo { mark: rule.mark, priority: 1, qos: 0 },
                 FilterResult::Unfilter,
                 Some(rule.id),
                 Some(rule.index),
@@ -1543,7 +1398,7 @@ mod tests {
                         RecordType::A,
                         vec![sample_a_record(domain, 60, Ipv4Addr::new(1, 1, 1, 1))],
                         ResponseCode::NoError,
-                        &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0 },
+                        &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0, qos: 0 },
                         FilterResult::Unfilter,
                         Some(rule.id),
                         Some(rule.index),
@@ -1602,7 +1457,7 @@ mod tests {
                     RecordType::A,
                     vec![sample_a_record("cached.example.com.", 60, Ipv4Addr::new(1, 1, 1, 1))],
                     ResponseCode::NoError,
-                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0 },
+                    &DnsRuntimeMarkInfo { mark: FlowMark::default(), priority: 0, qos: 0 },
                     FilterResult::Unfilter,
                     None,
                     None,

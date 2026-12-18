@@ -1,16 +1,24 @@
 <script setup lang="ts">
-import { useCapabilityStore } from "@/stores/capability";
-import { useMetricConfigStore } from "@/stores/metric_config";
+import { useCapabilityStore } from "@/stores/system/capability";
+import { useMetricConfigStore } from "@/stores/system/metric_config";
 import { useMessage } from "naive-ui";
 import type { FormInst, FormRules } from "naive-ui";
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
+import ConfigSectionErrorAlert from "@/components/config/ConfigSectionErrorAlert.vue";
 
 const metricStore = useMetricConfigStore();
 const message = useMessage();
 const { t } = useI18n();
 const formRef = ref<FormInst | null>(null);
-const { kind } = defineProps<{ kind: "connect" | "dns" }>();
+const { kind, loadError, retrying } = defineProps<{
+  kind: "connect" | "dns";
+  loadError?: unknown;
+  retrying?: boolean;
+}>();
+const emit = defineEmits<{
+  retry: [];
+}>();
 const block = computed(() => metricStore[kind]);
 const capabilities = useCapabilityStore();
 const backendOptions = computed(() => [
@@ -63,17 +71,22 @@ async function handleSaveMetric() {
     <template #header-extra>
       <n-button
         type="primary"
-        :disabled="block.hash === null"
+        :disabled="block.hash === null || block.saving || retrying"
         :loading="block.saving"
         @click="handleSaveMetric"
         >{{ t("config.save_metric") }}</n-button
       >
     </template>
+    <ConfigSectionErrorAlert
+      :error="loadError"
+      :retrying="retrying"
+      @retry="emit('retry')"
+    />
     <n-form
       ref="formRef"
       :model="block.config"
       :rules="rules"
-      :disabled="block.hash === null || block.saving"
+      :disabled="block.hash === null || block.saving || retrying"
       label-placement="left"
       label-width="120"
     >
@@ -99,7 +112,7 @@ async function handleSaveMetric() {
         <n-divider title-placement="left">
           {{ t("config.conn_retention_mins") }}
         </n-divider>
-        <n-grid x-gap="12" :cols="2">
+        <n-grid x-gap="12" cols="1 600:2">
           <n-gi>
             <n-form-item :label="t('config.connect_second_window_mins')">
               <n-input-number
@@ -177,7 +190,7 @@ async function handleSaveMetric() {
         <n-divider title-placement="left">
           {{ t("config.conn_detail_settings") }}
         </n-divider>
-        <n-grid x-gap="12" :cols="2">
+        <n-grid x-gap="12" cols="1 600:2">
           <n-gi>
             <n-form-item :label="t('config.conn_summary_retention_days')">
               <n-input-number
@@ -248,13 +261,13 @@ async function handleSaveMetric() {
             :min="1"
             :max="365"
             placeholder="7"
-            style="width: 200px"
+            style="width: min(100%, 200px)"
           />
           <template #feedback>
             {{ t("config.dns_retention_days_desc") }}
           </template>
         </n-form-item>
-        <n-grid x-gap="12" :cols="2">
+        <n-grid x-gap="12" cols="1 600:2">
           <n-gi>
             <n-form-item :label="t('config.dns_1m_retention_days')">
               <n-input-number
@@ -294,7 +307,7 @@ async function handleSaveMetric() {
       <n-divider title-placement="left">
         {{ t("config.performance_settings") }}
       </n-divider>
-      <n-grid x-gap="12" :cols="2">
+      <n-grid x-gap="12" cols="1 600:2">
         <n-gi>
           <n-form-item :label="t('config.write_flush_interval')">
             <n-input-number
@@ -336,7 +349,7 @@ async function handleSaveMetric() {
       <n-divider title-placement="left">
         {{ t("config.maintenance_settings") }}
       </n-divider>
-      <n-grid x-gap="12" :cols="2">
+      <n-grid x-gap="12" cols="1 600:2">
         <n-gi>
           <n-form-item :label="t('config.cleanup_interval')">
             <n-input-number

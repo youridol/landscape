@@ -3,46 +3,27 @@ use std::net::Ipv4Addr;
 pub use landscape_macro::LdApiError;
 
 pub mod api_response;
-pub mod args;
 pub mod behavior;
-pub mod lan_service;
+pub mod cli;
 
 pub mod concurrency;
-pub mod config;
-pub mod config_service;
-pub mod ddns;
-pub mod dev;
-pub mod dhcp;
-pub mod docker;
 pub mod ebpf;
 pub mod error;
 pub mod event;
-pub mod flow;
-pub mod geo_cli;
-pub mod sys_config;
 
 pub mod memtrack;
-pub mod metric;
-pub mod network;
-
-pub mod self_monitor;
 
 pub mod service;
 
-pub mod auth;
-pub mod cert;
-pub mod dns;
-
 pub mod database;
+pub mod domain;
 pub mod net_proto;
-pub mod pty;
 
 pub mod net;
-pub mod sys_service;
+pub mod route;
+pub mod system;
 pub mod test;
 pub mod utils;
-pub mod wan_link;
-pub mod wan_service;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -82,7 +63,7 @@ pub const LANDSCAPE_METRIC_DIR_NAME: &str = "metric";
 /// 容量控制:主库大小由 `max_page_count`(≈ 上限 − WAL 预留)硬性封顶,写入触顶时
 /// 触发 SQLITE_FULL 并走热回收;cleanup 以容量上限的 90% 为清理目标提前删除最旧
 /// 数据,收敛判定基于主库逻辑占用(`page_count - freelist_count`,见
-/// `landscape-metric::sink::persistent::sqlite::logical_main_size_bytes`)。
+/// `landscape-metric::sqlite::logical_main_size_bytes`)。
 /// `auto_vacuum = INCREMENTAL` 仅对空库首次创建生效(WAL 落盘后即被忽略),
 /// 删除后的物理缩容由 checkpoint + incremental_vacuum 尽力完成,非硬性保证。
 pub const LANDSCAPE_METRIC_DB_VERSION: u32 = 17;

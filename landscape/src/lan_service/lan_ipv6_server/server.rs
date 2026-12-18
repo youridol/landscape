@@ -7,12 +7,12 @@ use std::{
 
 use landscape_common::{
     database::error::DbError,
+    domain::lan::ipv6::LanPrefixGroupConfig,
     event::hub::{IPv6AssignEvent, IPv6AssignEventSender, IPv6AssignInfo, Ipv6AssignAddress},
-    lan_service::lan_ipv6::LanPrefixGroupConfig,
     net::MacAddr,
     net_proto::icmpv6::messages::Icmpv6Message,
+    route::{LanIPv6RouteKey, LanRouteInfo, LanRouteMode},
     service::{ServiceHandle, ServiceStatus},
-    sys_service::route_service::{LanIPv6RouteKey, LanRouteInfo, LanRouteMode},
 };
 use landscape_core::pd_prefix::IAPrefixMap;
 use tokio::sync::{mpsc, watch};
@@ -35,7 +35,7 @@ use crate::{
     sys_service::route::IpRouteService,
 };
 use dashmap::DashMap;
-use landscape_common::lan_service::mac_binding::MacBindingDataplane;
+use landscape_common::domain::lan::mac_binding::MacBindingDataplane;
 
 use landscape_ebpf::chain::ip6_dao_event::Ip6DaoEvent;
 use uuid::Uuid;
@@ -313,6 +313,7 @@ async fn handle_dhcp_msg(
     iface_name: &str,
     mac_addr: MacAddr,
     link_ifindex: u32,
+    vid: u16,
     mac_link_cache: &Arc<MacLinkMapCache>,
     service_status: &ServiceHandle,
     share_status: &Arc<Mutex<Ipv6ServerStatus>>,
@@ -416,6 +417,7 @@ async fn handle_dhcp_msg(
         for (prefix, len) in &change.new_routes {
             add_route_via(*prefix, *len, client_ll, iface_name, Some(change.valid_time));
             let lan_info = LanRouteInfo {
+                vid: (vid != 0).then_some(vid),
                 ifindex: link_ifindex,
                 iface_name: iface_name.to_string(),
                 iface_ip: IpAddr::V6(*prefix),
@@ -512,6 +514,7 @@ async fn handle_expire_tick(
 #[allow(clippy::too_many_arguments)]
 pub async fn start_ipv6_lan_server(
     ifindex: u32,
+    vid: u16,
     iface_name: String,
     mac_addr: MacAddr,
     service_status: ServiceHandle,
@@ -598,6 +601,7 @@ pub async fn start_ipv6_lan_server(
         set_iface_ip(sn.sub_router, sn.sub_prefix_len, &iface_name, None, None);
         add_route(sn.sub_prefix, sn.sub_prefix_len, &iface_name, None);
         let lan_info = LanRouteInfo {
+            vid: (vid != 0).then_some(vid),
             ifindex: link_ifindex,
             iface_name: iface_name.clone(),
             iface_ip: IpAddr::V6(sn.sub_router),
@@ -674,7 +678,7 @@ pub async fn start_ipv6_lan_server(
             } => {
                 if let Some(ref dhcp_sender) = dhcp_sender
                     && !handle_dhcp_msg(
-                        result, &iface_name, mac_addr, link_ifindex,
+                        result, &iface_name, mac_addr, link_ifindex, vid,
                         &mac_link_cache, &service_status, &share_status,
                         &server_duid, &params, dhcp_sender,
                         ipv6_assign_sender, &route_service, &device_id_map,
@@ -825,6 +829,7 @@ pub async fn start_ipv6_lan_server(
                     set_iface_ip(sn.sub_router, sn.sub_prefix_len, &iface_name, None, None);
                     add_route(sn.sub_prefix, sn.sub_prefix_len, &iface_name, None);
                     let lan_info = LanRouteInfo {
+                        vid: (vid!=0).then_some(vid),
                         ifindex: link_ifindex,
                         iface_name: iface_name.clone(),
                         iface_ip: IpAddr::V6(sn.sub_router),

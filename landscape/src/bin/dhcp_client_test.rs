@@ -35,7 +35,7 @@ async fn main() {
                 link_id: uuid::Uuid::new_v4(),
                 chain_id: 1,
                 ifindex: iface.index,
-                iface_name: iface.name,
+                iface_name: iface.iface_name,
                 mac_addr: mac,
                 client_port: LANDSCAPE_DEFAULE_DHCP_V4_CLIENT_PORT,
                 hostname: "TEST-PC".to_string(),
@@ -52,7 +52,7 @@ async fn main() {
                 .expect("stand up wan link dataplane"),
                 session: None,
                 runtime: Arc::new(arc_swap::ArcSwap::from_pointee(
-                    landscape_common::wan_link::V4Runtime::Idle,
+                    landscape_common::domain::wan::link::V4Runtime::Idle,
                 )),
             };
             landscape::wan_service::dhcpv4_client::run(config, services, status).await;

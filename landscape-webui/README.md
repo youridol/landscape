@@ -7,14 +7,39 @@
 | 目录              | 内容                                     |
 | ----------------- | ---------------------------------------- |
 | `src/router`      | 路由、导航菜单和路由守卫                 |
-| `src/layouts`     | 主布局和侧栏                             |
+| `src/layouts`     | 主布局、侧栏、顶部工具栏和全局终端       |
 | `src/views`       | 路由对应的页面                           |
 | `src/components`  | 按功能分组的界面组件，包括设置卡片和图表 |
+| `src/icons`       | 按用途分组的 SVG 图标组件                |
 | `src/composables` | 可复用的 Vue 响应式逻辑和生命周期管理    |
 | `src/stores`      | Pinia store 和共享状态                   |
 | `src/api`         | API 调用、拦截器和响应转换               |
 | `src/lib`         | 前端领域逻辑、表单默认值和通用工具       |
 | `src/i18n`        | 中英文界面文案                           |
+
+### 页面和组件
+
+`src/views` 只放路由直接加载的页面。首页 `Dashboard.vue` 和登录页 `Login.vue` 放在根目录，其他页面按业务分组。例如，网络拓扑和设备管理放在 `network/`，网络状态页放在 `network/status/`，域名与证书页面放在 `domain/`。
+
+页面内部的面板、图表和弹窗放在 `src/components` 下对应的业务目录。例如，DNS 指标页的入口是 `views/metric/dns/DNSMetricPage.vue`，历史记录面板是 `components/metric/dns/DNSHistory.vue`。
+
+跨业务复用的组件放在 `components/common/`。网络组件按功能放在 `components/network/` 下，例如 `topology/`、`iface/` 和 `dhcp_v4/`。只在主布局中使用的组件放在 `layouts/`，由布局显式导入。
+
+### 图标
+
+从 `@/icons` 按需导入图标，例如 `import { RefreshIcon } from "@/icons"`。模板中使用 `<n-icon :component="RefreshIcon" />`，大小和颜色由外层控制。图标默认对屏幕阅读器隐藏，只有图标的按钮需要在按钮上提供 `aria-label`。
+
+每个图标对应一个 `*Icon.vue` 文件，按用途放入 `src/icons/` 的子目录，并从 `src/icons/index.ts` 导出。绘制时使用 24 × 24 画布、`currentColor` 和圆角线条，常规描边宽度为 1.8。新增图标时也要检查 16 像素下的辨识度。
+
+### 路由和导航
+
+业务路由按页面分组放在 `src/router/routes/` 下，在 `src/router/index.ts` 中注册。首页、登录和异常页面由入口文件直接注册。侧栏菜单及其显示顺序由 `navigation.ts` 定义，功能可用性检查由 `guards.ts` 处理。
+
+### 状态、接口和业务逻辑
+
+`src/stores`、`src/api` 和 `src/lib` 按业务查找相关文件。例如，WAN 链路的状态在 `stores/network/wan_link.ts`，接口在 `api/network/services/wan_link.ts`，表单模型在 `lib/network/wan/wan_link.ts`。
+
+应用偏好、标签页和定时刷新等全局状态放在 `stores/app/`。系统信息、功能可用性和系统设置页各配置项的状态放在 `stores/system/`。例如，指标的采集配置在 `stores/system/metric_config.ts`，监控数据在 `stores/metric/status_metric.ts`。
 
 ## API 类型与表单
 

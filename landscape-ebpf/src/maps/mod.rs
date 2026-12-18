@@ -287,7 +287,7 @@ fn map_create_opts(map_flags: u32, inner_map_fd: Option<i32>) -> libbpf_sys::bpf
 
 /// Create the kernel map (and its transient inner-map template, if any)
 /// without loading any skeleton.
-fn create_map_handle(spec: &MapCreateSpec) -> LdEbpfResult<MapHandle> {
+pub(crate) fn create_map_handle(spec: &MapCreateSpec) -> LdEbpfResult<MapHandle> {
     // Keep the template map alive until `bpf_map_create` has bound the inner
     // type (the kernel resolves `inner_map_fd` while creating the outer map).
     let mut inner_template: Option<MapHandle> = None;
@@ -536,9 +536,14 @@ pub(crate) fn init_path(paths: &LandscapeMapPath) {
     // Retire obsolete pins left by older releases.
     remove_pin_file(&paths.root.join("firewall_conn_metric_events"));
     remove_pin_file(&paths.root.join("wan_ip_binding"));
+    remove_pin_file(&paths.root.join("rt4_cache_map"));
+    remove_pin_file(&paths.root.join("rt6_cache_map"));
+    remove_pin_file(&paths.root.join("rt_cache_arena"));
+    remove_pin_file(&paths.root.join("rt_cache_ctrl_map"));
     // NAT
     nat::init_nat6_static_map(&paths.nat6_static_map).expect("init nat6_static_map failed");
     nat::init_nat_metric_events(&paths.nat_metric_events).expect("init nat_metric_events failed");
+    nat::init_dpi_sample_events(&paths.dpi_sample_events).expect("init dpi_sample_events failed");
     frag::init_frag4_cache_lan_map(&paths.frag4_cache_lan).expect("init frag4_cache_lan failed");
     frag::init_frag4_cache_wan_map(&paths.frag4_cache_wan).expect("init frag4_cache_wan failed");
     frag::init_frag6_cache_lan_map(&paths.frag6_cache_lan).expect("init frag6_cache_lan failed");
@@ -558,31 +563,35 @@ pub(crate) fn init_path(paths: &LandscapeMapPath) {
     // content is re-synced from user space anyway).
     route::init_rt4_lan_map(&paths.rt4_lan_map).expect("init rt4_lan_map failed");
     route::init_rt6_lan_map(&paths.rt6_lan_map).expect("init rt6_lan_map failed");
-    route::init_connection_maps(paths).expect("init connection maps failed");
-    route::init_rt4_slot_map(&paths.rt4_slot_map).expect("init rt4_slot_map failed");
-    route::init_rt6_slot_map(&paths.rt6_slot_map).expect("init rt6_slot_map failed");
+    route::init_rt4_flow_target_map(&paths.rt4_flow_target_map)
+        .expect("init rt4_flow_target_map failed");
+    route::init_rt6_flow_target_map(&paths.rt6_flow_target_map)
+        .expect("init rt6_flow_target_map failed");
 
     // per-flow rule outers
     flow_dns::init_flow4_dns_map(&paths.flow4_dns_map).expect("init flow4_dns_map failed");
     flow_dns::init_flow6_dns_map(&paths.flow6_dns_map).expect("init flow6_dns_map failed");
     flow_wanip::init_flow4_ip_map(&paths.flow4_ip_map).expect("init flow4_ip_map failed");
     flow_wanip::init_flow6_ip_map(&paths.flow6_ip_map).expect("init flow6_ip_map failed");
+    flow_wanip::init_flow_l4_rule_map(&paths.flow_l4_rule_map)
+        .expect("init flow_l4_rule_map failed");
 
-    // 每次启动重建 cache 外层 map（含内层 map），避免结构体变更后大小不匹配。
-    route::init_rt4_cache_map(&paths.rt4_cache_map, &paths.rt6_cache_map)
-        .expect("init rt4/6 cache maps failed");
-
-    // IP <-> MAC + DAD NS events
-    mac::init_ip_mac_v4(&paths.ip_mac_v4).expect("init ip_mac_v4 failed");
-    mac::init_ip_mac_v6(&paths.ip_mac_v6).expect("init ip_mac_v6 failed");
+    // Retire the two legacy pins in this runtime's exclusive map space.
+    for name in ["ip_mac_v4", "ip_mac_v6"] {
+        if let Err(e) = std::fs::remove_file(paths.root.join(name))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%e, name, "unable to retire obsolete neighbour pin");
+        }
+    }
+    // Per-boot VMAC tables and DAD NS events
+    mac::init_ip4_vmac(&paths.ip4_vmac).expect("init ip4_vmac failed");
+    mac::init_ip6_vmac(&paths.ip6_vmac).expect("init ip6_vmac failed");
     mac::init_ip6_dao_events(&paths.ip6_dao_events).expect("init ip6_dao_events failed");
 
     // XDP redirect ability
     redirect_able::init_xdp_redirect_able(&paths.xdp_redirect_able)
         .expect("init xdp_redirect_able failed");
-
-    route::init_route_wan_cache_inner_map(&paths.rt4_cache_map, &paths.rt6_cache_map);
-    route::init_route_lan_cache_inner_map(&paths.rt4_cache_map, &paths.rt6_cache_map);
 }
 
 /// Create every shared map at the paths of a caller-provided
@@ -595,6 +604,7 @@ pub(crate) fn init_path(paths: &LandscapeMapPath) {
 pub(crate) fn init_maps_for_test(paths: &LandscapeMapPath) {
     nat::init_nat6_static_map(&paths.nat6_static_map).expect("test init nat6_static_map");
     nat::init_nat_metric_events(&paths.nat_metric_events).expect("test init nat_metric_events");
+    nat::init_dpi_sample_events(&paths.dpi_sample_events).expect("test init dpi_sample_events");
     frag::init_frag4_cache_lan_map(&paths.frag4_cache_lan).expect("test init frag4_cache_lan");
     frag::init_frag4_cache_wan_map(&paths.frag4_cache_wan).expect("test init frag4_cache_wan");
     frag::init_frag6_cache_lan_map(&paths.frag6_cache_lan).expect("test init frag6_cache_lan");
@@ -608,24 +618,21 @@ pub(crate) fn init_maps_for_test(paths: &LandscapeMapPath) {
 
     route::init_rt4_lan_map(&paths.rt4_lan_map).expect("test init rt4_lan_map");
     route::init_rt6_lan_map(&paths.rt6_lan_map).expect("test init rt6_lan_map");
-    route::init_rt4_slot_map(&paths.rt4_slot_map).expect("test init rt4_slot_map");
-    route::init_rt6_slot_map(&paths.rt6_slot_map).expect("test init rt6_slot_map");
+    route::init_rt4_flow_target_map(&paths.rt4_flow_target_map)
+        .expect("test init rt4_flow_target_map");
+    route::init_rt6_flow_target_map(&paths.rt6_flow_target_map)
+        .expect("test init rt6_flow_target_map");
     flow_dns::init_flow4_dns_map(&paths.flow4_dns_map).expect("test init flow4_dns_map");
     flow_dns::init_flow6_dns_map(&paths.flow6_dns_map).expect("test init flow6_dns_map");
     flow_wanip::init_flow4_ip_map(&paths.flow4_ip_map).expect("test init flow4_ip_map");
     flow_wanip::init_flow6_ip_map(&paths.flow6_ip_map).expect("test init flow6_ip_map");
+    flow_wanip::init_flow_l4_rule_map(&paths.flow_l4_rule_map).expect("test init flow_l4_rule_map");
 
-    route::init_rt4_cache_map(&paths.rt4_cache_map, &paths.rt6_cache_map)
-        .expect("test init rt4/6 cache maps");
-
-    mac::init_ip_mac_v4(&paths.ip_mac_v4).expect("test init ip_mac_v4");
-    mac::init_ip_mac_v6(&paths.ip_mac_v6).expect("test init ip_mac_v6");
+    mac::init_ip4_vmac(&paths.ip4_vmac).expect("test init ip4_vmac");
+    mac::init_ip6_vmac(&paths.ip6_vmac).expect("test init ip6_vmac");
     mac::init_ip6_dao_events(&paths.ip6_dao_events).expect("test init ip6_dao_events");
     redirect_able::init_xdp_redirect_able(&paths.xdp_redirect_able)
         .expect("test init xdp_redirect_able");
-
-    route::init_route_wan_cache_inner_map(&paths.rt4_cache_map, &paths.rt6_cache_map);
-    route::init_route_lan_cache_inner_map(&paths.rt4_cache_map, &paths.rt6_cache_map);
 }
 
 /// Unpin shared maps during full app shutdown so the kernel can free them.
@@ -662,8 +669,8 @@ mod tests {
         }
 
         assert_default_zero!(
-            MacKeyV4,
-            MacKeyV6,
+            Vmac4Key,
+            Vmac6Key,
             Ipv4LpmKey,
             Ipv6LpmKey,
             FlowMatchKey,
@@ -675,8 +682,6 @@ mod tests {
             Route6LanKey,
             Route4CacheKey,
             Route6CacheKey,
-            Route4SlotKey,
-            Route6SlotKey,
             StaticNat6MappingKey,
             Nat6MappingKey,
             Nat6TimerKey,
@@ -1025,13 +1030,13 @@ mod tests {
         let open = crate::skel::xdp_wan_route::XdpWanRouteSkelBuilder::default()
             .open(&mut obj)
             .expect("open anchor skel");
-        let spec = crate::maps::route::RT4_CACHE_MAP_SPEC;
-        let inner = spec.inner.expect("cache outer has an inner template");
+        let spec = crate::maps::flow_dns::FLOW4_DNS_MAP_SPEC;
+        let inner = spec.inner.expect("flow4_dns_map outer has an inner template");
         let wrong = MapCreateSpec {
             inner: Some(InnerMapSpec { value_size: inner.value_size + 1, ..inner }),
             ..spec
         };
-        crate::maps::assert_skel_map_matches(&open.maps.rt4_cache_map, &wrong);
+        crate::maps::assert_skel_map_matches(&open.maps.flow4_dns_map, &wrong);
     }
 
     #[test]
@@ -1042,9 +1047,9 @@ mod tests {
         let open = crate::skel::xdp_wan_route::XdpWanRouteSkelBuilder::default()
             .open(&mut obj)
             .expect("open anchor skel");
-        let spec = crate::maps::route::RT4_CACHE_MAP_SPEC;
+        let spec = crate::maps::flow_dns::FLOW4_DNS_MAP_SPEC;
         let wrong = MapCreateSpec { inner: None, ..spec };
-        crate::maps::assert_skel_map_matches(&open.maps.rt4_cache_map, &wrong);
+        crate::maps::assert_skel_map_matches(&open.maps.flow4_dns_map, &wrong);
     }
 
     #[test]
@@ -1112,27 +1117,32 @@ mod tests {
                 flow::FLOW_MATCH_MAP_PIN,
                 dns::DNS_FLOW_SOCKS_PIN,
                 nat::NAT_METRIC_EVENTS_PIN,
+                nat::DPI_SAMPLE_EVENTS_PIN,
                 frag::FRAG4_CACHE_LAN_PIN,
                 frag::FRAG4_CACHE_WAN_PIN,
                 frag::FRAG6_CACHE_LAN_PIN,
                 frag::FRAG6_CACHE_WAN_PIN,
                 route::RT4_LAN_MAP_PIN,
                 route::RT6_LAN_MAP_PIN,
-                route::RT4_SLOT_MAP_PIN,
-                route::RT6_SLOT_MAP_PIN,
+                route::RT4_FLOW_TARGET_MAP_PIN,
+                route::RT6_FLOW_TARGET_MAP_PIN,
                 flow_dns::FLOW4_DNS_MAP_PIN,
                 flow_wanip::FLOW4_IP_MAP_PIN,
                 flow_dns::FLOW6_DNS_MAP_PIN,
                 flow_wanip::FLOW6_IP_MAP_PIN,
-                route::RT4_CACHE_MAP_PIN,
-                route::RT6_CACHE_MAP_PIN,
-                mac::IP_MAC_V4_PIN,
-                mac::IP_MAC_V6_PIN,
+                flow_wanip::FLOW_L4_RULE_MAP_PIN,
+                mac::IP4_VMAC_PIN,
+                mac::IP6_VMAC_PIN,
                 mac::IP6_DAO_EVENTS_PIN,
                 redirect_able::XDP_REDIRECT_ABLE_PIN,
             ] {
                 assert!(root.join(name).exists(), "missing pin file {name}");
             }
+            assert!(
+                !root.join(route::RT_CACHE_ARENA_NAME).exists()
+                    && !root.join(route::RT_CACHE_CTRL_MAP_NAME).exists(),
+                "route cache maps must stay unpinned"
+            );
 
             // Seed a persistent map (nat6 static survives restarts).
             let nat6 =
@@ -1158,10 +1168,6 @@ mod tests {
                 frag4.lookup(&[3u8; 12], MapFlags::ANY).expect("lookup").is_none(),
                 "fragment caches must be recreated on every boot"
             );
-            let rt4_cache = libbpf_rs::MapHandle::from_pinned_path(&paths.rt4_cache_map)
-                .expect("open rt4_cache");
-            let inner_id = rt4_cache.lookup(&0u32.to_ne_bytes(), MapFlags::ANY).expect("lookup");
-            assert!(inner_id.is_some(), "cache outer must be repopulated with inner maps");
         }) else {
             return;
         };

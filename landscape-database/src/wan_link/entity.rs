@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
-use crate::repository::UpdateActiveModel;
-use landscape_common::wan_link::{
+use crate::repository::{TryFromModel, UpdateActiveModel, decode_json};
+use landscape_common::database::error::DbError;
+use landscape_common::domain::wan::link::{
     LINK_CHAIN_ID_MAX, LINK_CHAIN_ID_MIN, WanLinkConfig, allocate_link_chain_id,
 };
 use sea_orm::{ActiveValue, ActiveValue::Set, entity::prelude::*};
@@ -23,6 +24,7 @@ pub struct Model {
     pub attach_iface_name: String,
     pub link_chain_id: u16,
     pub kind: DBJson,
+    pub vlan: DBJson,
     pub v4: DBJson,
     pub pd: DBJson,
     pub nat: DBJson,
@@ -99,22 +101,23 @@ where
     Ok(())
 }
 
-impl From<Model> for WanLinkConfig {
-    fn from(entity: Model) -> Self {
-        WanLinkConfig {
+impl TryFromModel<Model> for WanLinkConfig {
+    fn try_from_model(entity: Model) -> Result<Self, DbError> {
+        Ok(WanLinkConfig {
             id: entity.id,
             name: entity.name,
             attach_iface_name: entity.attach_iface_name,
             link_chain_id: entity.link_chain_id,
-            kind: serde_json::from_value(entity.kind).unwrap(),
-            v4: serde_json::from_value(entity.v4).unwrap(),
-            pd: serde_json::from_value(entity.pd).unwrap(),
-            nat: serde_json::from_value(entity.nat).unwrap(),
-            firewall: serde_json::from_value(entity.firewall).unwrap(),
-            mss: serde_json::from_value(entity.mss).unwrap(),
-            health_check: serde_json::from_value(entity.health_check).unwrap(),
+            kind: decode_json(entity.kind, "kind")?,
+            vlan: serde_json::from_value(entity.vlan).unwrap_or_default(),
+            v4: decode_json(entity.v4, "v4")?,
+            pd: decode_json(entity.pd, "pd")?,
+            nat: decode_json(entity.nat, "nat")?,
+            firewall: decode_json(entity.firewall, "firewall")?,
+            mss: decode_json(entity.mss, "mss")?,
+            health_check: decode_json(entity.health_check, "health_check")?,
             update_at: entity.update_at,
-        }
+        })
     }
 }
 
@@ -132,6 +135,7 @@ impl UpdateActiveModel<ActiveModel> for WanLinkConfig {
         active.attach_iface_name = Set(self.attach_iface_name);
         active.link_chain_id = Set(self.link_chain_id);
         active.kind = Set(serde_json::to_value(&self.kind).unwrap());
+        active.vlan = Set(serde_json::to_value(self.vlan).unwrap());
         active.v4 = Set(serde_json::to_value(&self.v4).unwrap());
         active.pd = Set(serde_json::to_value(&self.pd).unwrap());
         active.nat = Set(serde_json::to_value(&self.nat).unwrap());
@@ -157,6 +161,7 @@ mod tests {
                 attach_iface_name TEXT NOT NULL,
                 link_chain_id INTEGER NOT NULL DEFAULT 0,
                 kind TEXT NOT NULL,
+                vlan TEXT NOT NULL DEFAULT '{"t":"none"}',
                 v4 TEXT NOT NULL,
                 pd TEXT NOT NULL,
                 nat TEXT NOT NULL,

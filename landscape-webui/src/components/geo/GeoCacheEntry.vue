@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import type { GeoFileCacheKey } from "@landscape-router/types/api/schemas";
 import type { GeoKind } from "@/api/geo";
-import { ChevronForward } from "@vicons/ionicons5";
+import { ChevronRightIcon } from "@/icons";
 import { useThemeVars } from "naive-ui";
 import { useI18n } from "vue-i18n";
-import { useFrontEndStore } from "@/stores/front_end_config";
+import { useFrontEndStore } from "@/stores/app/front_end_config";
 
 defineProps<{ kind: GeoKind; entry: GeoFileCacheKey; selected: boolean }>();
 const emit = defineEmits<{ details: [entry: GeoFileCacheKey] }>();
@@ -31,7 +31,7 @@ const frontend = useFrontEndStore();
     <strong :title="frontend.MASK_INFO(entry.key)">{{
       frontend.MASK_INFO(entry.key)
     }}</strong>
-    <n-icon :component="ChevronForward" aria-hidden="true" />
+    <n-icon :component="ChevronRightIcon" aria-hidden="true" />
   </button>
 </template>
 <style scoped>

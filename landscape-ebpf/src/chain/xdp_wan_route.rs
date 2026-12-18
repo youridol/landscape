@@ -66,6 +66,7 @@ pub fn init_xdp_wan_route(
     );
 
     rt.backbone().reuse_wan_trie_map(&mut intro_open_skel.maps.wan_trie_arena)?;
+    rt.backbone().reuse_wan_ctrl_ringbuf(&mut intro_open_skel.maps.wan_ctrl_ringbuf)?;
 
     let intro_skel = bpf_ctx!(intro_open_skel.load(), "load tc_wan_ingress_intro")?;
 
@@ -100,20 +101,18 @@ pub fn init_xdp_wan_route(
         "tc_wan_egress_route pin rt6_lan_map"
     )?;
     crate::bpf_ctx!(
-        pin_and_reuse_map(&mut egress_route_open_skel.maps.rt4_slot_map, &paths.rt4_slot_map,),
-        "tc_wan_egress_route pin rt4_slot_map"
+        pin_and_reuse_map(
+            &mut egress_route_open_skel.maps.rt4_flow_target_map,
+            &paths.rt4_flow_target_map,
+        ),
+        "tc_wan_egress_route pin rt4_flow_target_map"
     )?;
     crate::bpf_ctx!(
-        pin_and_reuse_map(&mut egress_route_open_skel.maps.rt_conn_policy, &paths.rt_conn_policy,),
-        "tc_wan_egress_route pin rt_conn_policy"
-    )?;
-    crate::bpf_ctx!(
-        pin_and_reuse_map(&mut egress_route_open_skel.maps.rt_connections, &paths.rt_connections,),
-        "tc_wan_egress_route pin rt_connections"
-    )?;
-    crate::bpf_ctx!(
-        pin_and_reuse_map(&mut egress_route_open_skel.maps.rt6_slot_map, &paths.rt6_slot_map,),
-        "tc_wan_egress_route pin rt6_slot_map"
+        pin_and_reuse_map(
+            &mut egress_route_open_skel.maps.rt6_flow_target_map,
+            &paths.rt6_flow_target_map,
+        ),
+        "tc_wan_egress_route pin rt6_flow_target_map"
     )?;
     crate::bpf_ctx!(
         pin_and_reuse_map(&mut egress_route_open_skel.maps.flow4_dns_map, &paths.flow4_dns_map),
@@ -132,20 +131,26 @@ pub fn init_xdp_wan_route(
         "tc_wan_egress_route pin flow6_ip_map"
     )?;
     crate::bpf_ctx!(
-        pin_and_reuse_map(&mut egress_route_open_skel.maps.rt4_cache_map, &paths.rt4_cache_map),
-        "tc_wan_egress_route pin rt4_cache_map"
+        pin_and_reuse_map(
+            &mut egress_route_open_skel.maps.flow_l4_rule_map,
+            &paths.flow_l4_rule_map
+        ),
+        "tc_wan_egress_route pin flow_l4_rule_map"
     )?;
     crate::bpf_ctx!(
-        pin_and_reuse_map(&mut egress_route_open_skel.maps.rt6_cache_map, &paths.rt6_cache_map),
-        "tc_wan_egress_route pin rt6_cache_map"
+        rt.backbone().reuse_route_cache(
+            &mut egress_route_open_skel.maps.rt_cache_ctrl_map,
+            &mut egress_route_open_skel.maps.rt_cache_arena,
+        ),
+        "tc_wan_egress_route reuse route_cache"
     )?;
     crate::bpf_ctx!(
-        pin_and_reuse_map(&mut egress_route_open_skel.maps.ip_mac_v4, &paths.ip_mac_v4),
-        "tc_wan_egress_route pin ip_mac_v4"
+        pin_and_reuse_map(&mut egress_route_open_skel.maps.ip4_vmac, &paths.ip4_vmac),
+        "tc_wan_egress_route pin ip4_vmac"
     )?;
     crate::bpf_ctx!(
-        pin_and_reuse_map(&mut egress_route_open_skel.maps.ip_mac_v6, &paths.ip_mac_v6),
-        "tc_wan_egress_route pin ip_mac_v6"
+        pin_and_reuse_map(&mut egress_route_open_skel.maps.ip6_vmac, &paths.ip6_vmac),
+        "tc_wan_egress_route pin ip6_vmac"
     )?;
     crate::bpf_ctx!(
         pin_and_reuse_map(
@@ -153,6 +158,14 @@ pub fn init_xdp_wan_route(
             &paths.xdp_redirect_able,
         ),
         "tc_wan_egress_route pin xdp_redirect_able"
+    )?;
+    crate::bpf_ctx!(
+        pin_and_reuse_map(&mut egress_route_open_skel.maps.frag4_cache_lan, &paths.frag4_cache_lan),
+        "tc_wan_egress_route pin frag4_cache_lan"
+    )?;
+    crate::bpf_ctx!(
+        pin_and_reuse_map(&mut egress_route_open_skel.maps.frag6_cache_lan, &paths.frag6_cache_lan),
+        "tc_wan_egress_route pin frag6_cache_lan"
     )?;
 
     let egress_route_skel = bpf_ctx!(egress_route_open_skel.load(), "load tc_wan_egress_route")?;

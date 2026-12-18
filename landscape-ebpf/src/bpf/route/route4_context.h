@@ -10,59 +10,47 @@
 struct route4_context {
     __be32 saddr;
     __be32 daddr;
-    // IP 层协议: TCP / UDP
+    __be16 sport;
+    __be16 dport;
+    __be16 ip_id;
     u8 l4_protocol;
-    // tos value
     u8 tos;
-    __be16 src_port;
-    __be16 dst_port;
     u8 smac[6];
-    u8 tcp_syn;
-    __be32 tcp_syn_seq;
+    u8 frag_flags;
+    u8 _pad;
 };
 
-static __always_inline int route4_read_context_from_scan(struct __sk_buff *skb,
-                                                         const struct route_view *view,
-                                                         struct route4_context *context) {
+_Static_assert(sizeof(struct route4_context) == 24, "route4_context must be 24 bytes");
+
+/* Pure-L3 reader for WAN ingress (WAN_PIN uses 2-tuple L1 cache only). */
+static __always_inline int route4_read_l3_from_scan(struct __sk_buff *skb,
+                                                    const struct route_view *view,
+                                                    struct route4_context *context) {
     if (view->l3_protocol != LANDSCAPE_IPV4_TYPE) return TC_ACT_UNSPEC;
 
     __u32 l3_offset = view->l3_offset;
     if ((u64)l3_offset + sizeof(struct iphdr) > MAX_OFFSET) return TC_ACT_SHOT;
 
-    char *data = (char *)(long)skb->data;
-    char *data_end = (char *)(long)skb->data_end;
+    char *data = skb_data(skb);
+    char *data_end = skb_data_end(skb);
     struct iphdr *iph = (struct iphdr *)(data + l3_offset);
     if ((char *)(iph + 1) > data_end) {
         __u32 need = l3_offset + sizeof(struct iphdr);
         if (need > skb->len || bpf_skb_pull_data(skb, need) != 0) return TC_ACT_SHOT;
-        data = (char *)(long)skb->data;
-        data_end = (char *)(long)skb->data_end;
+        data = skb_data(skb);
+        data_end = skb_data_end(skb);
         iph = (struct iphdr *)(data + l3_offset);
         if ((char *)(iph + 1) > data_end) return TC_ACT_SHOT;
     }
 
     context->saddr = iph->saddr;
     context->daddr = iph->daddr;
+    context->sport = 0;
+    context->dport = 0;
+    context->ip_id = 0;
+    context->l4_protocol = 0;
     context->tos = iph->tos;
-    u32 l4_offset = l3_offset + (u32)iph->ihl * 4;
-    if ((iph->frag_off & bpf_htons(0x3fff)) == 0 && iph->ihl >= 5 &&
-        (iph->protocol == 6 || iph->protocol == 17)) {
-        __be16 ports[2];
-        u8 protocol = iph->protocol;
-        if (bpf_skb_load_bytes(skb, l4_offset, ports, sizeof(ports)) == 0) {
-            context->src_port = ports[0];
-            context->dst_port = ports[1];
-            context->l4_protocol = protocol;
-            if (context->l4_protocol == 6) {
-                struct tcphdr tcp;
-                if (bpf_skb_load_bytes(skb, l4_offset, &tcp, sizeof(tcp)) == 0 && tcp.syn &&
-                    !tcp.ack) {
-                    context->tcp_syn = 1;
-                    context->tcp_syn_seq = tcp.seq;
-                }
-            }
-        }
-    }
+    context->frag_flags = 0;
     return TC_ACT_OK;
 }
 
