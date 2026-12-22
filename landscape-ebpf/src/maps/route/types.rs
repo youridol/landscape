@@ -95,6 +95,7 @@ pub(crate) struct Route4CacheValue {
     pub link_chain_id: u16,
     pub qos: u8,
     pub _pad_tail: [u8; 1],
+    pub decision: PerFlowDecisionEntry,
 }
 
 #[repr(C)]
@@ -109,6 +110,22 @@ pub(crate) struct Route6CacheValue {
     pub link_chain_id: u16,
     pub qos: u8,
     pub _pad_tail: [u8; 1],
+    pub decision: PerFlowDecisionEntry,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq)]
+pub(crate) struct PerFlowDecisionEntry {
+    pub protocol_id: u32,
+    pub action: u8,
+    pub classification_status: u8,
+    pub enforcement_point: u8,
+    pub _padding0: u8,
+    pub rule_id: u32,
+    pub version: u32,
+    pub valid_until: u64,
+    pub rate_limit_ref: u32,
+    pub _padding1: u32,
 }
 
 pub(crate) const RT_CACHE_SLOTS: usize = 65536;
@@ -124,10 +141,10 @@ pub(crate) const RT_CACHE_TBL_V6_L1: usize = 2;
 pub(crate) const RT_CACHE_TBL_V6_L2: usize = 3;
 
 pub(crate) const RT_CACHE_OFF_V4_L1: usize = 0;
-pub(crate) const RT_CACHE_OFF_V4_L2: usize = RT_CACHE_SLOTS * 32;
-pub(crate) const RT_CACHE_OFF_V6_L1: usize = RT_CACHE_OFF_V4_L2 + RT_CACHE_SLOTS * 32;
-pub(crate) const RT_CACHE_OFF_V6_L2: usize = RT_CACHE_OFF_V6_L1 + RT_CACHE_SLOTS * 64;
-pub(crate) const RT_CACHE_ARENA_BYTES: usize = RT_CACHE_OFF_V6_L2 + RT_CACHE_SLOTS * 64;
+pub(crate) const RT_CACHE_OFF_V4_L2: usize = RT_CACHE_SLOTS * 64;
+pub(crate) const RT_CACHE_OFF_V6_L1: usize = RT_CACHE_OFF_V4_L2 + RT_CACHE_SLOTS * 64;
+pub(crate) const RT_CACHE_OFF_V6_L2: usize = RT_CACHE_OFF_V6_L1 + RT_CACHE_SLOTS * 96;
+pub(crate) const RT_CACHE_ARENA_BYTES: usize = RT_CACHE_OFF_V6_L2 + RT_CACHE_SLOTS * 96;
 pub(crate) const RT_CACHE_ARENA_PAGES: u32 = (RT_CACHE_ARENA_BYTES / 4096) as u32;
 
 #[allow(dead_code)]
@@ -150,6 +167,7 @@ pub(crate) struct RtCacheSlotV4 {
     pub ifindex: u32,
     pub slot_gen: u32,
     pub last_seen: u32,
+    pub decision: PerFlowDecisionEntry,
 }
 
 #[repr(C)]
@@ -167,6 +185,7 @@ pub(crate) struct RtCacheSlotV6 {
     pub slot_gen: u32,
     pub last_seen: u32,
     pub _pad: u64,
+    pub decision: PerFlowDecisionEntry,
 }
 
 #[repr(C)]
@@ -287,13 +306,22 @@ mod tests {
 
         assert_eq!(size_of::<Route4CacheKey>(), 8);
         assert_eq!(size_of::<Route6CacheKey>(), 32);
-        assert_eq!(size_of::<Route4CacheValue>(), 16);
-        assert_eq!(size_of::<Route6CacheValue>(), 16);
+        assert_eq!(size_of::<Route4CacheValue>(), 48);
+        assert_eq!(size_of::<Route6CacheValue>(), 48);
         assert_eq!(offset_of!(Route4CacheValue, link_chain_id), 12);
         assert_eq!(offset_of!(Route6CacheValue, link_chain_id), 12);
+        assert_eq!(offset_of!(Route4CacheValue, decision), 16);
+        assert_eq!(offset_of!(Route6CacheValue, decision), 16);
+        assert_eq!(size_of::<PerFlowDecisionEntry>(), 32);
+        assert_eq!(offset_of!(PerFlowDecisionEntry, protocol_id), 0);
+        assert_eq!(offset_of!(PerFlowDecisionEntry, action), 4);
+        assert_eq!(offset_of!(PerFlowDecisionEntry, rule_id), 8);
+        assert_eq!(offset_of!(PerFlowDecisionEntry, version), 12);
+        assert_eq!(offset_of!(PerFlowDecisionEntry, valid_until), 16);
+        assert_eq!(offset_of!(PerFlowDecisionEntry, rate_limit_ref), 24);
 
-        assert_eq!(size_of::<RtCacheSlotV4>(), 32);
-        assert_eq!(size_of::<RtCacheSlotV6>(), 64);
+        assert_eq!(size_of::<RtCacheSlotV4>(), 64);
+        assert_eq!(size_of::<RtCacheSlotV6>(), 96);
         assert_size!(RtCacheCfg, share::rt_cache_cfg);
         assert_field!(RtCacheCfg, share::rt_cache_cfg, lan_rule_seq);
         assert_size!(RtCacheCtrlBucket, share::rt_cache_ctrl_bucket);

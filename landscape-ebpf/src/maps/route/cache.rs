@@ -283,6 +283,23 @@ pub struct RouteCache {
 unsafe impl Send for RouteCache {}
 unsafe impl Sync for RouteCache {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlowDecisionKey {
+    pub source: IpAddr,
+    pub destination: IpAddr,
+    pub source_port: u16,
+    pub destination_port: u16,
+    pub protocol: u8,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DecisionApplyStats {
+    pub scanned: u32,
+    pub matched: u32,
+    pub written: u32,
+    pub cleared: u32,
+}
+
 impl fmt::Debug for RouteCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RouteCache").finish_non_exhaustive()
@@ -410,6 +427,158 @@ impl RouteCache {
         unsafe {
             invalidate_raw_lan_for_remote_ips_impl(self.ctrl_ptr, self.arena_ptr, ips, None::<fn()>)
         }
+    }
+
+    /// 行为决策匹配式写入：对既有 route cache slot 的 flow 五元组调用 `decide`，
+    /// 命中返回 Some(entry) 就写 slot.decision，None 且有旧决策就清零。
+    /// 不新建 map，不遍历新 map；只改既有 per-flow decision 扩展视图。
+    pub fn apply_flow_decisions<F>(&self, mut decide: F) -> DecisionApplyStats
+    where
+        F: FnMut(&FlowDecisionKey) -> Option<landscape_common::behavior::PerFlowDecisionEntry>,
+    {
+        let mut stats = DecisionApplyStats::default();
+        unsafe {
+            let ctrl = &*self.ctrl_ptr;
+            let lan_gen = active_gen(ctrl.cfg.lan_gen);
+            let wan_gen = active_gen(ctrl.cfg.wan_gen);
+
+            for &(tbl, base_off) in &[
+                (RT_CACHE_TBL_V4_L1, RT_CACHE_OFF_V4_L1),
+                (RT_CACHE_TBL_V4_L2, RT_CACHE_OFF_V4_L2),
+            ] {
+                for bidx in 0..RT_CACHE_BUCKETS {
+                    let flat = tbl * RT_CACHE_BUCKETS + bidx;
+                    let bctrl = &raw const ctrl.buckets[flat];
+                    let tags = std::ptr::read_volatile(&(*bctrl).tags);
+                    if tags == 0 {
+                        continue;
+                    }
+                    let s = std::ptr::read_volatile(&(*bctrl).seq);
+                    let pbits = (s >> 56) as u8;
+                    let bucket_off = base_off + bidx * RT_CACHE_WAYS * size_of::<RtCacheSlotV4>();
+                    for w in 0..RT_CACHE_WAYS {
+                        if ((tags >> (w * 8)) & 0xff) == 0 {
+                            continue;
+                        }
+                        let p = self
+                            .arena_ptr
+                            .add(bucket_off + w * size_of::<RtCacheSlotV4>())
+                            .cast::<RtCacheSlotV4>();
+                        let mut sl = std::ptr::read_volatile(p);
+                        let is_pin = (pbits & (1u8 << w)) != 0;
+                        if sl.slot_gen != if is_pin { wan_gen } else { lan_gen } {
+                            continue;
+                        }
+                        stats.scanned += 1;
+                        let key = FlowDecisionKey {
+                            source: IpAddr::V4(Ipv4Addr::from(u32::from_be(sl.local_addr))),
+                            destination: IpAddr::V4(Ipv4Addr::from(u32::from_be(sl.remote_addr))),
+                            source_port: u16::from_be(sl.local_port),
+                            destination_port: u16::from_be(sl.remote_port),
+                            protocol: sl.proto,
+                        };
+                        match decide(&key) {
+                            Some(entry) => {
+                                stats.matched += 1;
+                                let local = crate::maps::route::types::PerFlowDecisionEntry {
+                                    protocol_id: entry.protocol_id,
+                                    action: entry.action,
+                                    classification_status: entry.classification_status,
+                                    enforcement_point: entry.enforcement_point,
+                                    _padding0: entry._padding0,
+                                    rule_id: entry.rule_id,
+                                    version: entry.version,
+                                    valid_until: entry.valid_until,
+                                    rate_limit_ref: entry.rate_limit_ref,
+                                    _padding1: entry._padding1,
+                                };
+                                if sl.decision != local {
+                                    sl.decision = local;
+                                    std::ptr::write_volatile(p, sl);
+                                    stats.written += 1;
+                                }
+                            }
+                            None => {
+                                if sl.decision != Default::default() {
+                                    sl.decision = Default::default();
+                                    std::ptr::write_volatile(p, sl);
+                                    stats.cleared += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for &(tbl, base_off) in &[
+                (RT_CACHE_TBL_V6_L1, RT_CACHE_OFF_V6_L1),
+                (RT_CACHE_TBL_V6_L2, RT_CACHE_OFF_V6_L2),
+            ] {
+                for bidx in 0..RT_CACHE_BUCKETS {
+                    let flat = tbl * RT_CACHE_BUCKETS + bidx;
+                    let bctrl = &raw const ctrl.buckets[flat];
+                    let tags = std::ptr::read_volatile(&(*bctrl).tags);
+                    if tags == 0 {
+                        continue;
+                    }
+                    let s = std::ptr::read_volatile(&(*bctrl).seq);
+                    let pbits = (s >> 56) as u8;
+                    let bucket_off = base_off + bidx * RT_CACHE_WAYS * size_of::<RtCacheSlotV6>();
+                    for w in 0..RT_CACHE_WAYS {
+                        if ((tags >> (w * 8)) & 0xff) == 0 {
+                            continue;
+                        }
+                        let p = self
+                            .arena_ptr
+                            .add(bucket_off + w * size_of::<RtCacheSlotV6>())
+                            .cast::<RtCacheSlotV6>();
+                        let mut sl = std::ptr::read_volatile(p);
+                        let is_pin = (pbits & (1u8 << w)) != 0;
+                        if sl.slot_gen != if is_pin { wan_gen } else { lan_gen } {
+                            continue;
+                        }
+                        stats.scanned += 1;
+                        let key = FlowDecisionKey {
+                            source: IpAddr::V6(Ipv6Addr::from(sl.local_addr)),
+                            destination: IpAddr::V6(Ipv6Addr::from(sl.remote_addr)),
+                            source_port: u16::from_be(sl.local_port),
+                            destination_port: u16::from_be(sl.remote_port),
+                            protocol: sl.proto,
+                        };
+                        match decide(&key) {
+                            Some(entry) => {
+                                stats.matched += 1;
+                                let local = crate::maps::route::types::PerFlowDecisionEntry {
+                                    protocol_id: entry.protocol_id,
+                                    action: entry.action,
+                                    classification_status: entry.classification_status,
+                                    enforcement_point: entry.enforcement_point,
+                                    _padding0: entry._padding0,
+                                    rule_id: entry.rule_id,
+                                    version: entry.version,
+                                    valid_until: entry.valid_until,
+                                    rate_limit_ref: entry.rate_limit_ref,
+                                    _padding1: entry._padding1,
+                                };
+                                if sl.decision != local {
+                                    sl.decision = local;
+                                    std::ptr::write_volatile(p, sl);
+                                    stats.written += 1;
+                                }
+                            }
+                            None => {
+                                if sl.decision != Default::default() {
+                                    sl.decision = Default::default();
+                                    std::ptr::write_volatile(p, sl);
+                                    stats.cleared += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        stats
     }
 
     #[cfg(test)]
@@ -1561,6 +1730,7 @@ unsafe fn lookup_raw_v4(
             link_chain_id: sl.link_chain_id,
             qos: (sl.flags >> 4) & 7,
             _pad_tail: [0; 1],
+            decision: sl.decision,
         });
     }
     None
@@ -1629,6 +1799,7 @@ unsafe fn lookup_raw_v6(
             link_chain_id: sl.link_chain_id,
             qos: (sl.flags >> 4) & 7,
             _pad_tail: [0; 1],
+            decision: sl.decision,
         });
     }
     None
@@ -1720,6 +1891,7 @@ unsafe fn lookup_raw_v4_l2(
             link_chain_id: sl.link_chain_id,
             qos: (sl.flags >> 4) & 7,
             _pad_tail: [0; 1],
+            decision: sl.decision,
         });
     }
     None
@@ -1799,6 +1971,7 @@ unsafe fn lookup_raw_v6_l2(
             link_chain_id: sl.link_chain_id,
             qos: (sl.flags >> 4) & 7,
             _pad_tail: [0; 1],
+            decision: sl.decision,
         });
     }
     None
@@ -2063,6 +2236,7 @@ unsafe fn put_raw_v4(
         ifindex: val.ifindex,
         slot_gen: if is_wan { wan_gen } else { lan_gen },
         last_seen: 0,
+        decision: val.decision,
     };
     unsafe {
         std::ptr::write_volatile(
@@ -2191,6 +2365,7 @@ unsafe fn put_raw_v6(
         slot_gen: if is_wan { wan_gen } else { lan_gen },
         last_seen: 0,
         _pad: 0,
+        decision: val.decision,
     };
     unsafe {
         std::ptr::write_volatile(
@@ -2345,6 +2520,7 @@ unsafe fn put_raw_v4_l2(
         ifindex: val.ifindex,
         slot_gen: if is_wan { wan_gen } else { lan_gen },
         last_seen: 0,
+        decision: val.decision,
     };
     unsafe {
         std::ptr::write_volatile(
@@ -2511,6 +2687,7 @@ unsafe fn put_raw_v6_l2(
         slot_gen: if is_wan { wan_gen } else { lan_gen },
         last_seen: 0,
         _pad: 0,
+        decision: val.decision,
     };
     unsafe {
         std::ptr::write_volatile(

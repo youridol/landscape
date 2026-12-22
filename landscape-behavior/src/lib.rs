@@ -10,6 +10,7 @@ pub mod dns_security;
 pub mod dpi;
 pub mod feature_ops;
 pub mod file_dlp;
+pub mod flow_match;
 pub mod learning;
 pub mod learning_policy;
 pub mod mail_protocol_audit;

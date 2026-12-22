@@ -23,12 +23,15 @@ struct route6_cache_value {
     __u16 link_chain_id;
     u8 qos;
     u8 _pad_tail[1];
+    struct per_flow_decision_entry decision;
 };
 
 _Static_assert(sizeof(struct route6_cache_key) == 32, "route6_cache_key must be 32 bytes");
-_Static_assert(sizeof(struct route6_cache_value) == 16, "route6_cache_value must be 16 bytes");
+_Static_assert(sizeof(struct route6_cache_value) == 48, "route6_cache_value must be 48 bytes");
 _Static_assert(__builtin_offsetof(struct route6_cache_value, link_chain_id) == 12,
                "route6_cache_value link_chain_id must be at offset 12");
+_Static_assert(__builtin_offsetof(struct route6_cache_value, decision) == 16,
+               "route6_cache_value decision must be at offset 16");
 
 static __always_inline u64 rt6_hash_words(u64 a0, u64 a1, u64 a2, u64 a3) {
     u64 h0 = rt_cache_mix64(a0 ^ 0x9e3779b97f4a7c15ULL) ^ rt_cache_mix64(a1);
@@ -87,7 +90,7 @@ static __always_inline int rt6_probe_bucket(struct rt_cache_ctrl_state *st, u32 
             m &= m - 1ULL;
 
             struct rt_cache_slot_v6 __arena *sl =
-                (struct rt_cache_slot_v6 __arena *)rt_cache_arena_at(bucket_byte_off + (w << 6));
+                (struct rt_cache_slot_v6 __arena *)rt_cache_arena_at(bucket_byte_off + (w * RT_CACHE_SLOT_V6_SIZE));
             u32 sl_ports = *(volatile const u32 *)&sl->local_port;
             if (rt6_slot_addr_eq(sl, a) && (!is_l2 || (sl_ports == ports && sl->proto == proto))) {
                 bool is_pin = (pbits & (1U << w)) != 0U;
@@ -106,6 +109,7 @@ static __always_inline int rt6_probe_bucket(struct rt_cache_ctrl_state *st, u32 
                     snap.ifindex = ifidx;
                     snap.link_chain_id = sl->link_chain_id;
                     snap.qos = (u8)((fl >> 4) & 0x7U);
+                    __builtin_memcpy(&snap.decision, &sl->decision, sizeof(snap.decision));
                     found_way = w;
                     found_last = ls;
                     break;
@@ -123,7 +127,7 @@ static __always_inline int rt6_probe_bucket(struct rt_cache_ctrl_state *st, u32 
         if (unlikely(found_last == 0U || (ref_thr != 0U && (u32)(now - found_last) > ref_thr))) {
             struct rt_cache_slot_v6 __arena *sl =
                 (struct rt_cache_slot_v6 __arena *)rt_cache_arena_at(bucket_byte_off +
-                                                                     (found_way << 6));
+                                                                     (found_way * RT_CACHE_SLOT_V6_SIZE));
             sl->last_seen = now ? now : 1U;
         }
 
@@ -160,14 +164,14 @@ static __always_inline bool rt_cache_lookup_v6(const struct in6_addr *local_addr
         u32 b2 = (u32)h2 & (RT_CACHE_BUCKETS - 1U);
         u8 tag2 = (u8)(h2 >> 56) | 0x80U;
         if (rt6_probe_bucket(st, RT_CACHE_TBL_V6_L2, b2,
-                             RT_CACHE_OFF_V6_L2 + ((b2 * RT_CACHE_WAYS) << 6), tag2, true, a, ports,
+                             RT_CACHE_OFF_V6_L2 + ((b2 * RT_CACHE_WAYS) * RT_CACHE_SLOT_V6_SIZE), tag2, true, a, ports,
                              proto, now, lan_gen, wan_gen, out) == 0)
             return true;
     }
 
     u8 tag1 = (u8)(h1 >> 56) | 0x80U;
     return rt6_probe_bucket(st, RT_CACHE_TBL_V6_L1, b1,
-                            RT_CACHE_OFF_V6_L1 + ((b1 * RT_CACHE_WAYS) << 6), tag1, false, a, 0U,
+                            RT_CACHE_OFF_V6_L1 + ((b1 * RT_CACHE_WAYS) * RT_CACHE_SLOT_V6_SIZE), tag1, false, a, 0U,
                             0U, now, lan_gen, wan_gen, out) == 0;
 }
 
@@ -209,7 +213,7 @@ rt6_write_entry_checked(const struct in6_addr *local_addr, const struct in6_addr
     u32 lan_ttl = *(volatile const u32 *)&st->cfg.lan_ttl;
     u32 wan_ttl = *(volatile const u32 *)&st->cfg.wan_ttl;
 
-    u32 bucket_byte_off = arena_base_off + ((bidx * RT_CACHE_WAYS) << 6);
+    u32 bucket_byte_off = arena_base_off + ((bidx * RT_CACHE_WAYS) * RT_CACHE_SLOT_V6_SIZE);
     u32 hand = (u32)((s >> 53) & 7ULL);
     u8 pbits = (u8)(s >> 56);
     u8 rbits = *(volatile u8 *)&st->ref_masks[flat_idx];
@@ -235,7 +239,7 @@ rt6_write_entry_checked(const struct in6_addr *local_addr, const struct in6_addr
         u32 w = rt_cache_first_way64(m);
         m &= m - 1ULL;
         struct rt_cache_slot_v6 __arena *sl =
-            (struct rt_cache_slot_v6 __arena *)rt_cache_arena_at(bucket_byte_off + (w << 6));
+            (struct rt_cache_slot_v6 __arena *)rt_cache_arena_at(bucket_byte_off + (w * RT_CACHE_SLOT_V6_SIZE));
         if (rt6_slot_addr_eq(sl, a) &&
             (!is_l2 || (*(const u32 *)&sl->local_port == ports && sl->proto == key_proto))) {
             hit_way = w;
@@ -245,7 +249,7 @@ rt6_write_entry_checked(const struct in6_addr *local_addr, const struct in6_addr
 
     if (hit_way < RT_CACHE_WAYS) {
         struct rt_cache_slot_v6 __arena *sl =
-            (struct rt_cache_slot_v6 __arena *)rt_cache_arena_at(bucket_byte_off + (hit_way << 6));
+            (struct rt_cache_slot_v6 __arena *)rt_cache_arena_at(bucket_byte_off + (hit_way * RT_CACHE_SLOT_V6_SIZE));
         bool slot_pin = (pbits & (1U << hit_way)) != 0U;
         u32 sl_ls = sl->last_seen;
         bool live_pin = slot_pin && sl->gen == wan_gen &&
@@ -306,7 +310,7 @@ rt6_write_entry_checked(const struct in6_addr *local_addr, const struct in6_addr
                 if (!(lan_mask & (1U << w))) continue;
                 struct rt_cache_slot_v6 __arena *sl =
                     (struct rt_cache_slot_v6 __arena *)rt_cache_arena_at(bucket_byte_off +
-                                                                         (w << 6));
+                                                                         (w * RT_CACHE_SLOT_V6_SIZE));
                 u32 idle = (u32)(now - sl->last_seen);
                 u32 score;
                 if (sl->gen != lan_gen || sl->ifindex == 0U || (lan_ttl != 0U && idle > lan_ttl)) {
@@ -329,7 +333,7 @@ rt6_write_entry_checked(const struct in6_addr *local_addr, const struct in6_addr
             for (u32 w = 0; w < RT_CACHE_WAYS; w++) {
                 struct rt_cache_slot_v6 __arena *sl =
                     (struct rt_cache_slot_v6 __arena *)rt_cache_arena_at(bucket_byte_off +
-                                                                         (w << 6));
+                                                                         (w * RT_CACHE_SLOT_V6_SIZE));
                 if (sl->gen != wan_gen || (wan_ttl != 0U && (u32)(now - sl->last_seen) > wan_ttl)) {
                     pbits &= (u8) ~(1U << w);
                     exp_way = w;
@@ -352,7 +356,7 @@ rt6_write_entry_checked(const struct in6_addr *local_addr, const struct in6_addr
     victim &= 7U;
     {
         struct rt_cache_slot_v6 __arena *sl =
-            (struct rt_cache_slot_v6 __arena *)rt_cache_arena_at(bucket_byte_off + (victim << 6));
+            (struct rt_cache_slot_v6 __arena *)rt_cache_arena_at(bucket_byte_off + (victim * RT_CACHE_SLOT_V6_SIZE));
         if (is_l2 && hit_way == RT_CACHE_WAYS && was_occupied) {
             const u64 __arena *ow = (const u64 __arena *)&sl->local_addr;
             old_b1 = (u32)rt6_hash_words(ow[0], ow[1], ow[2], ow[3]) & (RT_CACHE_BUCKETS - 1U);

@@ -1,10 +1,12 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use axum::extract::State;
+use chrono::{Datelike, Timelike};
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
 use landscape_common::behavior::{
-    AclL7Action, AclL7Rule, DecisionRule, DecisionTableResponse, PerFlowDecisionEntry,
-    compile_decision_table,
+    AclL7Action, AclL7Rule, DecisionTableResponse, FlowDescriptor, PerFlowDecisionEntry,
+    RuleMatchShape, rule_matches_flow, stable_protocol_id,
 };
 use landscape_common::database::store::ConfigStore;
 use utoipa_axum::router::OpenApiRouter;
@@ -15,6 +17,7 @@ use crate::api::LandscapeApiResp;
 use crate::error::LandscapeApiResult;
 
 static DECISION_TABLE: OnceLock<Mutex<Vec<PerFlowDecisionEntry>>> = OnceLock::new();
+static DECISION_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn table() -> &'static Mutex<Vec<PerFlowDecisionEntry>> {
     DECISION_TABLE.get_or_init(|| Mutex::new(Vec::new()))
@@ -34,32 +37,34 @@ fn action_code(action: AclL7Action) -> u8 {
     }
 }
 
-fn protocol_id(protocols: &[String]) -> u32 {
-    let first = protocols.first().map(String::as_str).unwrap_or("");
-    let mut h: u32 = 5381;
-    for b in first.bytes() {
-        h = h.wrapping_mul(33).wrapping_add(b as u32);
-    }
-    h
+fn rule_id32(rule: &AclL7Rule) -> u32 {
+    (rule.id.as_u128() & 0xffff_ffff) as u32
 }
 
-fn compile_from_rules(rules: &[AclL7Rule]) -> Vec<PerFlowDecisionEntry> {
-    let decision_rules: Vec<DecisionRule> = rules
-        .iter()
-        .map(|r| DecisionRule {
-            rule_id: (r.id.as_u128() & 0xffff_ffff) as u32,
-            prio: r.prio,
-            enable: r.enable,
-            action: action_code(r.action),
-            protocol_id: protocol_id(&r.protocols),
-            on_unclassified: r.on_unclassified,
-            enforcement_point: r.enforcement_point,
-            version: 0,
-            valid_until: r.valid_until.unwrap_or(0.0) as u64,
-            rate_limit_ref: 0,
-        })
-        .collect();
-    compile_decision_table(&decision_rules)
+fn minute_of_week_now() -> u32 {
+    let now = chrono::Local::now();
+    now.weekday().num_days_from_monday() * 24 * 60 + now.hour() * 60 + now.minute()
+}
+
+fn decision_entry_for(rule: &AclL7Rule, epoch: u64) -> PerFlowDecisionEntry {
+    PerFlowDecisionEntry {
+        protocol_id: rule.protocols.first().map(|p| stable_protocol_id(p)).unwrap_or(0),
+        action: action_code(rule.action),
+        classification_status: 0,
+        enforcement_point: rule.enforcement_point.code(),
+        rule_id: rule_id32(rule),
+        version: epoch.min(u32::MAX as u64) as u32,
+        valid_until: rule.valid_until.map(|v| v as u64).unwrap_or(0),
+        rate_limit_ref: 0,
+        _padding0: 0,
+        _padding1: 0,
+    }
+}
+
+fn compile_from_rules(rules: &[AclL7Rule], epoch: u64) -> Vec<PerFlowDecisionEntry> {
+    let mut enabled: Vec<&AclL7Rule> = rules.iter().filter(|r| r.enable).collect();
+    enabled.sort_by_key(|r| (r.prio, r.id));
+    enabled.into_iter().map(|r| decision_entry_for(r, epoch)).collect()
 }
 
 #[utoipa::path(
@@ -72,14 +77,41 @@ async fn apply_decision_table(
     State(state): State<LandscapeApp>,
 ) -> LandscapeApiResult<DecisionTableResponse> {
     let rules = state.managed.acl_l7_rule_store.list().await?;
-    let entries = compile_from_rules(&rules);
-    let count = entries.len() as u32;
-    // Upstream 8faf0d78 重构了 route cache 的 map 结构与 pinned 路径，
-    // 本地 behavior 的 per-flow decision 写 rt4_cache 需要重新适配；
-    // 本轮以上游为准，先只维护内存决策表，written 恒为 0。
-    let written: u32 = 0;
+    let epoch = DECISION_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    let entries = compile_from_rules(&rules, epoch);
+    let now_ms = landscape_common::utils::time::get_f64_timestamp();
+    let minute_of_week = minute_of_week_now();
+    let stats = state.route_cache.apply_flow_decisions(|flow| {
+        let descriptor = FlowDescriptor {
+            source_ip: flow.source.to_string(),
+            destination_ip: flow.destination.to_string(),
+            protocol_id: None,
+            minute_of_week: Some(minute_of_week),
+        };
+        for rule in rules.iter().filter(|r| r.enable) {
+            let shape = RuleMatchShape {
+                protocols: &rule.protocols,
+                match_set: &rule.match_set,
+                source: &rule.source,
+                destination: &rule.destination,
+                schedule: &rule.schedule,
+                valid_until: rule.valid_until,
+            };
+            if rule_matches_flow(&shape, &descriptor, now_ms) {
+                return Some(decision_entry_for(rule, epoch));
+            }
+        }
+        None
+    });
     *table().lock().unwrap() = entries.clone();
-    LandscapeApiResp::success(DecisionTableResponse { count, entries, written })
+    LandscapeApiResp::success(DecisionTableResponse {
+        count: entries.len() as u32,
+        entries,
+        written: stats.written,
+        matched: stats.matched,
+        cleared: stats.cleared,
+        epoch,
+    })
 }
 
 #[utoipa::path(
@@ -91,7 +123,14 @@ async fn apply_decision_table(
 async fn get_decision_table() -> LandscapeApiResult<DecisionTableResponse> {
     let entries = table().lock().unwrap().clone();
     let count = entries.len() as u32;
-    LandscapeApiResp::success(DecisionTableResponse { count, entries, written: 0 })
+    LandscapeApiResp::success(DecisionTableResponse {
+        count,
+        entries,
+        written: 0,
+        matched: 0,
+        cleared: 0,
+        epoch: DECISION_EPOCH.load(Ordering::SeqCst),
+    })
 }
 
 #[cfg(test)]
@@ -105,6 +144,41 @@ mod tests {
         assert_eq!(action_code(AclL7Action::Mark), 2);
         assert_eq!(action_code(AclL7Action::RateLimit), 3);
         assert_eq!(action_code(AclL7Action::Redirect), 4);
-        assert_eq!(protocol_id(&["p.video.short".into()]), protocol_id(&["p.video.short".into()]));
+    }
+
+    #[test]
+    fn compile_from_rules_sorts_enabled_rules_by_prio() {
+        let mut a = rule();
+        a.prio = 20;
+        let mut b = rule();
+        b.prio = 10;
+        let entries = compile_from_rules(&[a, b], 3);
+        assert_eq!(entries[0].version, 3);
+        assert_eq!(entries.len(), 2);
+    }
+
+    fn rule() -> AclL7Rule {
+        AclL7Rule {
+            id: uuid::Uuid::new_v4(),
+            enable: true,
+            name: "r".into(),
+            prio: 1,
+            action: AclL7Action::Block,
+            enforcement_point: Default::default(),
+            on_unclassified: Default::default(),
+            rate_limit_scope: Default::default(),
+            match_set: Default::default(),
+            protocols: vec![],
+            protocol_names: vec![],
+            protocol_ref_status: vec![],
+            object_ref_status: vec![],
+            reference_warnings: vec![],
+            source: String::new(),
+            destination: String::new(),
+            schedule: vec![],
+            valid_until: None,
+            remark: String::new(),
+            update_at: 0.0,
+        }
     }
 }

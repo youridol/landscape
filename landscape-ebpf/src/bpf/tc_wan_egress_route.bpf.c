@@ -94,6 +94,7 @@ static __noinline int tc_route4_wan_egress_search_sub(struct __sk_buff *skb,
                             context->l4_protocol, &target)) {
         return WAN_SEARCH_MISS;
     }
+    if (per_flow_decision_blocks(&target.decision)) return WAN_SEARCH_DROP;
 
     if (target.is_pinned) {
         if (target.ifindex == 0) {
@@ -214,6 +215,7 @@ static __noinline int tc_route6_wan_egress_search_sub(struct __sk_buff *skb,
                             context->l4_protocol, &target)) {
         return WAN_SEARCH_MISS;
     }
+    if (per_flow_decision_blocks(&target.decision)) return WAN_SEARCH_DROP;
 
     if (target.is_pinned) {
         if (target.ifindex == 0) {

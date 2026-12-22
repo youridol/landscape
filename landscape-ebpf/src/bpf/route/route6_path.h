@@ -429,6 +429,9 @@ static __always_inline int route6_search_cache_in_lan(struct __sk_buff *skb,
                             context->l4_protocol, &target)) {
         return TC_ACT_OK;
     }
+    if (per_flow_decision_blocks(&target.decision)) {
+        return TC_ACT_SHOT;
+    }
 
     if (target.is_pinned) {
         if (target.ifindex == 0) {

@@ -1394,3 +1394,117 @@ fn xdp_lan_route_fib_fallback_v6() {
             .output();
     }
 }
+
+#[test]
+fn xdp_lan_route_per_flow_decision_block_drops_and_allow_passes() {
+    const LAN_HOST: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+    const REMOTE: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+    const WAN_IFINDEX: u32 = 42;
+    const CHAIN: u32 = 9;
+    const XDP_DROP: u32 = 1;
+    const XDP_PASS: u32 = 2;
+
+    let share_pin = crate::tests::isolated_pin_root("xdp-lr-decision-block");
+    let maps = crate::tests::init_shared_maps_for_test(&share_pin);
+
+    let mut cache_value = Route4CacheValue {
+        xdp_redirect_able: 1,
+        ifindex: WAN_IFINDEX,
+        link_chain_id: CHAIN as u16,
+        is_docker: 1,
+        ..Default::default()
+    };
+    cache_value.decision.action = 1; // PER_FLOW_ACTION_BLOCK
+    put_rt4_cache_l2_entry(&maps, WAN_CACHE, LAN_HOST, REMOTE, 12345, 443, 6, cache_value);
+
+    let mut lr_b = XdpLanRouteSkelBuilder::default();
+    lr_b.object_builder_mut().pin_root_path(&share_pin).unwrap();
+    let mut lr_obj = std::mem::MaybeUninit::uninit();
+    let mut lr_open = lr_b.open(&mut lr_obj).unwrap();
+    maps.reuse_route_cache(&mut lr_open.maps.rt_cache_ctrl_map, &mut lr_open.maps.rt_cache_arena);
+    let lr = lr_open.load().unwrap();
+
+    const META_SIZE: usize = 12;
+    let pkt = simple_ipv4_tcp(LAN_HOST, REMOTE);
+    let mut input = vec![0u8; META_SIZE + pkt.len()];
+    input[META_SIZE..].copy_from_slice(&pkt);
+    let mut ctx = XdpMd {
+        data: META_SIZE as u32,
+        data_end: input.len() as u32,
+        data_meta: 0,
+        ingress_ifindex: 3,
+        ..Default::default()
+    };
+    let mut out = vec![0u8; input.len() + 256];
+    let mut run = || {
+        lr.progs
+            .xdp_route4_lan_ingress
+            .test_run(ProgramInput {
+                data_in: Some(&input),
+                data_out: Some(&mut out),
+                context_in: Some(ctx.as_mut_bytes()),
+                ..Default::default()
+            })
+            .expect("run xdp_lan_route")
+            .return_value as u32
+    };
+
+    assert_eq!(run(), XDP_DROP, "decision.action=BLOCK must drop the cached flow");
+    cache_value.decision.action = 0; // PER_FLOW_ACTION_ALLOW -> 恢复默认
+    put_rt4_cache_l2_entry(&maps, WAN_CACHE, LAN_HOST, REMOTE, 12345, 443, 6, cache_value);
+    assert_eq!(run(), XDP_PASS, "decision.action=ALLOW must forward again");
+}
+
+#[test]
+fn route_cache_apply_flow_decisions_writes_and_clears_matched_slots() {
+    let share_pin = crate::tests::isolated_pin_root("route-cache-apply-decisions");
+    let maps = crate::tests::init_shared_maps_for_test(&share_pin);
+    let lan_host = Ipv4Addr::new(10, 0, 0, 1);
+    let remote = Ipv4Addr::new(203, 0, 113, 1);
+    put_rt4_cache_l2_entry(
+        &maps,
+        LAN_CACHE,
+        lan_host,
+        remote,
+        12345,
+        443,
+        6,
+        Route4CacheValue {
+            xdp_redirect_able: 1,
+            ifindex: 42,
+            link_chain_id: 9,
+            ..Default::default()
+        },
+    );
+
+    let mut found = 0u32;
+    let stats = maps.route_cache.apply_flow_decisions(|key| {
+        if key.source == std::net::IpAddr::V4(lan_host) {
+            found += 1;
+            Some(landscape_common::behavior::PerFlowDecisionEntry {
+                protocol_id: 7,
+                action: 1,
+                classification_status: 1,
+                enforcement_point: 1,
+                rule_id: 99,
+                version: 3,
+                ..Default::default()
+            })
+        } else {
+            None
+        }
+    });
+    assert!(found >= 1);
+    assert!(stats.matched >= 1);
+    assert!(stats.written >= 1);
+    let got = lookup_rt4_cache_l2_typed(&maps, LAN_CACHE, lan_host, remote, 12345, 443, 6)
+        .expect("cache entry");
+    assert_eq!(got.decision.action, 1);
+    assert_eq!(got.decision.rule_id, 99);
+
+    let stats = maps.route_cache.apply_flow_decisions(|_| None);
+    assert!(stats.cleared >= 1);
+    let got = lookup_rt4_cache_l2_typed(&maps, LAN_CACHE, lan_host, remote, 12345, 443, 6)
+        .expect("cache entry");
+    assert_eq!(got.decision.action, 0);
+}

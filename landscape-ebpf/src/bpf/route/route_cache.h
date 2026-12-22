@@ -7,6 +7,7 @@
 
 #include "base/landscape.h"
 #include "map/arena.h"
+#include "route/per_flow_decision.h"
 
 #define RT_CACHE_SLOTS 65536U
 #define RT_CACHE_WAYS 8U
@@ -18,12 +19,15 @@
 #define RT_CACHE_TBL_V6_L1 2U
 #define RT_CACHE_TBL_V6_L2 3U
 
+#define RT_CACHE_SLOT_V4_SIZE 64U
+#define RT_CACHE_SLOT_V6_SIZE 96U
+
 #define RT_CACHE_OFF_V4_L1 0U
-#define RT_CACHE_OFF_V4_L2 (RT_CACHE_SLOTS * 32U)
-#define RT_CACHE_OFF_V6_L1 (RT_CACHE_OFF_V4_L2 + RT_CACHE_SLOTS * 32U)
-#define RT_CACHE_OFF_V6_L2 (RT_CACHE_OFF_V6_L1 + RT_CACHE_SLOTS * 64U)
-#define RT_CACHE_ARENA_BYTES (RT_CACHE_OFF_V6_L2 + RT_CACHE_SLOTS * 64U) /* 12 MiB */
-#define RT_CACHE_ARENA_PAGES (RT_CACHE_ARENA_BYTES / 4096U)              /* 3072 pages */
+#define RT_CACHE_OFF_V4_L2 (RT_CACHE_SLOTS * RT_CACHE_SLOT_V4_SIZE)
+#define RT_CACHE_OFF_V6_L1 (RT_CACHE_OFF_V4_L2 + RT_CACHE_SLOTS * RT_CACHE_SLOT_V4_SIZE)
+#define RT_CACHE_OFF_V6_L2 (RT_CACHE_OFF_V6_L1 + RT_CACHE_SLOTS * RT_CACHE_SLOT_V6_SIZE)
+#define RT_CACHE_ARENA_BYTES (RT_CACHE_OFF_V6_L2 + RT_CACHE_SLOTS * RT_CACHE_SLOT_V6_SIZE) /* 20 MiB */
+#define RT_CACHE_ARENA_PAGES (RT_CACHE_ARENA_BYTES / 4096U)                                /* 5120 pages */
 
 #define RT_SLOT_FLAG_PINNED 0x01U
 #define RT_SLOT_FLAG_HAS_MAC 0x02U
@@ -47,8 +51,10 @@ struct rt_cache_slot_v4 {
     __u32 ifindex;
     __u32 gen;
     __u32 last_seen;
+    struct per_flow_decision_entry decision;
 };
-_Static_assert(sizeof(struct rt_cache_slot_v4) == 32, "rt_cache_slot_v4 must be 32 bytes");
+_Static_assert(sizeof(struct rt_cache_slot_v4) == RT_CACHE_SLOT_V4_SIZE,
+               "rt_cache_slot_v4 size mismatch");
 
 struct rt_cache_slot_v6 {
     struct in6_addr local_addr;
@@ -63,8 +69,10 @@ struct rt_cache_slot_v6 {
     __u32 gen;
     __u32 last_seen;
     __u64 _pad;
+    struct per_flow_decision_entry decision;
 };
-_Static_assert(sizeof(struct rt_cache_slot_v6) == 64, "rt_cache_slot_v6 must be 64 bytes");
+_Static_assert(sizeof(struct rt_cache_slot_v6) == RT_CACHE_SLOT_V6_SIZE,
+               "rt_cache_slot_v6 size mismatch");
 
 struct rt_cache_cfg {
     __u32 lan_gen;

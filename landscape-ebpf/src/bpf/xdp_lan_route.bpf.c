@@ -506,6 +506,7 @@ static __noinline int xdp_route4_search_cache_sub(struct xdp_md *ctx,
                             context->l4_protocol, &target)) {
         return 0;
     }
+    if (per_flow_decision_blocks(&target.decision)) return XDP_DROP;
 
     if (target.is_pinned || target.ifindex != 0) {
         if (!target.ifindex) return XDP_DROP;
@@ -541,6 +542,7 @@ static __noinline int xdp_route6_search_cache_sub(struct xdp_md *ctx,
                             context->l4_protocol, &target)) {
         return 0;
     }
+    if (per_flow_decision_blocks(&target.decision)) return XDP_DROP;
 
     if (target.is_pinned || target.ifindex != 0) {
         if (!target.ifindex) return XDP_DROP;

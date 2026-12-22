@@ -7,8 +7,9 @@ pub use landscape_behavior::conflict::{
 };
 pub use landscape_behavior::decision::PerFlowDecisionEntry;
 pub use landscape_behavior::decision_compile::{
-    DecisionRule, EnforcementPoint, OnUnclassified, compile_decision_table,
+    DecisionRule, EnforcementPoint, OnUnclassified, compile_decision_table, stable_protocol_id,
 };
+pub use landscape_behavior::flow_match::{FlowDescriptor, RuleMatchShape, rule_matches_flow};
 pub use landscape_behavior::learning::{
     LearnedFeature, LearnedFeatureStatus, ObservationAggregate, ObservationKey, ObservationWindow,
     learned_feature_fingerprint,
@@ -232,6 +233,12 @@ pub struct DecisionTableResponse {
     pub entries: Vec<PerFlowDecisionEntry>,
     #[serde(default)]
     pub written: u32,
+    #[serde(default)]
+    pub matched: u32,
+    #[serde(default)]
+    pub cleared: u32,
+    #[serde(default)]
+    pub epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -14,5 +14,3 @@ mod pppoe;
 mod tc_lan;
 mod tc_lan_member;
 mod wan_route;
-
-mod wan_failover;

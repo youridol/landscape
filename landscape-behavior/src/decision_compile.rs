@@ -64,6 +64,16 @@ pub enum PolicyPlane {
     BehaviorPlane,
 }
 
+/// 协议稳定 ID 的数值形式（写入 per-flow decision entry 的 `protocol_id`）。
+/// djb2：与旧 `decision.rs` 的 hash 保持同值，compiler 与 matcher 只此一处。
+pub fn stable_protocol_id(protocol: &str) -> u32 {
+    let mut h: u32 = 5381;
+    for b in protocol.bytes() {
+        h = h.wrapping_mul(33).wrapping_add(b as u32);
+    }
+    h
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionRule {
     pub rule_id: u32,
@@ -306,6 +316,13 @@ mod tests {
         assert!(is_valid_action(PER_FLOW_ACTION_RATE_LIMIT));
         assert!(is_valid_action(PER_FLOW_ACTION_REDIRECT));
         assert!(!is_valid_action(99));
+    }
+
+    #[test]
+    fn stable_protocol_id_is_deterministic_djb2() {
+        assert_eq!(stable_protocol_id("a"), 177670);
+        assert_eq!(stable_protocol_id("a"), stable_protocol_id("a"));
+        assert_ne!(stable_protocol_id("a"), stable_protocol_id("b"));
     }
 
     #[test]
