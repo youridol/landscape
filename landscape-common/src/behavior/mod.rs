@@ -308,3 +308,23 @@ pub struct BehaviorTerminalPatch {
     #[serde(default)]
     pub shared_flag: Option<bool>,
 }
+
+/// `/api/v1/behavior/learning-policy/features` 的一页。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct LearnedFeaturePage {
+    pub items: Vec<LearnedFeature>,
+    pub total: u64,
+    pub page: u32,
+    pub page_size: u32,
+}
+
+/// 自学习特征按状态统计。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct LearnedFeatureStats {
+    pub total: u64,
+    pub provisional: u64,
+    pub confirmed: u64,
+    pub deprecated: u64,
+}

@@ -140,6 +140,7 @@ pub(crate) async fn build_app(
     let acl_l7_rule_store = db_store_provider.acl_l7_rule_store();
     let behavior_runtime_state_store = db_store_provider.behavior_runtime_state_store();
     let behavior_terminal_store = db_store_provider.behavior_terminal_store();
+    let learned_feature_store = db_store_provider.learned_feature_store();
 
     let dns_redirect_service = startup_phase!(
         "dns_redirect_service.new",
@@ -436,6 +437,7 @@ pub(crate) async fn build_app(
             acl_l7_rule_store,
             behavior_runtime_state_store,
             behavior_terminal_store,
+            learned_feature_store,
             geo_site_service,
             geo_ip_service,
             firewall_blacklist_service,

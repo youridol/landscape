@@ -8,6 +8,7 @@ use crate::auth::get_auth_openapi_router;
 use crate::behavior::acl_l7::get_acl_l7_rule_paths;
 use crate::behavior::audit::get_audit_paths;
 use crate::behavior::decision::get_decision_paths;
+use crate::behavior::learning_policy::get_learning_policy_paths;
 use crate::behavior::modules::get_behavior_module_paths;
 use crate::behavior::protocol_tree::get_protocol_tree_paths;
 use crate::behavior::reference::get_reference_catalog_paths;
@@ -236,6 +237,7 @@ pub fn build_behavior_openapi_router() -> OpenApiRouter<LandscapeApp> {
         .merge(get_reference_catalog_paths())
         .merge(get_behavior_module_paths())
         .merge(get_terminal_paths())
+        .merge(get_learning_policy_paths())
 }
 
 /// /nat — static NAT mappings

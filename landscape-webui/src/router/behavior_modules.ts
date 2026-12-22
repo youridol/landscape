@@ -1,6 +1,13 @@
 import type { RouteRecordRaw } from "vue-router";
+import type { Component } from "vue";
 import BehaviorModuleView from "@/views/behavior/BehaviorModuleView.vue";
 import TerminalModule from "@/views/behavior/modules/TerminalModule.vue";
+import LearningPolicyModule from "@/views/behavior/modules/LearningPolicyModule.vue";
+
+const MODULE_COMPONENTS: Partial<Record<BehaviorModuleId, Component>> = {
+  terminal: TerminalModule,
+  learning_policy: LearningPolicyModule,
+};
 
 /** 16 个零生产入口行为模块的 id（与 /api/v1/behavior/modules 一致）。 */
 export const BEHAVIOR_MODULE_IDS = [
@@ -48,7 +55,7 @@ export const behaviorModuleRoutes: RouteRecordRaw[] = BEHAVIOR_MODULE_IDS.map(
   (id) => ({
     path: BEHAVIOR_MODULE_PATHS[id],
     name: `routes.behavior-module-${id}`,
-    component: id === "terminal" ? TerminalModule : BehaviorModuleView,
+    component: MODULE_COMPONENTS[id] ?? BehaviorModuleView,
     meta: { moduleId: id },
   }),
 );

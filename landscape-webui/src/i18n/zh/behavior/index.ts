@@ -123,4 +123,20 @@ export default {
     filter: { all: "全部" },
     events: { title: "上下线记录", time: "时间", kind: "类型" },
   },
+  learning_policy: {
+    title: "自学习策略",
+    search_placeholder: "搜索指纹 / 协议",
+    search: "搜索",
+    deprecate: "软删除",
+    columns: {
+      protocol: "协议",
+      fingerprint: "指纹",
+      status: "状态",
+      observations: "观测数",
+      confidence: "置信度",
+      actions: "操作",
+    },
+    stats: { total: "合计", provisional: "临时", confirmed: "确认", deprecated: "已废弃" },
+    filter: { all: "全部" },
+  },
 };

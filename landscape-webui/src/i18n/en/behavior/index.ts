@@ -123,4 +123,20 @@ export default {
     filter: { all: "All" },
     events: { title: "Online / offline events", time: "Time", kind: "Kind" },
   },
+  learning_policy: {
+    title: "Learning Policy",
+    search_placeholder: "Search fingerprint / protocol",
+    search: "Search",
+    deprecate: "Deprecate",
+    columns: {
+      protocol: "Protocol",
+      fingerprint: "Fingerprint",
+      status: "Status",
+      observations: "Observations",
+      confidence: "Confidence",
+      actions: "Actions",
+    },
+    stats: { total: "Total", provisional: "Provisional", confirmed: "Confirmed", deprecated: "Deprecated" },
+    filter: { all: "All" },
+  },
 };

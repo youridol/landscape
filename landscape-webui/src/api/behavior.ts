@@ -27,6 +27,12 @@ import {
   patchTerminal,
   upsertTerminal,
 } from "@landscape-router/types/api/behavior-terminal/behavior-terminal";
+import {
+  listLearnedFeatures,
+  upsertLearnedFeature,
+  deprecateLearnedFeature,
+  learningPolicyStats,
+} from "@landscape-router/types/api/behavior-learning-policy/behavior-learning-policy";
 import type {
   AclL7BatchResult,
   AclL7Conflict,
@@ -43,6 +49,10 @@ import type {
   TerminalEvent,
   ListTerminalsParams,
   ListTerminalEventsParams,
+  LearnedFeature,
+  LearnedFeaturePage,
+  LearnedFeatureStats,
+  ListLearnedFeaturesParams,
   GetAclL7RulesParams,
   GetAuditAggParams,
   GetAuditEventsParams,
@@ -164,4 +174,26 @@ export async function upsert_terminal(
   terminal: BehaviorTerminal,
 ): Promise<BehaviorTerminal> {
   return upsertTerminal(terminal);
+}
+
+export async function get_learned_features(
+  params?: ListLearnedFeaturesParams,
+): Promise<LearnedFeaturePage> {
+  return listLearnedFeatures(params);
+}
+
+export async function upsert_learned_feature(
+  feature: LearnedFeature,
+): Promise<LearnedFeature> {
+  return upsertLearnedFeature(feature);
+}
+
+export async function deprecate_learned_feature(
+  fingerprint: string,
+): Promise<LearnedFeature> {
+  return deprecateLearnedFeature(fingerprint);
+}
+
+export async function get_learning_policy_stats(): Promise<LearnedFeatureStats> {
+  return learningPolicyStats();
 }
