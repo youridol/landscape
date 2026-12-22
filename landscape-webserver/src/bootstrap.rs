@@ -141,6 +141,7 @@ pub(crate) async fn build_app(
     let behavior_runtime_state_store = db_store_provider.behavior_runtime_state_store();
     let behavior_terminal_store = db_store_provider.behavior_terminal_store();
     let learned_feature_store = db_store_provider.learned_feature_store();
+    let behavior_module_record_store = db_store_provider.behavior_module_record_store();
 
     let dns_redirect_service = startup_phase!(
         "dns_redirect_service.new",
@@ -438,6 +439,7 @@ pub(crate) async fn build_app(
             behavior_runtime_state_store,
             behavior_terminal_store,
             learned_feature_store,
+            behavior_module_record_store,
             geo_site_service,
             geo_ip_service,
             firewall_blacklist_service,

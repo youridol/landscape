@@ -300,6 +300,12 @@ impl LandscapeDBServiceProvider {
     pub fn behavior_terminal_store(&self) -> crate::behavior_terminal::BehaviorTerminalRepository {
         crate::behavior_terminal::BehaviorTerminalRepository::new(self.database.clone())
     }
+
+    pub fn behavior_module_record_store(
+        &self,
+    ) -> crate::behavior_module_record::BehaviorModuleRecordRepository {
+        crate::behavior_module_record::BehaviorModuleRecordRepository::new(self.database.clone())
+    }
 }
 
 #[cfg(test)]

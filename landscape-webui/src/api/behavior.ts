@@ -33,6 +33,12 @@ import {
   deprecateLearnedFeature,
   learningPolicyStats,
 } from "@landscape-router/types/api/behavior-learning-policy/behavior-learning-policy";
+import {
+  listModuleRecords,
+  addModuleRecord,
+  updateModuleRecord,
+  deleteModuleRecord,
+} from "@landscape-router/types/api/behavior-module-records/behavior-module-records";
 import type {
   AclL7BatchResult,
   AclL7Conflict,
@@ -53,6 +59,10 @@ import type {
   LearnedFeaturePage,
   LearnedFeatureStats,
   ListLearnedFeaturesParams,
+  BehaviorModuleRecord,
+  BehaviorModuleRecordPage,
+  BehaviorModuleRecordInput,
+  ListModuleRecordsParams,
   GetAclL7RulesParams,
   GetAuditAggParams,
   GetAuditEventsParams,
@@ -196,4 +206,33 @@ export async function deprecate_learned_feature(
 
 export async function get_learning_policy_stats(): Promise<LearnedFeatureStats> {
   return learningPolicyStats();
+}
+
+export async function get_module_records(
+  module: string,
+  params?: ListModuleRecordsParams,
+): Promise<BehaviorModuleRecordPage> {
+  return listModuleRecords(module, params);
+}
+
+export async function add_module_record(
+  module: string,
+  input: BehaviorModuleRecordInput,
+): Promise<BehaviorModuleRecord> {
+  return addModuleRecord(module, input);
+}
+
+export async function update_module_record(
+  module: string,
+  id: string,
+  input: BehaviorModuleRecordInput,
+): Promise<BehaviorModuleRecord> {
+  return updateModuleRecord(module, id, input);
+}
+
+export async function delete_module_record(
+  module: string,
+  id: string,
+): Promise<boolean> {
+  return deleteModuleRecord(module, id);
 }

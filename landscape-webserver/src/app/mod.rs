@@ -119,6 +119,8 @@ pub(crate) struct ManagedServices {
     pub behavior_terminal_store: landscape_database::behavior_terminal::BehaviorTerminalRepository,
     pub learned_feature_store:
         landscape_database::learned_feature::repository::LearnedFeatureRepository,
+    pub behavior_module_record_store:
+        landscape_database::behavior_module_record::BehaviorModuleRecordRepository,
     pub geo_site_service: GeoSiteService,
     pub geo_ip_service: GeoIpService,
     pub firewall_blacklist_service: FirewallBlacklistService,

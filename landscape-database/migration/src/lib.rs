@@ -80,6 +80,7 @@ mod m20261217_050000_acl_l7_rule_rate_limit_scope;
 mod m20261217_060000_behavior_terminal;
 mod m20261222_010000_behavior_runtime_state;
 mod m20261222_020000_behavior_terminal_event;
+mod m20261222_030000_behavior_module_record;
 mod tables;
 
 pub struct Migrator;
@@ -166,6 +167,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261217_060000_behavior_terminal::Migration),
             Box::new(m20261222_010000_behavior_runtime_state::Migration),
             Box::new(m20261222_020000_behavior_terminal_event::Migration),
+            Box::new(m20261222_030000_behavior_module_record::Migration),
         ]
     }
 }

@@ -139,4 +139,12 @@ export default {
     stats: { total: "合计", provisional: "临时", confirmed: "确认", deprecated: "已废弃" },
     filter: { all: "全部" },
   },
+  module_records: {
+    add: "新增记录",
+    update: "保存修改",
+    saved: "已保存",
+    save_failed: "保存失败：payload 需为合法 JSON",
+    payload_placeholder: "记录 payload（JSON）",
+    columns: { payload: "内容", updated: "更新时间", actions: "操作" },
+  },
 };

@@ -35,6 +35,10 @@ fn catalog() -> &'static CatalogFile {
     })
 }
 
+pub fn is_known_module(module: &str) -> bool {
+    catalog().modules.iter().any(|m| m.id == module)
+}
+
 fn module_configs() -> &'static RwLock<BTreeMap<String, BehaviorModuleConfig>> {
     static CONFIGS: OnceLock<RwLock<BTreeMap<String, BehaviorModuleConfig>>> = OnceLock::new();
     CONFIGS.get_or_init(|| RwLock::new(BTreeMap::new()))

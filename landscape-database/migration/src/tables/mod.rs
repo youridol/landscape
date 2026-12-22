@@ -31,6 +31,7 @@ pub mod lan_ipv6_v2;
 pub mod lan_network;
 
 pub mod acl_l7_rule;
+pub mod behavior_module_record;
 pub mod behavior_runtime_state;
 pub mod behavior_terminal;
 pub mod behavior_terminal_event;

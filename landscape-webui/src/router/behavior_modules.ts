@@ -1,8 +1,8 @@
 import type { RouteRecordRaw } from "vue-router";
 import type { Component } from "vue";
-import BehaviorModuleView from "@/views/behavior/BehaviorModuleView.vue";
 import TerminalModule from "@/views/behavior/modules/TerminalModule.vue";
 import LearningPolicyModule from "@/views/behavior/modules/LearningPolicyModule.vue";
+import ModuleRecordsModule from "@/views/behavior/modules/ModuleRecordsModule.vue";
 
 const MODULE_COMPONENTS: Partial<Record<BehaviorModuleId, Component>> = {
   terminal: TerminalModule,
@@ -55,7 +55,7 @@ export const behaviorModuleRoutes: RouteRecordRaw[] = BEHAVIOR_MODULE_IDS.map(
   (id) => ({
     path: BEHAVIOR_MODULE_PATHS[id],
     name: `routes.behavior-module-${id}`,
-    component: MODULE_COMPONENTS[id] ?? BehaviorModuleView,
+    component: MODULE_COMPONENTS[id] ?? ModuleRecordsModule,
     meta: { moduleId: id },
   }),
 );

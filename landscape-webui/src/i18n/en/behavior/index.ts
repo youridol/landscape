@@ -139,4 +139,12 @@ export default {
     stats: { total: "Total", provisional: "Provisional", confirmed: "Confirmed", deprecated: "Deprecated" },
     filter: { all: "All" },
   },
+  module_records: {
+    add: "Add record",
+    update: "Save changes",
+    saved: "Saved",
+    save_failed: "Save failed: payload must be valid JSON",
+    payload_placeholder: "Record payload (JSON)",
+    columns: { payload: "Payload", updated: "Updated", actions: "Actions" },
+  },
 };

@@ -328,3 +328,28 @@ pub struct LearnedFeatureStats {
     pub confirmed: u64,
     pub deprecated: u64,
 }
+
+/// 行为模块通用业务记录（模块业务数据的持久化载体）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BehaviorModuleRecord {
+    pub id: String,
+    pub module: String,
+    pub payload: String,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BehaviorModuleRecordPage {
+    pub items: Vec<BehaviorModuleRecord>,
+    pub total: u64,
+    pub page: u32,
+    pub page_size: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BehaviorModuleRecordInput {
+    pub payload: String,
+}

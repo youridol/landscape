@@ -4,6 +4,7 @@ pub mod audit_store;
 pub mod audit_tasks;
 pub mod decision;
 pub mod learning_policy;
+pub mod module_records;
 pub mod modules;
 pub mod protocol_tree;
 pub mod reference;
