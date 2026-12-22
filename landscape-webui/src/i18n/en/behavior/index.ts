@@ -5,6 +5,10 @@ export default {
     add: "Add Rule",
     search_placeholder: "Search name / remark",
     empty: "No ACL L7 rules yet",
+    apply: "Apply decisions",
+    applied:
+      "Applied: count={count} matched={matched} written={written} epoch={epoch}",
+    conflict_title: "Rule conflicts",
     columns: {
       name: "Name",
       protocol: "Protocol",
@@ -74,6 +78,7 @@ export default {
       from: "From",
       to: "To",
       export: "Export",
+      agg_title: "Hourly aggregates",
       columns: {
         time: "Time",
         event_type: "Type",
@@ -110,6 +115,11 @@ export default {
     online: "Online",
     offline: "Offline",
     toggle_shared: "Toggle shared flag",
+    add: "Add terminal",
+    add_title: "Add terminal",
+    add_saved: "Saved",
+    report_online: "Mark online",
+    report_offline: "Mark offline",
     columns: {
       name: "Name",
       brand: "Brand",
@@ -128,6 +138,9 @@ export default {
     search_placeholder: "Search fingerprint / protocol",
     search: "Search",
     deprecate: "Deprecate",
+    add: "Add feature",
+    add_title: "Add learned feature",
+    add_saved: "Saved",
     columns: {
       protocol: "Protocol",
       fingerprint: "Fingerprint",

@@ -5,6 +5,8 @@ import {
   delAclL7Rule,
   getProtocolTree,
   getAclL7Conflicts,
+  getDecisionTable,
+  applyDecisionTable,
   batchEnableAclL7Rules,
   batchDisableAclL7Rules,
   batchDeleteAclL7Rules,
@@ -92,6 +94,14 @@ export async function get_protocol_tree(params?: GetProtocolTreeParams) {
 
 export async function get_acl_l7_conflicts(): Promise<AclL7Conflict[]> {
   return getAclL7Conflicts();
+}
+
+export function get_decision_table() {
+  return getDecisionTable();
+}
+
+export function apply_decision_table() {
+  return applyDecisionTable();
 }
 
 export async function batch_enable_acl_l7_rules(

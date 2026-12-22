@@ -1,17 +1,22 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { NButton, NTag } from "naive-ui";
+import { NButton, NTag, useMessage } from "naive-ui";
 import type { DataTableColumns } from "naive-ui";
-import type { LearnedFeature } from "@landscape-router/types/api/schemas";
+import type {
+  LearnedFeature,
+  LearnedFeatureStatus,
+} from "@landscape-router/types/api/schemas";
 import {
   deprecate_learned_feature,
   get_learned_features,
   get_learning_policy_stats,
+  upsert_learned_feature,
 } from "@/api/behavior";
 import { isDeniedError } from "@/lib/behavior_module_state";
 
 const { t } = useI18n();
+const message = useMessage();
 const loading = ref(true);
 const hasError = ref(false);
 const denied = ref(false);
@@ -23,6 +28,15 @@ const statusFilter = ref("");
 const keyword = ref("");
 const stats = ref({ total: 0, provisional: 0, confirmed: 0, deprecated: 0 });
 const busy = ref("");
+const show_add = ref(false);
+const adding = ref(false);
+const add_form = ref({
+  fingerprint: "",
+  protocol_id: "",
+  status: "provisional",
+  observation_count: 0,
+  confidence: 0.5,
+});
 
 const state = computed(() => {
   if (loading.value) return "loading";
@@ -71,6 +85,28 @@ async function deprecate(row: LearnedFeature) {
     await load();
   } finally {
     busy.value = "";
+  }
+}
+
+async function submit_add() {
+  if (adding.value) return;
+  adding.value = true;
+  try {
+    await upsert_learned_feature({
+      fingerprint: add_form.value.fingerprint.trim(),
+      protocol_id: add_form.value.protocol_id.trim(),
+      status: add_form.value.status as LearnedFeatureStatus,
+      observation_count: Number(add_form.value.observation_count) || 0,
+      confidence: Number(add_form.value.confidence) || 0,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+      deprecated_at: null,
+    });
+    show_add.value = false;
+    message.success(t("behavior.learning_policy.add_saved"));
+    await load();
+  } finally {
+    adding.value = false;
   }
 }
 
@@ -176,6 +212,9 @@ onMounted(load);
         <n-button @click="search">{{
           t("behavior.learning_policy.search")
         }}</n-button>
+        <n-button type="primary" @click="show_add = true">{{
+          t("behavior.learning_policy.add")
+        }}</n-button>
       </n-flex>
       <n-empty
         v-if="state === 'empty'"
@@ -195,6 +234,48 @@ onMounted(load);
         @update:page="onPage"
       />
     </template>
+    <n-modal
+      v-model:show="show_add"
+      preset="card"
+      :title="t('behavior.learning_policy.add_title')"
+      style="width: 520px"
+    >
+      <n-form>
+        <n-form-item :label="t('behavior.learning_policy.columns.fingerprint')">
+          <n-input v-model:value="add_form.fingerprint" />
+        </n-form-item>
+        <n-form-item :label="t('behavior.learning_policy.columns.protocol')">
+          <n-input v-model:value="add_form.protocol_id" />
+        </n-form-item>
+        <n-form-item :label="t('behavior.learning_policy.columns.status')">
+          <n-select
+            v-model:value="add_form.status"
+            :options="[
+              { label: 'provisional', value: 'provisional' },
+              { label: 'confirmed', value: 'confirmed' },
+            ]"
+          />
+        </n-form-item>
+        <n-form-item
+          :label="t('behavior.learning_policy.columns.observations')"
+        >
+          <n-input-number v-model:value="add_form.observation_count" :min="0" />
+        </n-form-item>
+        <n-form-item :label="t('behavior.learning_policy.columns.confidence')">
+          <n-input-number v-model:value="add_form.confidence" :step="0.1" />
+        </n-form-item>
+      </n-form>
+      <template #footer>
+        <n-flex justify="end">
+          <n-button @click="show_add = false">{{
+            t("common.cancel")
+          }}</n-button>
+          <n-button type="primary" :loading="adding" @click="submit_add">{{
+            t("common.save")
+          }}</n-button>
+        </n-flex>
+      </template>
+    </n-modal>
   </div>
 </template>
 

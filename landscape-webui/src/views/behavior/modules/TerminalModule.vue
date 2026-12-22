@@ -1,21 +1,25 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { NButton } from "naive-ui";
+import { NButton, useMessage } from "naive-ui";
 import type { DataTableColumns } from "naive-ui";
 import type {
   BehaviorTerminal,
   TerminalEvent,
+  TerminalType,
 } from "@landscape-router/types/api/schemas";
 import {
+  add_terminal_event,
   get_terminal_events,
   get_terminal_list,
   get_terminal_stats,
   patch_terminal,
+  upsert_terminal,
 } from "@/api/behavior";
 import { isDeniedError } from "@/lib/behavior_module_state";
 
 const { t } = useI18n();
+const message = useMessage();
 const loading = ref(true);
 const hasError = ref(false);
 const denied = ref(false);
@@ -28,6 +32,16 @@ const onlineFilter = ref<"" | "online" | "offline">("");
 const stats = ref({ total: 0, online: 0, shared: 0 });
 const events = ref<TerminalEvent[]>([]);
 const savingMac = ref("");
+const show_add = ref(false);
+const adding = ref(false);
+const add_form = ref({
+  mac: "",
+  ip: "",
+  name: "",
+  brand: "",
+  model: "",
+  device_type: "pc",
+});
 
 const state = computed(() => {
   if (loading.value) return "loading";
@@ -84,6 +98,40 @@ async function toggleShared(row: BehaviorTerminal) {
   }
 }
 
+async function submit_add() {
+  if (adding.value) return;
+  adding.value = true;
+  try {
+    await upsert_terminal({
+      mac: add_form.value.mac.trim(),
+      ip: add_form.value.ip.trim(),
+      name: add_form.value.name.trim() || null,
+      brand: add_form.value.brand.trim(),
+      model: add_form.value.model.trim(),
+      device_type: add_form.value.device_type as TerminalType,
+      online: false,
+      first_seen_ms: Date.now(),
+      last_seen_ms: 0,
+      shared_flag: false,
+    });
+    show_add.value = false;
+    message.success(t("behavior.terminal.add_saved"));
+    await load();
+  } finally {
+    adding.value = false;
+  }
+}
+
+async function report_event(row: BehaviorTerminal, kind: "online" | "offline") {
+  await add_terminal_event({
+    mac: row.mac,
+    ip: row.ip,
+    kind,
+    ts_ms: Date.now(),
+  });
+  await load();
+}
+
 const columns: DataTableColumns<BehaviorTerminal> = [
   { title: "MAC", key: "mac" },
   { title: "IP", key: "ip" },
@@ -108,15 +156,27 @@ const columns: DataTableColumns<BehaviorTerminal> = [
     title: t("behavior.terminal.columns.actions"),
     key: "actions",
     render: (row) =>
-      h(
-        NButton,
-        {
-          size: "tiny",
-          loading: savingMac.value === row.mac,
-          onClick: () => toggleShared(row),
-        },
-        { default: () => t("behavior.terminal.toggle_shared") },
-      ),
+      h("div", { style: "display: flex; gap: 4px" }, [
+        h(
+          NButton,
+          {
+            size: "tiny",
+            loading: savingMac.value === row.mac,
+            onClick: () => toggleShared(row),
+          },
+          { default: () => t("behavior.terminal.toggle_shared") },
+        ),
+        h(
+          NButton,
+          { size: "tiny", onClick: () => report_event(row, "online") },
+          { default: () => t("behavior.terminal.report_online") },
+        ),
+        h(
+          NButton,
+          { size: "tiny", onClick: () => report_event(row, "offline") },
+          { default: () => t("behavior.terminal.report_offline") },
+        ),
+      ]),
   },
 ];
 
@@ -174,6 +234,9 @@ onMounted(load);
           ]"
         />
         <n-button @click="search">{{ t("behavior.terminal.search") }}</n-button>
+        <n-button type="primary" @click="show_add = true">{{
+          t("behavior.terminal.add")
+        }}</n-button>
       </n-flex>
       <n-empty
         v-if="state === 'empty'"
@@ -204,6 +267,52 @@ onMounted(load);
         :row-key="(row: TerminalEvent) => `${row.mac}-${row.ts_ms}`"
       />
     </template>
+    <n-modal
+      v-model:show="show_add"
+      preset="card"
+      :title="t('behavior.terminal.add_title')"
+      style="width: 520px"
+    >
+      <n-form>
+        <n-form-item label="MAC">
+          <n-input v-model:value="add_form.mac" />
+        </n-form-item>
+        <n-form-item label="IP">
+          <n-input v-model:value="add_form.ip" />
+        </n-form-item>
+        <n-form-item :label="t('behavior.terminal.columns.name')">
+          <n-input v-model:value="add_form.name" />
+        </n-form-item>
+        <n-form-item :label="t('behavior.terminal.columns.brand')">
+          <n-input v-model:value="add_form.brand" />
+        </n-form-item>
+        <n-form-item :label="t('behavior.terminal.columns.model')">
+          <n-input v-model:value="add_form.model" />
+        </n-form-item>
+        <n-form-item :label="t('behavior.terminal.columns.type')">
+          <n-select
+            v-model:value="add_form.device_type"
+            :options="[
+              { label: 'pc', value: 'pc' },
+              { label: 'phone', value: 'phone' },
+              { label: 'router', value: 'router' },
+              { label: 'iot', value: 'iot' },
+              { label: 'unknown', value: 'unknown' },
+            ]"
+          />
+        </n-form-item>
+      </n-form>
+      <template #footer>
+        <n-flex justify="end">
+          <n-button @click="show_add = false">{{
+            t("common.cancel")
+          }}</n-button>
+          <n-button type="primary" :loading="adding" @click="submit_add">{{
+            t("common.save")
+          }}</n-button>
+        </n-flex>
+      </template>
+    </n-modal>
   </div>
 </template>
 

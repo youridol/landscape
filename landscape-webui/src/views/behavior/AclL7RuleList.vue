@@ -4,11 +4,14 @@ import { useI18n } from "vue-i18n";
 import { NButton, useDialog, useMessage } from "naive-ui";
 import type { DataTableColumns } from "naive-ui";
 import type { AclL7Rule } from "@landscape-router/types/api/schemas";
+import type { AclL7Conflict } from "@landscape-router/types/api/schemas";
 import {
+  apply_decision_table,
   batch_delete_acl_l7_rules,
   batch_disable_acl_l7_rules,
   batch_enable_acl_l7_rules,
   delete_acl_l7_rule,
+  get_acl_l7_conflicts,
   get_acl_l7_rules,
 } from "@/api/behavior";
 import AclL7RuleEditModal from "@/components/behavior/AclL7RuleEditModal.vue";
@@ -26,6 +29,8 @@ const page_size = ref(20);
 const keyword = ref("");
 const loading = ref(false);
 const checked_ids = ref<Array<string | number>>([]);
+const conflicts = ref<AclL7Conflict[]>([]);
+const applying = ref(false);
 
 const show_edit = ref(false);
 const editing_id = ref<string | null>(null);
@@ -40,6 +45,7 @@ async function load() {
     });
     items.value = result.items;
     total.value = result.total;
+    conflicts.value = await get_acl_l7_conflicts();
   } finally {
     loading.value = false;
   }
@@ -61,6 +67,24 @@ function on_page_size(next: number) {
   page_size.value = next;
   page.value = 1;
   load();
+}
+
+async function apply_decisions() {
+  if (applying.value) return;
+  applying.value = true;
+  try {
+    const result = await apply_decision_table();
+    message.success(
+      t("behavior.acl_l7.applied", {
+        count: result.count,
+        matched: result.matched ?? 0,
+        written: result.written ?? 0,
+        epoch: result.epoch ?? 0,
+      }),
+    );
+  } finally {
+    applying.value = false;
+  }
 }
 
 function open_create() {
@@ -195,6 +219,9 @@ const columns: DataTableColumns<AclL7Rule> = [
           @clear="search"
         />
         <n-button @click="search">{{ t("common.refresh") }}</n-button>
+        <n-button :loading="applying" @click="apply_decisions">{{
+          t("behavior.acl_l7.apply")
+        }}</n-button>
         <n-button
           :disabled="checked_ids.length === 0"
           @click="run_batch('enable')"
@@ -218,6 +245,16 @@ const columns: DataTableColumns<AclL7Rule> = [
         t("behavior.acl_l7.add")
       }}</n-button>
     </n-flex>
+
+    <n-alert
+      v-if="conflicts.length > 0"
+      type="warning"
+      :title="t('behavior.acl_l7.conflict_title')"
+    >
+      <div v-for="c in conflicts" :key="c.rule_ids.join(',')">
+        {{ c.reason }}: {{ c.rule_ids.join(", ") }}
+      </div>
+    </n-alert>
 
     <n-data-table
       :columns="columns"

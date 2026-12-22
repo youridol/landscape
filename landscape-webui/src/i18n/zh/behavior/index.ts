@@ -5,6 +5,10 @@ export default {
     add: "新增规则",
     search_placeholder: "搜索名称 / 备注",
     empty: "暂无 ACL L7 规则",
+    apply: "下发决策",
+    applied:
+      "已下发 count={count} matched={matched} written={written} epoch={epoch}",
+    conflict_title: "规则冲突",
     columns: {
       name: "名称",
       protocol: "协议",
@@ -74,6 +78,7 @@ export default {
       from: "起",
       to: "止",
       export: "导出",
+      agg_title: "小时聚合",
       columns: {
         time: "时间",
         event_type: "类型",
@@ -110,6 +115,11 @@ export default {
     online: "在线",
     offline: "离线",
     toggle_shared: "切换共享标记",
+    add: "新增终端",
+    add_title: "新增终端",
+    add_saved: "已保存",
+    report_online: "记上线",
+    report_offline: "记下线",
     columns: {
       name: "名称",
       brand: "品牌",
@@ -128,6 +138,9 @@ export default {
     search_placeholder: "搜索指纹 / 协议",
     search: "搜索",
     deprecate: "软删除",
+    add: "新增特征",
+    add_title: "新增自学习特征",
+    add_saved: "已保存",
     columns: {
       protocol: "协议",
       fingerprint: "指纹",

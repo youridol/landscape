@@ -2,8 +2,15 @@
 import { onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import type { DataTableColumns } from "naive-ui";
-import type { AuditEvent } from "@landscape-router/types/api/schemas";
-import { get_audit_events, get_audit_export } from "@/api/behavior";
+import type {
+  AuditAggRow,
+  AuditEvent,
+} from "@landscape-router/types/api/schemas";
+import {
+  get_audit_agg,
+  get_audit_events,
+  get_audit_export,
+} from "@/api/behavior";
 
 const { t } = useI18n();
 const from = ref(0);
@@ -12,6 +19,8 @@ const page = ref(1);
 const limit = ref(20);
 const total = ref(0);
 const items = ref<AuditEvent[]>([]);
+const agg_items = ref<AuditAggRow[]>([]);
+const agg_total = ref(0);
 const loading = ref(false);
 
 async function load() {
@@ -25,6 +34,14 @@ async function load() {
     });
     items.value = result.items;
     total.value = result.total;
+    const agg = await get_audit_agg({
+      from: from.value,
+      to: to.value,
+      page: 1,
+      limit: 20,
+    });
+    agg_items.value = agg.items;
+    agg_total.value = agg.total;
   } finally {
     loading.value = false;
   }
@@ -79,6 +96,13 @@ const columns: DataTableColumns<AuditEvent> = [
   },
 ];
 
+const agg_columns: DataTableColumns<AuditAggRow> = [
+  { title: "rule_id", key: "rule_id" },
+  { title: "bucket_hour", key: "bucket_hour" },
+  { title: "hit_count", key: "hit_count" },
+  { title: "bytes", key: "bytes" },
+];
+
 onMounted(load);
 </script>
 
@@ -116,5 +140,15 @@ onMounted(load);
         @update:page="on_page"
       />
     </n-flex>
+
+    <h3>{{ t("behavior.acl_l7.audit.agg_title") }} ({{ agg_total }})</h3>
+    <n-data-table
+      :columns="agg_columns"
+      :data="agg_items"
+      :bordered="false"
+      :row-key="
+        (row: AuditAggRow) => String(row.rule_id) + String(row.bucket_hour)
+      "
+    />
   </n-flex>
 </template>
