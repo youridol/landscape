@@ -250,6 +250,9 @@ pub struct DecisionTableResponse {
     pub matched: u32,
     #[serde(default)]
     pub cleared: u32,
+    /// 本次 apply 扫描到的 route cache slot 数（诊断用）。
+    #[serde(default)]
+    pub scanned: u32,
     #[serde(default)]
     pub epoch: u64,
 }

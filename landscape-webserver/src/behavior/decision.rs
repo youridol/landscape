@@ -115,6 +115,7 @@ pub async fn recompile_and_apply(
         written: stats.written,
         matched: stats.matched,
         cleared: stats.cleared,
+        scanned: stats.scanned,
         epoch,
     })
 }
@@ -137,6 +138,7 @@ async fn get_decision_table(
         written: 0,
         matched: 0,
         cleared: 0,
+        scanned: 0,
         epoch,
     })
 }
