@@ -4,11 +4,12 @@ import { useRoute } from "vue-router";
 import { useI18n } from "vue-i18n";
 import { NButton } from "naive-ui";
 import type { DataTableColumns } from "naive-ui";
-import type { BehaviorModuleRecord } from "@landscape-router/types/api/schemas";
+import type { BehaviorModuleOverview, BehaviorModuleRecord } from "@landscape-router/types/api/schemas";
 import {
   add_module_record,
   delete_module_record,
   get_module_records,
+  get_behavior_module_overview,
   update_module_record,
 } from "@/api/behavior";
 import { isDeniedError } from "@/lib/behavior_module_state";
@@ -20,6 +21,7 @@ const loading = ref(true);
 const hasError = ref(false);
 const denied = ref(false);
 const items = ref<BehaviorModuleRecord[]>([]);
+const overview = ref<BehaviorModuleOverview | null>(null);
 const total = ref(0);
 const page = ref(1);
 const pageSize = ref(20);
@@ -46,6 +48,7 @@ async function load() {
     });
     items.value = res.items;
     total.value = res.total;
+    overview.value = await get_behavior_module_overview(moduleId.value);
   } catch (err) {
     hasError.value = true;
     denied.value = isDeniedError(err);
@@ -124,6 +127,14 @@ const columns: DataTableColumns<BehaviorModuleRecord> = [
 <template>
   <div class="module-records-module" :data-state="state">
     <h2>{{ t(`routes.behavior-module-${moduleId}`) }}</h2>
+    <p v-if="overview?.summary" class="module-records-summary">{{ overview.summary }}</p>
+    <div v-if="overview?.capabilities?.length" class="module-records-caps">
+      <div v-for="c in overview.capabilities" :key="c.id" class="module-records-cap">
+        <n-tag size="small">{{ c.id }}</n-tag>
+        <span>{{ c.text }}</span>
+        <code v-if="c.test_name">{{ c.test_name }}</code>
+      </div>
+    </div>
     <div v-if="state === 'loading'" class="module-records-state" data-state="loading">
       <n-spin size="small" />
       <span>{{ t("behavior.module.loading") }}</span>
