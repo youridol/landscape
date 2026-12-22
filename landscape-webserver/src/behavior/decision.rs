@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use axum::extract::State;
@@ -17,7 +16,6 @@ use crate::api::LandscapeApiResp;
 use crate::error::LandscapeApiResult;
 
 static DECISION_TABLE: OnceLock<Mutex<Vec<PerFlowDecisionEntry>>> = OnceLock::new();
-static DECISION_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn table() -> &'static Mutex<Vec<PerFlowDecisionEntry>> {
     DECISION_TABLE.get_or_init(|| Mutex::new(Vec::new()))
@@ -76,8 +74,15 @@ fn compile_from_rules(rules: &[AclL7Rule], epoch: u64) -> Vec<PerFlowDecisionEnt
 async fn apply_decision_table(
     State(state): State<LandscapeApp>,
 ) -> LandscapeApiResult<DecisionTableResponse> {
+    recompile_and_apply(&state).await
+}
+
+/// 规则写路径（增删改 / 批量）后的统一入口：epoch +1、重编译并按规则匹配式写/清 per-flow decision。
+pub async fn recompile_and_apply(
+    state: &LandscapeApp,
+) -> LandscapeApiResult<DecisionTableResponse> {
     let rules = state.managed.acl_l7_rule_store.list().await?;
-    let epoch = DECISION_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    let epoch = state.managed.behavior_runtime_state_store.bump_epoch().await?;
     let entries = compile_from_rules(&rules, epoch);
     let now_ms = landscape_common::utils::time::get_f64_timestamp();
     let minute_of_week = minute_of_week_now();
@@ -120,16 +125,19 @@ async fn apply_decision_table(
     tag = "ACL L7 Rules",
     responses((status = 200, description = "Success", body = CommonApiResp<DecisionTableResponse>))
 )]
-async fn get_decision_table() -> LandscapeApiResult<DecisionTableResponse> {
+async fn get_decision_table(
+    State(state): State<LandscapeApp>,
+) -> LandscapeApiResult<DecisionTableResponse> {
     let entries = table().lock().unwrap().clone();
     let count = entries.len() as u32;
+    let epoch = state.managed.behavior_runtime_state_store.get_epoch().await?;
     LandscapeApiResp::success(DecisionTableResponse {
         count,
         entries,
         written: 0,
         matched: 0,
         cleared: 0,
-        epoch: DECISION_EPOCH.load(Ordering::SeqCst),
+        epoch,
     })
 }
 

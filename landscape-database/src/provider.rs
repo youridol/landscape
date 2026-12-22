@@ -290,6 +290,12 @@ impl LandscapeDBServiceProvider {
     ) -> crate::learned_feature::repository::LearnedFeatureRepository {
         crate::learned_feature::repository::LearnedFeatureRepository::new(self.database.clone())
     }
+
+    pub fn behavior_runtime_state_store(
+        &self,
+    ) -> crate::behavior_runtime_state::BehaviorRuntimeStateRepository {
+        crate::behavior_runtime_state::BehaviorRuntimeStateRepository::new(self.database.clone())
+    }
 }
 
 #[cfg(test)]

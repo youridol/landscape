@@ -78,6 +78,7 @@ mod m20261217_030000_learned_feature;
 mod m20261217_040000_acl_l7_rule_enforcement;
 mod m20261217_050000_acl_l7_rule_rate_limit_scope;
 mod m20261217_060000_behavior_terminal;
+mod m20261222_010000_behavior_runtime_state;
 mod tables;
 
 pub struct Migrator;
@@ -162,6 +163,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261217_040000_acl_l7_rule_enforcement::Migration),
             Box::new(m20261217_050000_acl_l7_rule_rate_limit_scope::Migration),
             Box::new(m20261217_060000_behavior_terminal::Migration),
+            Box::new(m20261222_010000_behavior_runtime_state::Migration),
         ]
     }
 }

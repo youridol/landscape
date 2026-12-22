@@ -152,6 +152,7 @@ async fn add_acl_l7_rule(
 ) -> LandscapeApiResult<AclL7Rule> {
     rule.protocol_names = Vec::new();
     let saved = state.managed.acl_l7_rule_store.checked_upsert(rule).await?;
+    crate::behavior::decision::recompile_and_apply(&state).await?;
     LandscapeApiResp::success(with_protocol_names(saved.new))
 }
 
@@ -167,6 +168,7 @@ async fn del_acl_l7_rule(
     Path(id): Path<Uuid>,
 ) -> LandscapeApiResult<()> {
     state.managed.acl_l7_rule_store.delete_and_get(id).await?;
+    crate::behavior::decision::recompile_and_apply(&state).await?;
     LandscapeApiResp::success(())
 }
 
@@ -242,6 +244,7 @@ async fn batch_enable_acl_l7_rules(
         hypothetical.into_iter().filter(|rule| selected.contains(&rule.id)).collect();
     let changed = targets.len() as u32;
     state.managed.acl_l7_rule_store.checked_upsert_many(targets).await?;
+    crate::behavior::decision::recompile_and_apply(&state).await?;
     LandscapeApiResp::success(AclL7BatchResult { ok: true, changed, conflict_ids: vec![] })
 }
 
@@ -273,6 +276,7 @@ async fn batch_disable_acl_l7_rules(
         rule.enable = false;
     }
     state.managed.acl_l7_rule_store.checked_upsert_many(targets).await?;
+    crate::behavior::decision::recompile_and_apply(&state).await?;
     LandscapeApiResp::success(AclL7BatchResult { ok: true, changed, conflict_ids: vec![] })
 }
 
@@ -299,6 +303,7 @@ async fn batch_delete_acl_l7_rules(
     let ids: Vec<Uuid> =
         request.ids.into_iter().collect::<std::collections::HashSet<_>>().into_iter().collect();
     let changed = state.managed.acl_l7_rule_store.delete_many_atomic(&ids).await? as u32;
+    crate::behavior::decision::recompile_and_apply(&state).await?;
     LandscapeApiResp::success(AclL7BatchResult { ok: true, changed, conflict_ids: vec![] })
 }
 
