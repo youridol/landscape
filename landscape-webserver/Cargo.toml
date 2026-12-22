@@ -16,6 +16,7 @@ landscape-common = { path = "../landscape-common", features = ["openapi"] }
 landscape-core = { path = "../landscape-core" }
 landscape-database = { path = "../landscape-database" }
 landscape-ebpf = { path = "../landscape-ebpf" }
+sqlx = { workspace = true }
 
 arc-swap = { workspace = true }
 

@@ -1,6 +1,6 @@
 //! 上网行为管理（landscape-behavior）的公共领域类型。
 
-pub use landscape_behavior::audit::{AuditEvent, AuditEventKind};
+pub use landscape_behavior::audit::{AUDIT_DB_FILENAME, AuditEvent, AuditEventKind};
 pub use landscape_behavior::audit_query::{AuditQueryParams, normalize_audit_query};
 pub use landscape_behavior::conflict::{
     AclL7Conflict, ConflictCandidate, conflict_ids, detect_acl_l7_conflicts, matchset_overlaps,

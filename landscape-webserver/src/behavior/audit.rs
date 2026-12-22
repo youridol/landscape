@@ -1,6 +1,3 @@
-use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
-
 use axum::extract::Query;
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
 use landscape_common::behavior::{
@@ -14,15 +11,8 @@ use utoipa_axum::routes;
 
 use crate::LandscapeApp;
 use crate::api::{JsonBody, LandscapeApiResp};
+use crate::behavior::audit_store;
 use crate::error::{LandscapeApiError, LandscapeApiResult};
-
-const HOUR_MS: u64 = 60 * 60 * 1000;
-
-static AUDIT_EVENTS: OnceLock<Mutex<Vec<AuditEvent>>> = OnceLock::new();
-
-fn store() -> &'static Mutex<Vec<AuditEvent>> {
-    AUDIT_EVENTS.get_or_init(|| Mutex::new(Vec::new()))
-}
 
 pub fn get_audit_paths() -> OpenApiRouter<LandscapeApp> {
     OpenApiRouter::new()
@@ -57,14 +47,10 @@ fn window(q: &AuditQueryRequest) -> Result<(u64, u64, u32, u32), LandscapeApiErr
     Ok((parsed.from, parsed.to, parsed.page, parsed.limit))
 }
 
-fn filtered(from: u64, to: u64) -> Vec<AuditEvent> {
-    store()
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| e.timestamp_ms >= from as f64 && e.timestamp_ms <= to as f64)
-        .cloned()
-        .collect()
+fn audit_store_error(err: sqlx::Error) -> LandscapeApiError {
+    LandscapeApiError::ServiceConfig(ServiceConfigError::InvalidConfig {
+        reason: format!("behavior audit store: {err}"),
+    })
 }
 
 #[utoipa::path(
@@ -78,10 +64,8 @@ async fn get_audit_events(
     Query(q): Query<AuditQueryRequest>,
 ) -> LandscapeApiResult<AuditEventPage> {
     let (from, to, page, limit) = window(&q)?;
-    let all = filtered(from, to);
-    let total = all.len() as u64;
-    let start = ((page - 1) as usize).saturating_mul(limit as usize);
-    let items = all.into_iter().skip(start).take(limit as usize).collect();
+    let (items, total) =
+        audit_store::list_events(from, to, page, limit).await.map_err(audit_store_error)?;
     LandscapeApiResp::success(AuditEventPage { items, total, page, limit })
 }
 
@@ -93,7 +77,7 @@ async fn get_audit_events(
     responses((status = 200, description = "Success", body = CommonApiResp<AuditEvent>))
 )]
 async fn add_audit_event(JsonBody(event): JsonBody<AuditEvent>) -> LandscapeApiResult<AuditEvent> {
-    store().lock().unwrap().push(event.clone());
+    audit_store::insert_event(&event).await.map_err(audit_store_error)?;
     LandscapeApiResp::success(event)
 }
 
@@ -106,22 +90,8 @@ async fn add_audit_event(JsonBody(event): JsonBody<AuditEvent>) -> LandscapeApiR
 )]
 async fn get_audit_agg(Query(q): Query<AuditQueryRequest>) -> LandscapeApiResult<AuditAggResponse> {
     let (from, to, _page, _limit) = window(&q)?;
-    let mut map: BTreeMap<(u64, u64), AuditAggRow> = BTreeMap::new();
-    for e in filtered(from, to) {
-        let Some(rule_id) = e.rule_id.as_deref().and_then(|s| s.parse::<u64>().ok()) else {
-            continue;
-        };
-        let bucket_hour = e.timestamp_ms as u64 / HOUR_MS;
-        let row = map.entry((rule_id, bucket_hour)).or_insert(AuditAggRow {
-            rule_id,
-            bucket_hour,
-            hit_count: 0,
-            bytes: 0,
-        });
-        row.hit_count += 1;
-        row.bytes = row.bytes.saturating_add(e.uplink_bytes).saturating_add(e.downlink_bytes);
-    }
-    let items: Vec<AuditAggRow> = map.into_values().collect();
+    let items: Vec<AuditAggRow> =
+        audit_store::list_agg(from, to).await.map_err(audit_store_error)?;
     let total = items.len() as u64;
     LandscapeApiResp::success(AuditAggResponse { items, total })
 }
@@ -137,8 +107,8 @@ async fn get_audit_export(
     Query(q): Query<AuditQueryRequest>,
 ) -> LandscapeApiResult<AuditExportResponse> {
     let (from, to, _page, _limit) = window(&q)?;
-    let items = filtered(from, to);
-    let total = items.len() as u64;
+    let (items, total) =
+        audit_store::list_events(from, to, 1, 200).await.map_err(audit_store_error)?;
     LandscapeApiResp::success(AuditExportResponse { items, total })
 }
 
