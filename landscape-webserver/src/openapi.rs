@@ -240,6 +240,7 @@ pub fn build_behavior_openapi_router() -> OpenApiRouter<LandscapeApp> {
         .merge(get_terminal_paths())
         .merge(get_learning_policy_paths())
         .merge(get_module_record_paths())
+        .merge(crate::behavior::acceptance::get_acceptance_paths())
 }
 
 /// /nat — static NAT mappings

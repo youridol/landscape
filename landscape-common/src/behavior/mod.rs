@@ -1,5 +1,6 @@
 //! 上网行为管理（landscape-behavior）的公共领域类型。
 
+pub use landscape_behavior::acceptance::{AcceptanceCheck, run_acceptance_checks};
 pub use landscape_behavior::audit::{AUDIT_DB_FILENAME, AuditEvent, AuditEventKind};
 pub use landscape_behavior::audit_query::{AuditQueryParams, normalize_audit_query};
 pub use landscape_behavior::conflict::{
@@ -355,4 +356,14 @@ pub struct BehaviorModuleRecordPage {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct BehaviorModuleRecordInput {
     pub payload: String,
+}
+
+/// `/api/v1/behavior/acceptance/selfcheck` 的响应：运行态验收场景结果（同场景批量覆盖 claim）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BehaviorAcceptanceReport {
+    pub total: u32,
+    pub passed: u32,
+    pub failed: u32,
+    pub checks: Vec<AcceptanceCheck>,
 }
