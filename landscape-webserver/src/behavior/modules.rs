@@ -10,12 +10,13 @@ use std::sync::OnceLock;
 use axum::extract::Path;
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
 use landscape_common::behavior::{BehaviorModuleListResponse, BehaviorModuleOverview};
+use landscape_common::database::ServiceConfigError;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::LandscapeApp;
 use crate::api::LandscapeApiResp;
-use crate::error::LandscapeApiResult;
+use crate::error::{LandscapeApiError, LandscapeApiResult};
 
 const CATALOG_JSON: &str = include_str!("behavior_module_catalog.json");
 
@@ -52,12 +53,20 @@ async fn list_behavior_modules() -> LandscapeApiResult<BehaviorModuleListRespons
     path = "/modules/{module}",
     tag = "Behavior Modules",
     params(("module" = String, Path, description = "behavior module id")),
-    responses((status = 200, description = "Success", body = CommonApiResp<BehaviorModuleOverview>))
+    responses(
+        (status = 200, description = "Success", body = CommonApiResp<BehaviorModuleOverview>),
+        (status = 404, description = "Unknown module id")
+    )
 )]
 async fn get_behavior_module_overview(
     Path(module): Path<String>,
-) -> LandscapeApiResult<Option<BehaviorModuleOverview>> {
-    LandscapeApiResp::success(catalog().modules.iter().find(|m| m.id == module).cloned())
+) -> LandscapeApiResult<BehaviorModuleOverview> {
+    match catalog().modules.iter().find(|m| m.id == module).cloned() {
+        Some(module) => LandscapeApiResp::success(module),
+        None => Err(LandscapeApiError::ServiceConfig(ServiceConfigError::NotFound {
+            service_name: "behavior_module",
+        })),
+    }
 }
 
 #[cfg(test)]
@@ -102,5 +111,13 @@ mod tests {
 
         let empty = catalog().modules.iter().find(|m| m.id == "classify").unwrap();
         assert!(empty.capabilities.is_empty(), "classify is a placeholder module (empty state)");
+    }
+
+    #[test]
+    fn unknown_module_error_is_404() {
+        let err = LandscapeApiError::ServiceConfig(ServiceConfigError::NotFound {
+            service_name: "behavior_module",
+        });
+        assert_eq!(err.http_status(), axum::http::StatusCode::NOT_FOUND);
     }
 }
