@@ -1450,6 +1450,15 @@ fn xdp_lan_route_per_flow_decision_block_drops_and_allow_passes() {
     };
 
     assert_eq!(run(), XDP_DROP, "decision.action=BLOCK must drop the cached flow");
+    let per_cpu = lr
+        .maps
+        .behavior_hit_counter
+        .lookup_percpu(&0u32.to_ne_bytes(), MapFlags::ANY)
+        .expect("lookup behavior_hit_counter")
+        .expect("hit counter entry for rule_id 0");
+    let hits: u64 =
+        per_cpu.iter().map(|slot| u64::from_ne_bytes(slot[..8].try_into().unwrap())).sum();
+    assert_eq!(hits, 1, "BLOCK hit must bump behavior_hit_counter");
     cache_value.decision.action = 0; // PER_FLOW_ACTION_ALLOW -> 恢复默认
     put_rt4_cache_l2_entry(&maps, WAN_CACHE, LAN_HOST, REMOTE, 12345, 443, 6, cache_value);
     assert_eq!(run(), XDP_PASS, "decision.action=ALLOW must forward again");

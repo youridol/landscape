@@ -49,6 +49,8 @@ pub struct LandscapeMapPath {
 
     /// Flow
     pub flow_match_map: PathBuf,
+    /// 行为命中计数 (per-CPU hash: rule_id -> u64)
+    pub behavior_hit_counter: PathBuf,
 
     /// DNS Socket fd <=> Flow ID
     pub dns_flow_socks: PathBuf,
@@ -107,6 +109,7 @@ impl LandscapeMapPath {
 
             // Flow
             flow_match_map: root.join(flow::FLOW_MATCH_MAP_PIN),
+            behavior_hit_counter: root.join("behavior_hit_counter"),
 
             // DNS Socket fd <=> Flow ID
             dns_flow_socks: root.join(dns::DNS_FLOW_SOCKS_PIN),

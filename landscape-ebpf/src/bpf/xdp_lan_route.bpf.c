@@ -1,3 +1,4 @@
+#define BEHAVIOR_HIT_COUNTER 1
 #include <vmlinux.h>
 
 #include <bpf/bpf_endian.h>

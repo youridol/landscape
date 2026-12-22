@@ -171,6 +171,10 @@ async fn run_system(
     let ebpf_paths = bootstrap.ebpf_paths;
 
     spawn_task("behavior_audit_retention", behavior::audit_tasks::retention_loop());
+    spawn_task(
+        "behavior_audit_drain",
+        behavior::audit_drain::hit_drain_loop(landscape_app_status.clone()),
+    );
 
     landscape_app_status.managed.gateway_rules.sync_dynamic_dns_redirects().await;
 

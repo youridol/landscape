@@ -22,6 +22,7 @@ macro_rules! reuse_lan_maps {
             };
         }
         reuse!(flow_match_map);
+        reuse!(behavior_hit_counter);
         reuse!(rt4_lan_map);
         reuse!(rt6_lan_map);
         reuse!(rt4_flow_target_map);
