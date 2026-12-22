@@ -19,6 +19,14 @@ import {
   getBehaviorModuleConfig,
   putBehaviorModuleConfig,
 } from "@landscape-router/types/api/behavior-modules/behavior-modules";
+import {
+  listTerminals,
+  terminalStats,
+  listTerminalEvents,
+  addTerminalEvent,
+  patchTerminal,
+  upsertTerminal,
+} from "@landscape-router/types/api/behavior-terminal/behavior-terminal";
 import type {
   AclL7BatchResult,
   AclL7Conflict,
@@ -27,6 +35,14 @@ import type {
   BehaviorModuleListResponse,
   BehaviorModuleOverview,
   BehaviorReferenceCatalogResponse,
+  BehaviorTerminal,
+  BehaviorTerminalPatch,
+  BehaviorTerminalStats,
+  BehaviorTerminalEventPage,
+  BehaviorTerminalPage,
+  TerminalEvent,
+  ListTerminalsParams,
+  ListTerminalEventsParams,
   GetAclL7RulesParams,
   GetAuditAggParams,
   GetAuditEventsParams,
@@ -113,4 +129,39 @@ export async function put_behavior_module_config(
   config: string,
 ): Promise<BehaviorModuleConfig> {
   return putBehaviorModuleConfig(module, config);
+}
+
+export async function get_terminal_list(
+  params?: ListTerminalsParams,
+): Promise<BehaviorTerminalPage> {
+  return listTerminals(params);
+}
+
+export async function get_terminal_stats(): Promise<BehaviorTerminalStats> {
+  return terminalStats();
+}
+
+export async function get_terminal_events(
+  params?: ListTerminalEventsParams,
+): Promise<BehaviorTerminalEventPage> {
+  return listTerminalEvents(params);
+}
+
+export async function add_terminal_event(
+  event: TerminalEvent,
+): Promise<TerminalEvent> {
+  return addTerminalEvent(event);
+}
+
+export async function patch_terminal(
+  mac: string,
+  patch: BehaviorTerminalPatch,
+): Promise<BehaviorTerminal> {
+  return patchTerminal(mac, patch);
+}
+
+export async function upsert_terminal(
+  terminal: BehaviorTerminal,
+): Promise<BehaviorTerminal> {
+  return upsertTerminal(terminal);
 }

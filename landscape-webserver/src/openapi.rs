@@ -11,6 +11,7 @@ use crate::behavior::decision::get_decision_paths;
 use crate::behavior::modules::get_behavior_module_paths;
 use crate::behavior::protocol_tree::get_protocol_tree_paths;
 use crate::behavior::reference::get_reference_catalog_paths;
+use crate::behavior::terminal::get_terminal_paths;
 use crate::cert::accounts::get_cert_account_paths;
 use crate::cert::certs::get_cert_paths;
 #[cfg(feature = "container")]
@@ -234,6 +235,7 @@ pub fn build_behavior_openapi_router() -> OpenApiRouter<LandscapeApp> {
         .merge(get_protocol_tree_paths())
         .merge(get_reference_catalog_paths())
         .merge(get_behavior_module_paths())
+        .merge(get_terminal_paths())
 }
 
 /// /nat — static NAT mappings

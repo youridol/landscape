@@ -296,6 +296,10 @@ impl LandscapeDBServiceProvider {
     ) -> crate::behavior_runtime_state::BehaviorRuntimeStateRepository {
         crate::behavior_runtime_state::BehaviorRuntimeStateRepository::new(self.database.clone())
     }
+
+    pub fn behavior_terminal_store(&self) -> crate::behavior_terminal::BehaviorTerminalRepository {
+        crate::behavior_terminal::BehaviorTerminalRepository::new(self.database.clone())
+    }
 }
 
 #[cfg(test)]

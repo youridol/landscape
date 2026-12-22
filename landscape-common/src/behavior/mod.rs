@@ -22,6 +22,9 @@ pub use landscape_behavior::reference::{
     ReferenceCatalog,
 };
 pub use landscape_behavior::schedule::{ScheduleWindow, Weekday};
+pub use landscape_behavior::terminal::{
+    BehaviorTerminal, TerminalEvent, TerminalEventKind, TerminalType,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -263,4 +266,45 @@ pub struct AclL7BatchResult {
     pub ok: bool,
     pub changed: u32,
     pub conflict_ids: Vec<Uuid>,
+}
+
+/// `/api/v1/behavior/terminal/list` 的一页。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BehaviorTerminalPage {
+    pub items: Vec<BehaviorTerminal>,
+    pub total: u64,
+    pub page: u32,
+    pub page_size: u32,
+}
+
+/// `/api/v1/behavior/terminal/events` 的一页。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BehaviorTerminalEventPage {
+    pub items: Vec<TerminalEvent>,
+    pub total: u64,
+    pub page: u32,
+    pub page_size: u32,
+}
+
+/// 终端统计（终端数 / 在线数 / 共享数）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BehaviorTerminalStats {
+    pub total: u64,
+    pub online: u64,
+    pub shared: u64,
+}
+
+/// `PATCH /api/v1/behavior/terminal/{mac}` 的可选字段。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BehaviorTerminalPatch {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub device_type: Option<TerminalType>,
+    #[serde(default)]
+    pub shared_flag: Option<bool>,
 }

@@ -33,6 +33,7 @@ pub mod lan_network;
 pub mod acl_l7_rule;
 pub mod behavior_runtime_state;
 pub mod behavior_terminal;
+pub mod behavior_terminal_event;
 pub mod learned_feature;
 pub mod wan_link;
 pub mod wan_link_shaper;

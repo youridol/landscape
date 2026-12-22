@@ -29,6 +29,7 @@ pub mod flow_rule;
 
 pub mod acl_l7_rule;
 pub mod behavior_runtime_state;
+pub mod behavior_terminal;
 pub mod learned_feature;
 
 pub mod geo_ip;

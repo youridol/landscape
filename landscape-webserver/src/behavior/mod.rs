@@ -6,3 +6,4 @@ pub mod decision;
 pub mod modules;
 pub mod protocol_tree;
 pub mod reference;
+pub mod terminal;
