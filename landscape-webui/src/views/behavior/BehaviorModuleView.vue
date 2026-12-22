@@ -3,7 +3,11 @@ import { computed, onMounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { useI18n } from "vue-i18n";
 import type { BehaviorModuleOverview } from "@landscape-router/types/api/schemas";
-import { get_behavior_module_overview } from "@/api/behavior";
+import {
+  get_behavior_module_config,
+  get_behavior_module_overview,
+  put_behavior_module_config,
+} from "@/api/behavior";
 import {
   deriveBehaviorModuleViewState,
   extractHttpStatus,
@@ -19,6 +23,9 @@ const hasError = ref(false);
 const denied = ref(false);
 const errorStatus = ref<number | null>(null);
 const overview = ref<BehaviorModuleOverview | null>(null);
+const configText = ref("{}");
+const configSaving = ref(false);
+const configSaved = ref(false);
 
 const state = computed(() =>
   deriveBehaviorModuleViewState({
@@ -37,6 +44,8 @@ async function load() {
   errorStatus.value = null;
   try {
     overview.value = await get_behavior_module_overview(moduleId.value);
+    configText.value = (await get_behavior_module_config(moduleId.value)).config;
+    configSaved.value = false;
   } catch (err) {
     hasError.value = true;
     denied.value = isDeniedError(err);
@@ -48,6 +57,17 @@ async function load() {
 
 watch(moduleId, load);
 onMounted(load);
+
+async function saveConfig() {
+  if (configSaving.value) return;
+  configSaving.value = true;
+  try {
+    await put_behavior_module_config(moduleId.value, configText.value);
+    configSaved.value = true;
+  } finally {
+    configSaving.value = false;
+  }
+}
 </script>
 
 <template>
@@ -108,6 +128,20 @@ onMounted(load);
 
     <div v-else class="behavior-module-ready" data-state="ready">
       <p class="behavior-module-summary">{{ overview?.summary }}</p>
+      <div class="behavior-module-config">
+        <n-input
+          v-model:value="configText"
+          type="textarea"
+          :autosize="{ minRows: 4, maxRows: 16 }"
+          :placeholder="t('behavior.module.config_placeholder')"
+        />
+        <n-flex align="center" :size="8">
+          <n-button size="small" type="primary" :loading="configSaving" @click="saveConfig">
+            {{ t("behavior.module.config_save") }}
+          </n-button>
+          <span v-if="configSaved">{{ t("behavior.module.config_saved") }}</span>
+        </n-flex>
+      </div>
       <div class="behavior-module-cards">
         <div
           v-for="cap in overview?.capabilities ?? []"

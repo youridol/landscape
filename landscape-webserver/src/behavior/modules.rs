@@ -5,17 +5,20 @@
 //! 这是「用户入口走得到」六环的第一环（API 路由）；生成类型、Vue 路由、菜单、
 //! i18n、组件见 `scripts/verify/behavior_entry_reachability.py`。
 
-use std::sync::OnceLock;
+use std::collections::BTreeMap;
+use std::sync::{OnceLock, RwLock};
 
 use axum::extract::Path;
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
-use landscape_common::behavior::{BehaviorModuleListResponse, BehaviorModuleOverview};
+use landscape_common::behavior::{
+    BehaviorModuleConfig, BehaviorModuleListResponse, BehaviorModuleOverview,
+};
 use landscape_common::database::ServiceConfigError;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::LandscapeApp;
-use crate::api::LandscapeApiResp;
+use crate::api::{JsonBody, LandscapeApiResp};
 use crate::error::{LandscapeApiError, LandscapeApiResult};
 
 const CATALOG_JSON: &str = include_str!("behavior_module_catalog.json");
@@ -32,10 +35,26 @@ fn catalog() -> &'static CatalogFile {
     })
 }
 
+fn module_configs() -> &'static RwLock<BTreeMap<String, BehaviorModuleConfig>> {
+    static CONFIGS: OnceLock<RwLock<BTreeMap<String, BehaviorModuleConfig>>> = OnceLock::new();
+    CONFIGS.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn ensure_known_module(module: &str) -> Result<(), LandscapeApiError> {
+    if catalog().modules.iter().any(|m| m.id == module) {
+        Ok(())
+    } else {
+        Err(LandscapeApiError::ServiceConfig(ServiceConfigError::NotFound {
+            service_name: "behavior_module",
+        }))
+    }
+}
+
 pub fn get_behavior_module_paths() -> OpenApiRouter<LandscapeApp> {
     OpenApiRouter::new()
         .routes(routes!(list_behavior_modules))
         .routes(routes!(get_behavior_module_overview))
+        .routes(routes!(get_behavior_module_config, put_behavior_module_config))
 }
 
 #[utoipa::path(
@@ -67,6 +86,54 @@ async fn get_behavior_module_overview(
             service_name: "behavior_module",
         })),
     }
+}
+
+#[utoipa::path(
+    get,
+    path = "/modules/{module}/config",
+    tag = "Behavior Modules",
+    params(("module" = String, Path, description = "behavior module id")),
+    responses(
+        (status = 200, description = "Success", body = CommonApiResp<BehaviorModuleConfig>),
+        (status = 404, description = "Unknown module id")
+    )
+)]
+async fn get_behavior_module_config(
+    Path(module): Path<String>,
+) -> LandscapeApiResult<BehaviorModuleConfig> {
+    ensure_known_module(&module)?;
+    let config =
+        module_configs().read().unwrap().get(&module).cloned().unwrap_or(BehaviorModuleConfig {
+            module: module.clone(),
+            config: "{}".into(),
+            updated_at: 0.0,
+        });
+    LandscapeApiResp::success(config)
+}
+
+#[utoipa::path(
+    put,
+    path = "/modules/{module}/config",
+    tag = "Behavior Modules",
+    params(("module" = String, Path, description = "behavior module id")),
+    request_body = String,
+    responses(
+        (status = 200, description = "Success", body = CommonApiResp<BehaviorModuleConfig>),
+        (status = 404, description = "Unknown module id")
+    )
+)]
+async fn put_behavior_module_config(
+    Path(module): Path<String>,
+    JsonBody(config): JsonBody<String>,
+) -> LandscapeApiResult<BehaviorModuleConfig> {
+    ensure_known_module(&module)?;
+    let saved = BehaviorModuleConfig {
+        module: module.clone(),
+        config,
+        updated_at: landscape_common::utils::time::get_f64_timestamp(),
+    };
+    module_configs().write().unwrap().insert(module, saved.clone());
+    LandscapeApiResp::success(saved)
 }
 
 #[cfg(test)]

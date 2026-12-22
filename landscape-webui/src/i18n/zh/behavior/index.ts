@@ -99,5 +99,8 @@ export default {
     capability_count: "能力 {n} 条",
     test: "测试",
     source: "出处",
+    config_placeholder: "模块配置（JSON）",
+    config_save: "保存配置",
+    config_saved: "已保存",
   },
 };

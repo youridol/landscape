@@ -16,11 +16,14 @@ import {
 import {
   listBehaviorModules,
   getBehaviorModuleOverview,
+  getBehaviorModuleConfig,
+  putBehaviorModuleConfig,
 } from "@landscape-router/types/api/behavior-modules/behavior-modules";
 import type {
   AclL7BatchResult,
   AclL7Conflict,
   AclL7Rule,
+  BehaviorModuleConfig,
   BehaviorModuleListResponse,
   BehaviorModuleOverview,
   BehaviorReferenceCatalogResponse,
@@ -97,4 +100,17 @@ export async function get_behavior_module_overview(
   module: string,
 ): Promise<BehaviorModuleOverview> {
   return getBehaviorModuleOverview(module);
+}
+
+export async function get_behavior_module_config(
+  module: string,
+): Promise<BehaviorModuleConfig> {
+  return getBehaviorModuleConfig(module);
+}
+
+export async function put_behavior_module_config(
+  module: string,
+  config: string,
+): Promise<BehaviorModuleConfig> {
+  return putBehaviorModuleConfig(module, config);
 }

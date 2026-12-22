@@ -99,5 +99,8 @@ export default {
     capability_count: "{n} capabilities",
     test: "Test",
     source: "Source",
+    config_placeholder: "Module config (JSON)",
+    config_save: "Save config",
+    config_saved: "Saved",
   },
 };

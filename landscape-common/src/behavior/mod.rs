@@ -194,6 +194,16 @@ pub struct BehaviorModuleListResponse {
     pub modules: Vec<BehaviorModuleOverview>,
 }
 
+/// 一个行为模块的可编辑配置（`/behavior/modules/{module}/config`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BehaviorModuleConfig {
+    pub module: String,
+    pub config: String,
+    #[serde(default)]
+    pub updated_at: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AuditEventPage {
