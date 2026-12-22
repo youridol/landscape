@@ -184,6 +184,31 @@ pub async fn list_agg(from: u64, to: u64) -> Result<Vec<AuditAggRow>, sqlx::Erro
         .collect())
 }
 
+pub async fn insert_batch(events: &[AuditEvent]) -> Result<usize, sqlx::Error> {
+    for event in events {
+        insert_event(event).await?;
+    }
+    Ok(events.len())
+}
+
+/// 留存清理：按时间删明细并按小时桶删聚合。返回删掉的行数（幂等）。
+#[allow(dead_code)]
+pub async fn run_retention(before_ts_ms: f64) -> Result<u64, sqlx::Error> {
+    let pool = pool().await?;
+    let events = sqlx::query("DELETE FROM behavior_audit_event WHERE ts_ms < ?1")
+        .bind(before_ts_ms)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    let before_bucket = (before_ts_ms as i64) / 3_600_000;
+    let agg = sqlx::query("DELETE FROM behavior_audit_agg_hour WHERE bucket_hour < ?1")
+        .bind(before_bucket)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    Ok(events + agg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,7 +241,7 @@ mod tests {
             first_packet_egressed: true,
             enforcement_point: EnforcementPoint::PostClassification,
         };
-        insert_event(&event).await.unwrap();
+        insert_batch(std::slice::from_ref(&event)).await.unwrap();
         let (items, total) = list_events(0, u64::MAX, 1, 20).await.unwrap();
         assert_eq!(total, 1);
         assert_eq!(items[0].terminal_id, "aa:bb:cc:dd:ee:ff");
@@ -225,5 +250,9 @@ mod tests {
         assert_eq!(agg.len(), 1);
         assert_eq!(agg[0].hit_count, 1);
         assert_eq!(agg[0].bytes, 30);
+        let removed = run_retention(3_600_001.0).await.unwrap();
+        assert!(removed >= 2);
+        let (_, total_after) = list_events(0, u64::MAX, 1, 20).await.unwrap();
+        assert_eq!(total_after, 0);
     }
 }

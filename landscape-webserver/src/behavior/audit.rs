@@ -77,7 +77,7 @@ async fn get_audit_events(
     responses((status = 200, description = "Success", body = CommonApiResp<AuditEvent>))
 )]
 async fn add_audit_event(JsonBody(event): JsonBody<AuditEvent>) -> LandscapeApiResult<AuditEvent> {
-    audit_store::insert_event(&event).await.map_err(audit_store_error)?;
+    audit_store::insert_batch(std::slice::from_ref(&event)).await.map_err(audit_store_error)?;
     LandscapeApiResp::success(event)
 }
 
