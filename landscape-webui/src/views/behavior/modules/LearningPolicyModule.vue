@@ -86,8 +86,14 @@ const columns: DataTableColumns<LearnedFeature> = [
     key: "status",
     render: (row) => h(NTag, { size: "small" }, { default: () => row.status }),
   },
-  { title: t("behavior.learning_policy.columns.observations"), key: "observation_count" },
-  { title: t("behavior.learning_policy.columns.confidence"), key: "confidence" },
+  {
+    title: t("behavior.learning_policy.columns.observations"),
+    key: "observation_count",
+  },
+  {
+    title: t("behavior.learning_policy.columns.confidence"),
+    key: "confidence",
+  },
   {
     title: t("behavior.learning_policy.columns.actions"),
     key: "actions",
@@ -111,11 +117,19 @@ onMounted(load);
 <template>
   <div class="learning-policy-module" :data-state="state">
     <h2>{{ t("behavior.learning_policy.title") }}</h2>
-    <div v-if="state === 'loading'" class="learning-policy-state" data-state="loading">
+    <div
+      v-if="state === 'loading'"
+      class="learning-policy-state"
+      data-state="loading"
+    >
       <n-spin size="small" />
       <span>{{ t("behavior.module.loading") }}</span>
     </div>
-    <n-result v-else-if="state === 'denied'" status="403" :title="t('behavior.module.denied')" />
+    <n-result
+      v-else-if="state === 'denied'"
+      status="403"
+      :title="t('behavior.module.denied')"
+    />
     <n-result
       v-else-if="state === 'error'"
       status="error"
@@ -128,13 +142,28 @@ onMounted(load);
     </n-result>
     <template v-else>
       <n-flex class="learning-policy-stats">
-        <n-statistic :label="t('behavior.learning_policy.stats.total')" :value="stats.total" />
-        <n-statistic :label="t('behavior.learning_policy.stats.provisional')" :value="stats.provisional" />
-        <n-statistic :label="t('behavior.learning_policy.stats.confirmed')" :value="stats.confirmed" />
-        <n-statistic :label="t('behavior.learning_policy.stats.deprecated')" :value="stats.deprecated" />
+        <n-statistic
+          :label="t('behavior.learning_policy.stats.total')"
+          :value="stats.total"
+        />
+        <n-statistic
+          :label="t('behavior.learning_policy.stats.provisional')"
+          :value="stats.provisional"
+        />
+        <n-statistic
+          :label="t('behavior.learning_policy.stats.confirmed')"
+          :value="stats.confirmed"
+        />
+        <n-statistic
+          :label="t('behavior.learning_policy.stats.deprecated')"
+          :value="stats.deprecated"
+        />
       </n-flex>
       <n-flex align="center">
-        <n-input v-model:value="keyword" :placeholder="t('behavior.learning_policy.search_placeholder')" />
+        <n-input
+          v-model:value="keyword"
+          :placeholder="t('behavior.learning_policy.search_placeholder')"
+        />
         <n-select
           v-model:value="statusFilter"
           :options="[
@@ -144,9 +173,14 @@ onMounted(load);
             { label: 'deprecated', value: 'deprecated' },
           ]"
         />
-        <n-button @click="search">{{ t('behavior.learning_policy.search') }}</n-button>
+        <n-button @click="search">{{
+          t("behavior.learning_policy.search")
+        }}</n-button>
       </n-flex>
-      <n-empty v-if="state === 'empty'" :description="t('behavior.module.empty')" />
+      <n-empty
+        v-if="state === 'empty'"
+        :description="t('behavior.module.empty')"
+      />
       <n-data-table
         v-else
         :columns="columns"
@@ -154,15 +188,40 @@ onMounted(load);
         :loading="loading"
         :row-key="(row: LearnedFeature) => row.fingerprint"
       />
-      <n-pagination :page="page" :page-size="pageSize" :item-count="total" @update:page="onPage" />
+      <n-pagination
+        :page="page"
+        :page-size="pageSize"
+        :item-count="total"
+        @update:page="onPage"
+      />
     </template>
   </div>
 </template>
 
 <style scoped>
-.learning-policy-module { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
-.learning-policy-stats { gap: 24px; }
-@media (max-width: 768px) { .learning-policy-module { padding: 8px; } }
-@media (min-width: 1920px) { .learning-policy-module { padding: 24px 32px; } }
-@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+.learning-policy-module {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.learning-policy-stats {
+  gap: 24px;
+}
+@media (max-width: 768px) {
+  .learning-policy-module {
+    padding: 8px;
+  }
+}
+@media (min-width: 1920px) {
+  .learning-policy-module {
+    padding: 24px 32px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
 </style>

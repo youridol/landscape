@@ -52,7 +52,9 @@ async function load() {
     items.value = res.items;
     total.value = res.total;
     stats.value = await get_terminal_stats();
-    events.value = (await get_terminal_events({ page: 1, page_size: 10 })).items;
+    events.value = (
+      await get_terminal_events({ page: 1, page_size: 10 })
+    ).items;
   } catch (err) {
     hasError.value = true;
     denied.value = isDeniedError(err);
@@ -92,7 +94,10 @@ const columns: DataTableColumns<BehaviorTerminal> = [
   {
     title: t("behavior.terminal.columns.online"),
     key: "online",
-    render: (row) => (row.online ? t("behavior.terminal.online") : t("behavior.terminal.offline")),
+    render: (row) =>
+      row.online
+        ? t("behavior.terminal.online")
+        : t("behavior.terminal.offline"),
   },
   {
     title: t("behavior.terminal.columns.shared"),
@@ -105,7 +110,11 @@ const columns: DataTableColumns<BehaviorTerminal> = [
     render: (row) =>
       h(
         NButton,
-        { size: "tiny", loading: savingMac.value === row.mac, onClick: () => toggleShared(row) },
+        {
+          size: "tiny",
+          loading: savingMac.value === row.mac,
+          onClick: () => toggleShared(row),
+        },
         { default: () => t("behavior.terminal.toggle_shared") },
       ),
   },
@@ -121,7 +130,11 @@ onMounted(load);
       <n-spin size="small" />
       <span>{{ t("behavior.module.loading") }}</span>
     </div>
-    <n-result v-else-if="state === 'denied'" status="403" :title="t('behavior.module.denied')" />
+    <n-result
+      v-else-if="state === 'denied'"
+      status="403"
+      :title="t('behavior.module.denied')"
+    />
     <n-result
       v-else-if="state === 'error'"
       status="error"
@@ -134,12 +147,24 @@ onMounted(load);
     </n-result>
     <template v-else>
       <n-flex class="terminal-stats">
-        <n-statistic :label="t('behavior.terminal.stats.total')" :value="stats.total" />
-        <n-statistic :label="t('behavior.terminal.stats.online')" :value="stats.online" />
-        <n-statistic :label="t('behavior.terminal.stats.shared')" :value="stats.shared" />
+        <n-statistic
+          :label="t('behavior.terminal.stats.total')"
+          :value="stats.total"
+        />
+        <n-statistic
+          :label="t('behavior.terminal.stats.online')"
+          :value="stats.online"
+        />
+        <n-statistic
+          :label="t('behavior.terminal.stats.shared')"
+          :value="stats.shared"
+        />
       </n-flex>
       <n-flex align="center">
-        <n-input v-model:value="keyword" :placeholder="t('behavior.terminal.search_placeholder')" />
+        <n-input
+          v-model:value="keyword"
+          :placeholder="t('behavior.terminal.search_placeholder')"
+        />
         <n-select
           v-model:value="onlineFilter"
           :options="[
@@ -148,9 +173,12 @@ onMounted(load);
             { label: t('behavior.terminal.offline'), value: 'offline' },
           ]"
         />
-        <n-button @click="search">{{ t('behavior.terminal.search') }}</n-button>
+        <n-button @click="search">{{ t("behavior.terminal.search") }}</n-button>
       </n-flex>
-      <n-empty v-if="state === 'empty'" :description="t('behavior.module.empty')" />
+      <n-empty
+        v-if="state === 'empty'"
+        :description="t('behavior.module.empty')"
+      />
       <n-data-table
         v-else
         :columns="columns"
@@ -180,9 +208,29 @@ onMounted(load);
 </template>
 
 <style scoped>
-.terminal-module { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
-.terminal-stats { gap: 24px; }
-@media (max-width: 768px) { .terminal-module { padding: 8px; } }
-@media (min-width: 1920px) { .terminal-module { padding: 24px 32px; } }
-@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+.terminal-module {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.terminal-stats {
+  gap: 24px;
+}
+@media (max-width: 768px) {
+  .terminal-module {
+    padding: 8px;
+  }
+}
+@media (min-width: 1920px) {
+  .terminal-module {
+    padding: 24px 32px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
 </style>

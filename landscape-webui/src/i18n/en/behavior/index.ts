@@ -136,7 +136,12 @@ export default {
       confidence: "Confidence",
       actions: "Actions",
     },
-    stats: { total: "Total", provisional: "Provisional", confirmed: "Confirmed", deprecated: "Deprecated" },
+    stats: {
+      total: "Total",
+      provisional: "Provisional",
+      confirmed: "Confirmed",
+      deprecated: "Deprecated",
+    },
     filter: { all: "All" },
   },
   module_records: {

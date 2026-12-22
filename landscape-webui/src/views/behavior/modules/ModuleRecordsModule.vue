@@ -4,7 +4,10 @@ import { useRoute } from "vue-router";
 import { useI18n } from "vue-i18n";
 import { NButton } from "naive-ui";
 import type { DataTableColumns } from "naive-ui";
-import type { BehaviorModuleOverview, BehaviorModuleRecord } from "@landscape-router/types/api/schemas";
+import type {
+  BehaviorModuleOverview,
+  BehaviorModuleRecord,
+} from "@landscape-router/types/api/schemas";
 import {
   add_module_record,
   delete_module_record,
@@ -33,7 +36,8 @@ const notice = ref("");
 const state = computed(() => {
   if (loading.value) return "loading";
   if (hasError.value) return denied.value ? "denied" : "error";
-  if (items.value.length === 0 && !editingId.value && payload.value === "{}") return "empty";
+  if (items.value.length === 0 && !editingId.value && payload.value === "{}")
+    return "empty";
   return "ready";
 });
 
@@ -69,7 +73,9 @@ async function save() {
   notice.value = "";
   try {
     if (editingId.value) {
-      await update_module_record(moduleId.value, editingId.value, { payload: payload.value });
+      await update_module_record(moduleId.value, editingId.value, {
+        payload: payload.value,
+      });
     } else {
       await add_module_record(moduleId.value, { payload: payload.value });
     }
@@ -107,16 +113,29 @@ async function remove(row: BehaviorModuleRecord) {
 
 const columns: DataTableColumns<BehaviorModuleRecord> = [
   { title: "ID", key: "id", ellipsis: { tooltip: true } },
-  { title: t("behavior.module_records.columns.payload"), key: "payload", ellipsis: { tooltip: true } },
+  {
+    title: t("behavior.module_records.columns.payload"),
+    key: "payload",
+    ellipsis: { tooltip: true },
+  },
   { title: t("behavior.module_records.columns.updated"), key: "updated_at" },
   {
     title: t("behavior.module_records.columns.actions"),
     key: "actions",
     render: (row) => [
-      h(NButton, { size: "tiny", onClick: () => edit(row) }, { default: () => t("common.edit") }),
       h(
         NButton,
-        { size: "tiny", type: "error", disabled: busy.value, onClick: () => remove(row) },
+        { size: "tiny", onClick: () => edit(row) },
+        { default: () => t("common.edit") },
+      ),
+      h(
+        NButton,
+        {
+          size: "tiny",
+          type: "error",
+          disabled: busy.value,
+          onClick: () => remove(row),
+        },
         { default: () => t("common.delete") },
       ),
     ],
@@ -127,19 +146,33 @@ const columns: DataTableColumns<BehaviorModuleRecord> = [
 <template>
   <div class="module-records-module" :data-state="state">
     <h2>{{ t(`routes.behavior-module-${moduleId}`) }}</h2>
-    <p v-if="overview?.summary" class="module-records-summary">{{ overview.summary }}</p>
+    <p v-if="overview?.summary" class="module-records-summary">
+      {{ overview.summary }}
+    </p>
     <div v-if="overview?.capabilities?.length" class="module-records-caps">
-      <div v-for="c in overview.capabilities" :key="c.id" class="module-records-cap">
+      <div
+        v-for="c in overview.capabilities"
+        :key="c.id"
+        class="module-records-cap"
+      >
         <n-tag size="small">{{ c.id }}</n-tag>
         <span>{{ c.text }}</span>
         <code v-if="c.test_name">{{ c.test_name }}</code>
       </div>
     </div>
-    <div v-if="state === 'loading'" class="module-records-state" data-state="loading">
+    <div
+      v-if="state === 'loading'"
+      class="module-records-state"
+      data-state="loading"
+    >
       <n-spin size="small" />
       <span>{{ t("behavior.module.loading") }}</span>
     </div>
-    <n-result v-else-if="state === 'denied'" status="403" :title="t('behavior.module.denied')" />
+    <n-result
+      v-else-if="state === 'denied'"
+      status="403"
+      :title="t('behavior.module.denied')"
+    />
     <n-result
       v-else-if="state === 'error'"
       status="error"
@@ -160,22 +193,64 @@ const columns: DataTableColumns<BehaviorModuleRecord> = [
         />
         <n-flex align="center">
           <n-button type="primary" :loading="busy" @click="save">
-            {{ editingId ? t("behavior.module_records.update") : t("behavior.module_records.add") }}
+            {{
+              editingId
+                ? t("behavior.module_records.update")
+                : t("behavior.module_records.add")
+            }}
           </n-button>
-          <n-button v-if="editingId" @click="cancelEdit">{{ t("common.cancel") }}</n-button>
+          <n-button v-if="editingId" @click="cancelEdit">{{
+            t("common.cancel")
+          }}</n-button>
           <span v-if="notice">{{ notice }}</span>
         </n-flex>
       </n-flex>
-      <n-empty v-if="items.length === 0" :description="t('behavior.module.empty')" />
-      <n-data-table v-else :columns="columns" :data="items" :row-key="(row: BehaviorModuleRecord) => row.id" />
-      <n-pagination :page="page" :page-size="pageSize" :item-count="total" @update:page="(p: number) => { page = p; load(); }" />
+      <n-empty
+        v-if="items.length === 0"
+        :description="t('behavior.module.empty')"
+      />
+      <n-data-table
+        v-else
+        :columns="columns"
+        :data="items"
+        :row-key="(row: BehaviorModuleRecord) => row.id"
+      />
+      <n-pagination
+        :page="page"
+        :page-size="pageSize"
+        :item-count="total"
+        @update:page="
+          (p: number) => {
+            page = p;
+            load();
+          }
+        "
+      />
     </template>
   </div>
 </template>
 
 <style scoped>
-.module-records-module { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
-@media (max-width: 768px) { .module-records-module { padding: 8px; } }
-@media (min-width: 1920px) { .module-records-module { padding: 24px 32px; } }
-@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+.module-records-module {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+@media (max-width: 768px) {
+  .module-records-module {
+    padding: 8px;
+  }
+}
+@media (min-width: 1920px) {
+  .module-records-module {
+    padding: 24px 32px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
 </style>

@@ -136,7 +136,12 @@ export default {
       confidence: "置信度",
       actions: "操作",
     },
-    stats: { total: "合计", provisional: "临时", confirmed: "确认", deprecated: "已废弃" },
+    stats: {
+      total: "合计",
+      provisional: "临时",
+      confirmed: "确认",
+      deprecated: "已废弃",
+    },
     filter: { all: "全部" },
   },
   module_records: {
