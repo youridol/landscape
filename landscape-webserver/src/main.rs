@@ -170,6 +170,8 @@ async fn run_system(
     let auth_share = bootstrap.auth;
     let ebpf_paths = bootstrap.ebpf_paths;
 
+    spawn_task("behavior_audit_retention", behavior::audit_tasks::retention_loop());
+
     landscape_app_status.managed.gateway_rules.sync_dynamic_dns_redirects().await;
 
     if let Err(error) = landscape_app_status.managed.wan_shaper_service.preflight().await {

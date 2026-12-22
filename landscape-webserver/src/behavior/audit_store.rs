@@ -76,8 +76,10 @@ fn ep_from_str(s: &str) -> landscape_common::behavior::EnforcementPoint {
     serde_json::from_str(&format!("\"{s}\"")).unwrap_or_default()
 }
 
-pub async fn insert_event(event: &AuditEvent) -> Result<(), sqlx::Error> {
-    let pool = pool().await?;
+async fn insert_event_conn(
+    conn: &mut sqlx::SqliteConnection,
+    event: &AuditEvent,
+) -> Result<(), sqlx::Error> {
     let ep = serde_json::to_string(&event.enforcement_point)
         .unwrap_or_else(|_| "\"post_classification\"".into());
     let ep = ep.trim_matches('"').to_string();
@@ -105,7 +107,7 @@ pub async fn insert_event(event: &AuditEvent) -> Result<(), sqlx::Error> {
     .bind(&event.raw_extra)
     .bind(event.first_packet_egressed as i64)
     .bind(ep)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     if let Some(rule_id) = event.rule_id.as_deref().and_then(|s| s.parse::<i64>().ok()) {
         let bucket = (event.timestamp_ms as i64) / 3_600_000;
@@ -119,7 +121,7 @@ pub async fn insert_event(event: &AuditEvent) -> Result<(), sqlx::Error> {
         .bind(rule_id)
         .bind(bucket)
         .bind(bytes)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
     }
     Ok(())
@@ -185,14 +187,44 @@ pub async fn list_agg(from: u64, to: u64) -> Result<Vec<AuditAggRow>, sqlx::Erro
 }
 
 pub async fn insert_batch(events: &[AuditEvent]) -> Result<usize, sqlx::Error> {
-    for event in events {
-        insert_event(event).await?;
+    if events.is_empty() {
+        return Ok(0);
     }
+    let pool = pool().await?;
+    let mut tx = pool.begin().await?;
+    for event in events {
+        insert_event_conn(&mut tx, event).await?;
+    }
+    tx.commit().await?;
     Ok(events.len())
 }
 
+/// agg ↔ 明细对账：rule_id 非空的明细条数必须等于同一窗口内小时聚合 hit_count 之和。
+#[cfg(test)]
+pub async fn agg_and_details_agree(from: u64, to: u64) -> Result<bool, sqlx::Error> {
+    let pool = pool().await?;
+    let details: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM behavior_audit_event
+         WHERE rule_id IS NOT NULL AND ts_ms >= ?1 AND ts_ms <= ?2",
+    )
+    .bind(from as f64)
+    .bind(to as f64)
+    .fetch_one(pool)
+    .await?;
+    let from_bucket = (from / 3_600_000) as i64;
+    let to_bucket = (to / 3_600_000) as i64;
+    let agg: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(hit_count), 0) FROM behavior_audit_agg_hour
+         WHERE bucket_hour >= ?1 AND bucket_hour <= ?2",
+    )
+    .bind(from_bucket)
+    .bind(to_bucket)
+    .fetch_one(pool)
+    .await?;
+    Ok(details == agg)
+}
+
 /// 留存清理：按时间删明细并按小时桶删聚合。返回删掉的行数（幂等）。
-#[allow(dead_code)]
 pub async fn run_retention(before_ts_ms: f64) -> Result<u64, sqlx::Error> {
     let pool = pool().await?;
     let events = sqlx::query("DELETE FROM behavior_audit_event WHERE ts_ms < ?1")
@@ -250,6 +282,7 @@ mod tests {
         assert_eq!(agg.len(), 1);
         assert_eq!(agg[0].hit_count, 1);
         assert_eq!(agg[0].bytes, 30);
+        assert!(agg_and_details_agree(0, u64::MAX).await.unwrap());
         let removed = run_retention(3_600_001.0).await.unwrap();
         assert!(removed >= 2);
         let (_, total_after) = list_events(0, u64::MAX, 1, 20).await.unwrap();
