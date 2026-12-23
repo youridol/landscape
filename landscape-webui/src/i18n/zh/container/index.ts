@@ -4,6 +4,8 @@ export default {
     containers: "容器",
     networks: "容器网络",
     images: "镜像",
+    dockerContainers: "Docker 容器",
+    dockerImages: "Docker 镜像",
   },
   status: {
     running: "运行中",
@@ -226,5 +228,9 @@ export default {
       MAC_ADMIN: "配置强制访问控制（SELinux、AppArmor、Smack）。",
       MAC_OVERRIDE: "绕过强制访问控制策略。",
     },
+  },
+  dockerImages: {
+    pullPlaceholder: "输入镜像名后拉取，如 nginx:alpine",
+    pull: "拉取",
   },
 };

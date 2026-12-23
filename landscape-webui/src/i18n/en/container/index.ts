@@ -4,6 +4,8 @@ export default {
     containers: "Containers",
     networks: "Networks",
     images: "Images",
+    dockerContainers: "Docker Containers",
+    dockerImages: "Docker Images",
   },
   status: {
     running: "Running",
@@ -235,5 +237,9 @@ export default {
         "Configure mandatory access control (SELinux, AppArmor, Smack).",
       MAC_OVERRIDE: "Bypass mandatory access control policy.",
     },
+  },
+  dockerImages: {
+    pullPlaceholder: "Type image name then pull, e.g. nginx:alpine",
+    pull: "Pull",
   },
 };

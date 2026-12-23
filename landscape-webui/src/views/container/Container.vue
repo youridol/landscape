@@ -10,6 +10,12 @@ import {
   start_container,
   stop_container,
 } from "@/api/container/native";
+import { get_docker_images, pull_docker_image } from "@/api/container/docker";
+import { useDockerStore } from "@/stores/container/status_docker";
+import useDockerImgTask from "@/stores/container/docker_img_task";
+import DockerAllContainer from "@/components/docker/DockerAllContainer.vue";
+import DockerStatusCard from "@/components/docker/DockerStatusCard.vue";
+import DockerImageCard from "@/components/docker/image/DockerImageCard.vue";
 import ContainerEditModal from "@/components/container/ContainerEditModal.vue";
 import ContainerImagePanel from "@/components/container/ContainerImagePanel.vue";
 import ContainerLogsModal from "@/components/container/ContainerLogsModal.vue";
@@ -37,6 +43,8 @@ import {
   NButton,
   NFlex,
   NIcon,
+  NInput,
+  NInputGroup,
   NPopconfirm,
   NTag,
   NText,
@@ -51,6 +59,21 @@ const message = useMessage();
 const imgTaskStore = useContainerImgTask();
 
 const activeTab = ref<"containers" | "networks" | "images">("containers");
+
+// ── Docker 容器/镜像（并入原生容器页；复用 Docker 管理页的组件与 API，原 Docker 页不动） ──
+const dockerStore = useDockerStore();
+const dockerImgTask = useDockerImgTask();
+const dockerImages = ref<any[]>([]);
+const dockerPullName = ref("");
+async function flushDockerImages() {
+  dockerImages.value = await get_docker_images();
+}
+async function pullDockerImage() {
+  if (!dockerPullName.value) return;
+  await pull_docker_image(dockerPullName.value);
+  dockerPullName.value = "";
+  await flushDockerImages();
+}
 
 const containers = ref<ContainerDetail[]>([]);
 const networks = ref<ContainerNetwork[]>([]);
@@ -158,6 +181,9 @@ const poll = useTimeoutPoll(
 
 onMounted(async () => {
   imgTaskStore.SET_ACTIVE(true);
+  dockerStore.SET_ACTIVE(true);
+  dockerImgTask.SET_ACTIVE(true);
+  void flushDockerImages();
   imgTaskStore.SET_ON_TASK_COMPLETE(() => {
     void refreshImages();
   });
@@ -173,6 +199,9 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   poll.pause();
+  dockerStore.SET_ACTIVE(false);
+  dockerImgTask.SET_ACTIVE(false);
+  dockerImgTask.DISCONNECT();
   imgTaskStore.SET_ON_TASK_COMPLETE(undefined);
   imgTaskStore.SET_ACTIVE(false);
   imgTaskStore.DISCONNECT();
@@ -702,6 +731,36 @@ const networkColumns = computed<DataTableColumns<ContainerNetwork>>(() => [
             :loading="loadingImages"
             @refresh="refreshImages"
           />
+        </n-tab-pane>
+      <!-- Docker 容器（复用 Docker 管理页组件；原 Docker 页仍在） -->
+        <n-tab-pane name="docker-containers" :tab="t('container.tabs.dockerContainers')">
+          <n-flex vertical :size="12">
+            <DockerStatusCard />
+            <DockerAllContainer />
+          </n-flex>
+        </n-tab-pane>
+
+        <!-- Docker 镜像 -->
+        <n-tab-pane name="docker-images" :tab="t('container.tabs.dockerImages')">
+          <n-flex vertical :size="12">
+            <n-input-group>
+              <n-input
+                v-model:value="dockerPullName"
+                :placeholder="t('container.dockerImages.pullPlaceholder')"
+              />
+              <n-button type="primary" @click="pullDockerImage">
+                {{ t("container.dockerImages.pull") }}
+              </n-button>
+            </n-input-group>
+            <n-flex style="flex-wrap: wrap" :size="12">
+              <DockerImageCard
+                v-for="img in dockerImages"
+                :key="img.Id"
+                :image="img"
+                @refresh="flushDockerImages"
+              />
+            </n-flex>
+          </n-flex>
         </n-tab-pane>
       </n-tabs>
     </n-flex>
