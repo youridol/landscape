@@ -14,6 +14,7 @@ impl LanSwitchState {
             self_vlans: Default::default(),
             interfaces: Default::default(),
             ports: Default::default(),
+            unsupported_ifaces: Default::default(),
         }
     }
 
@@ -29,10 +30,20 @@ impl LanSwitchState {
     // An empty VLAN table denotes an ingress hook on the L3 device itself.
     fn add_direct(&mut self, networks: &[LanNetworkConfig], links: &state::Links) -> Result<()> {
         for network in networks {
-            if let LanNetworkMode::Interface { iface_name, .. } = &network.mode
+            if let LanNetworkMode::Interface { iface_name, create_bridge } = &network.mode
                 && let Some(link) = links.get(iface_name)
                 && link.controller.is_none()
             {
+                // A migrated direct link can be a TUN. A bridge can also lose
+                // its MAC temporarily (all zeroes) when its last port leaves.
+                if link.gateway_mac().is_none() {
+                    ensure!(
+                        !create_bridge || link.mac.is_some(),
+                        "missing Ethernet MAC on managed LAN bridge {iface_name}"
+                    );
+                    self.unsupported_ifaces.insert(iface_name.clone());
+                    continue;
+                }
                 self.ports.insert(
                     iface_name.clone(),
                     SwitchPort {
@@ -55,6 +66,61 @@ pub async fn live_lans(networks: &[LanNetworkConfig]) -> Result<Option<LanSwitch
         current.get_or_insert_with(LanSwitchState::without_switch).add_direct(networks, &links)?;
     }
     Ok(current)
+}
+
+/// Traditional bridges can have foreign ports. Only apply a committed removal
+/// while the port is still attached to the expected managed bridge.
+pub(crate) async fn detach_member(bridge: &str, port: &str, legacy_match: bool) -> Result<bool> {
+    let handle = create_handle()?;
+    let links = state::links(&handle).await?;
+    let (Some(master), Some(link)) = (links.get(bridge), links.get(port)) else {
+        return Ok(false);
+    };
+    if master.kind != Some(InfoKind::Bridge) || link.controller != Some(master.index) {
+        return Ok(false);
+    }
+    if !master.managed_bridge && !legacy_match {
+        return Ok(false);
+    }
+    ensure!(
+        !master.owned && master.controller.is_none(),
+        "cannot confirm ownership of LAN bridge {bridge}"
+    );
+    handle
+        .link()
+        .change(LinkUnspec::new_with_index(link.index).nocontroller().build())
+        .execute()
+        .await
+        .with_context(|| format!("detach {port} from {bridge}"))?;
+    Ok(true)
+}
+
+fn ports_on(links: &state::Links, index: u32) -> impl Iterator<Item = &String> {
+    links.iter().filter(move |(_, link)| link.controller == Some(index)).map(|(name, _)| name)
+}
+
+/// Failed dumps must not be interpreted as an empty bridge.
+pub(crate) async fn check_bridge_ports(
+    name: &str,
+    managed: &BTreeSet<String>,
+) -> Result<(), landscape_common::database::error::DbError> {
+    use landscape_common::{database::error::DbError, domain::iface::IfaceConfigError};
+    let handle = create_handle()?;
+    let links = state::links(&handle).await.map_err(|err| DbError::Internal(err.to_string()))?;
+    if let Some(bridge) = links.get(name) {
+        let external: Vec<_> =
+            ports_on(&links, bridge.index).filter(|p| !managed.contains(*p)).cloned().collect();
+        if !external.is_empty() {
+            return Err(DbError::Validation(
+                IfaceConfigError::ExternalBridgeMembers {
+                    name: name.into(),
+                    members: external.join(", "),
+                }
+                .into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn reconcile_lans(
@@ -100,6 +166,18 @@ pub(crate) async fn reconcile_lans(
                     .execute()
                     .await?;
             } else {
+                // A port may have joined since the API preflight. Pending managed
+                // ports have already been released, so any remaining port is foreign.
+                let latest = state::links(&handle).await?;
+                if let Some(port) = ports_on(&latest, link.index).next() {
+                    tracing::warn!(name, port, "keeping retired LAN bridge with external members");
+                    continue;
+                }
+                if !latest.get(name).is_some_and(|b| {
+                    b.index == link.index && b.managed_bridge && b.kind == Some(InfoKind::Bridge)
+                }) {
+                    continue;
+                }
                 handle.link().del(link.index).execute().await?;
             }
             changed = true;
@@ -114,16 +192,6 @@ pub(crate) async fn reconcile_lans(
             if !old.managed_bridge || !old.up || mac.is_some() && mac != old.mac {
                 handle.link().change(bridge.index(old.index).build()).execute().await?;
                 changed = true;
-            }
-            for (port, link) in &links {
-                if link.controller == Some(old.index) && wanted.get(port) != Some(&name) {
-                    handle
-                        .link()
-                        .change(LinkUnspec::new_with_index(link.index).nocontroller().build())
-                        .execute()
-                        .await?;
-                    changed = true;
-                }
             }
         } else {
             handle.link().add(bridge.build()).execute().await?;
@@ -170,4 +238,43 @@ pub(crate) async fn reconcile_lans(
     update.missing_ifaces.extend(missing);
     update.changed |= changed;
     Ok(update)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incompatible_gateways_do_not_block_healthy_links() -> Result<()> {
+        use netlink_packet_route::link::LinkLayerType;
+        let direct = |name: &str, create_bridge: bool| -> LanNetworkConfig {
+            serde_json::from_value(serde_json::json!({
+                "mode": {"t":"interface", "iface_name":name, "create_bridge":create_bridge}
+            }))
+            .unwrap()
+        };
+        let mut port = state::Link::default();
+        port.mac = Some(MacAddr(2, 0, 0, 0, 0, 1));
+        port.link_type = LinkLayerType::Ether;
+        let links =
+            state::Links::from([("tun0".into(), state::Link::default()), ("eth0".into(), port)]);
+        let networks = [direct("tun0", false), direct("eth0", false)];
+        let mut state = LanSwitchState::without_switch();
+        state.add_direct(&networks, &links)?;
+        assert!(state.unsupported_ifaces.contains("tun0"));
+        assert!(state.gateway(&networks[0]).is_none());
+        assert!(state.gateway(&networks[1]).is_some());
+        assert!(state.add_direct(&[direct("tun0", true)], &links).is_err());
+        let mut empty = state::Link::default();
+        empty.link_type = LinkLayerType::Ether;
+        empty.mac = Some(MacAddr::zero());
+        let bridge = direct("br0", true);
+        state.add_direct(
+            std::slice::from_ref(&bridge),
+            &state::Links::from([("br0".into(), empty)]),
+        )?;
+        assert!(state.unsupported_ifaces.contains("br0"));
+        assert!(state.gateway(&bridge).is_none());
+        Ok(())
+    }
 }

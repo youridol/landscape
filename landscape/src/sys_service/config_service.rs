@@ -307,6 +307,7 @@ impl LandscapeConfigService {
             static_nat_mappings_v6: self.store.static_nat_mapping_v6_store().list().await?,
             dns_redirects: self.store.dns_redirect_rule_store().list().await?,
             dns_upstream_configs: self.store.dns_upstream_config_store().list().await?,
+            device_tags: self.store.device_tag_store().list().await?,
             enrolled_devices: self.store.enrolled_device_store().list().await?,
             lan_ipv6s: self.store.lan_ipv6_v2_service_store().list().await?,
             cert_accounts: self.store.cert_account_store().list().await?,
@@ -752,6 +753,7 @@ impl LandscapeConfigService {
 mod tests {
     use super::*;
     use landscape_common::cli::web::WebCommArgs;
+    use landscape_common::database::store::InternalConfigStore;
 
     async fn service() -> (tempfile::TempDir, LandscapeConfigService) {
         let dir = tempfile::tempdir().unwrap();
@@ -765,6 +767,47 @@ mod tests {
         );
         let store = LandscapeDBServiceProvider::mem_test_db().await;
         (dir, LandscapeConfigService::new(runtime, store).await)
+    }
+
+    #[tokio::test]
+    async fn exported_config_round_trips_through_import_preflight() {
+        let (_dir, service) = service().await;
+        std::fs::write(service.get_config_path(), "[time]\nenabled = false\n").unwrap();
+        let snapshot: InitConfig = toml::from_str(r#"
+            [[ifaces]]
+            name = "wan0"
+            zone_type = "wan"
+
+            [[wan_links]]
+            id = "af920f22-0000-4000-8000-000000000001"
+            attach_iface_name = "wan0"
+            session = {}
+
+            [[flow_rules]]
+            flow_id = 7
+            enable = true
+            remark = "test"
+            flow_match_rules = []
+            flow_targets = [{ target = { t = "interface", name = "old-name", link_id = "af920f22-0000-4000-8000-000000000001" }, weight = 10 }]
+
+            [[enrolled_devices]]
+            name = "NAS"
+            mac = "02:00:00:00:00:01"
+            tag = ["storage"]
+        "#).unwrap();
+        let prepared = crate::boot::prepare_init_config_import(snapshot).await.unwrap();
+        assert!(prepared.enrolled_devices[0].legacy_tags.is_empty());
+        assert_eq!(prepared.enrolled_devices[0].tag_ids, vec![prepared.device_tags[0].id]);
+        assert!(matches!(&prepared.flow_rules[0].flow_targets[0].target,
+            landscape_common::domain::flow::FlowTarget::Interface { name, .. } if name == "wan0"));
+        service.store.truncate_and_fit_from(Some(prepared)).await.unwrap();
+
+        let exported = service.export_init_config().await.unwrap();
+        let backup = toml::to_string(&exported).unwrap();
+        let parsed = toml::from_str(&backup).unwrap();
+        let restored = crate::boot::prepare_init_config_import(parsed).await.unwrap();
+        service.store.truncate_and_fit_from(Some(restored)).await.unwrap();
+        assert_eq!(toml::to_string(&service.export_init_config().await.unwrap()).unwrap(), backup);
     }
 
     #[tokio::test]
@@ -946,7 +989,7 @@ mod tests {
             "upstream": { "targets": [{ "address": "127.0.0.1", "port": 8080 }] }
         }))
         .unwrap();
-        let id = store.upsert(rule).await.unwrap().new.id;
+        let id = store.upsert_unchecked(rule).await.unwrap().new.id;
         assert_eq!(service.export_init_config().await.unwrap().gateway_rules[0].id, id);
         Repository::db(&store)
             .execute_unprepared("UPDATE gateway_http_upstream_rules SET upstream = 'false'")

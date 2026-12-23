@@ -1,16 +1,26 @@
 export default {
+  "iface.external_bridge_members":
+    "Detach external ports ({members}) before deleting bridge “{name}”.",
+  "iface.unmanaged": "Manage interface '{name}' first.",
+  "iface.external_device":
+    "Landscape cannot create or delete external device '{name}'.",
+  "iface.in_use": "Remove services and port associations from '{name}' first.",
   "iface.not_found": "Interface '{0}' not found",
   "iface.zone_mismatch":
     "Service '{service_name}' cannot be configured on interface '{iface_name}': zone mismatch",
   "iface.empty_bridge_name": "Bridge interface name must not be empty",
   "iface.invalid_bridge_name":
-    "Invalid bridge interface name '{name}' (1..={max_len} ASCII letters, digits, '-' or '_', not 'lo', and without surrounding whitespace)",
+    "Invalid bridge name '{name}'. Use 1–{max_len} ASCII letters, digits, '-' or '_'. External bridge names may also contain dots. The names 'lo', '.' and '..' are reserved.",
   "iface.bridge_already_exists": "Interface '{name}' already exists",
   "iface.not_a_bridge": "Interface '{name}' is not a managed bridge",
   "iface.empty_vlan_name": "VLAN interface name must not be empty",
   "iface.invalid_vlan_name":
     "Invalid VLAN interface name '{name}' (1..={max_len} ASCII letters, digits, '.', '-' or '_', not 'lo', and without surrounding whitespace)",
   "iface.invalid_vlan_id": "Invalid VLAN ID {vlan_id} (expected 1..=4094)",
+  "iface.vlan_parent_zone":
+    "Interface '{name}' must be LAN or unassigned and outside any custom bridge to host VLAN interfaces.",
+  "iface.has_vlan_children":
+    "Remove VLAN interface '{child}' from '{name}' before changing the parent's role.",
   "iface.invalid_vlan_parent": "Invalid VLAN parent interface '{name}'",
   "iface.vlan_already_exists": "VLAN interface '{name}' already exists",
   "iface.not_a_vlan": "Interface '{name}' is not a managed VLAN",

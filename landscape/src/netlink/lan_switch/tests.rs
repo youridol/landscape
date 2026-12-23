@@ -7,6 +7,17 @@ use super::{PortMode::*, *};
 const MAC: MacAddr = MacAddr(2, 0, 0, 0, 1, 1);
 const CUSTOM: MacAddr = MacAddr(2, 0, 0, 0, 2, 2);
 
+#[test]
+fn lan_gateway_requires_ethernet_and_a_nonzero_unicast_mac() {
+    assert_eq!(lan_gateway_mac(&DeviceType::Ethernet, Some(MAC)), Some(MAC));
+    for mac in [None, Some(MacAddr::zero()), Some(MacAddr(1, 0, 0, 0, 0, 1))] {
+        assert_eq!(lan_gateway_mac(&DeviceType::Ethernet, mac), None);
+    }
+    for kind in [DeviceType::Tunnel, DeviceType::Ppp, DeviceType::UnSupport] {
+        assert_eq!(lan_gateway_mac(&kind, Some(MAC)), None);
+    }
+}
+
 fn plan() -> LanSwitchPlan {
     LanSwitchPlan {
         bridge_mac: MAC,
@@ -172,7 +183,10 @@ async fn kernel_preserves_unowned_links_and_existing_vlan_devices() -> Result<()
     isolate();
     let mut p = plan();
     run("ip link add ld_sw type bridge");
+    run("ip link add foreign type dummy");
+    run("ip link set foreign master ld_sw");
     assert!(reconcile(&p).await.is_err());
+    assert!(run("ip link show foreign").contains("master ld_sw"));
     run("ip link del ld_sw");
     run("ip link add other type bridge");
     run("ip link add access type dummy");

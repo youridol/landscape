@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use super::lan_ipv6_server::{Ipv6LanReplyParams, Ipv6ServerStatus, server::start_ipv6_lan_server};
 use crate::get_iface_by_name;
+use crate::netlink::lan_switch::lan_gateway_mac;
 use crate::sys_service::route::IpRouteService;
 use dashmap::DashMap;
 use landscape_common::domain::lan::mac_binding::MacBindingDataplane;
@@ -190,13 +191,10 @@ impl ServiceStarterTrait for LanIPv6Service {
                 }
             };
 
-            let mac_addr = match iface.mac {
-                Some(m) => m,
-                None => {
-                    tracing::error!("no MAC address for interface {}", iface_name);
-                    service_status.just_change_status(ServiceStatus::Failed);
-                    return service_status;
-                }
+            let Some(mac_addr) = lan_gateway_mac(&iface.dev_type, iface.mac) else {
+                tracing::error!(iface_name, "LAN IPv6 requires a valid Ethernet MAC");
+                service_status.just_change_status(ServiceStatus::Failed);
+                return service_status;
             };
 
             let na_config = config.config.dhcpv6.as_ref().and_then(|d| d.ia_na.clone());
@@ -480,6 +478,7 @@ impl LanIPv6ManagerService {
                             Err(_) => break,
                         };
                         let (old, new) = match &event {
+                            EnrolledDeviceEvent::Updated { old: Some(old), new } if old.same_ipv6_binding(new) => continue,
                             EnrolledDeviceEvent::Updated { old, new } => (old.as_ref(), Some(new)),
                             EnrolledDeviceEvent::Deleted { old } => (Some(old), None),
                         };

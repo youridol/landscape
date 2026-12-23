@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import ResourceLink from "@/components/common/ResourceLink.vue";
+import { useServiceConfigEditor } from "@/composables/useServiceConfigEditor";
 import { useLanNetworkStore } from "@/stores/network/lan_network";
 import { computed, h, ref } from "vue";
-import { NButton, useMessage, useNotification } from "naive-ui";
+import { useMessage, useNotification } from "naive-ui";
 import { isIPv4 } from "is-ip";
 import ConfigModal from "@/components/common/ConfigModal.vue";
 import IpEdit from "@/components/common/IpEdit.vue";
@@ -11,16 +13,17 @@ import { createDhcpV4Config, get_dhcp_range } from "@/lib/network/dhcp_v4";
 import { useDHCPv4ConfigStore } from "@/stores/network/status_dhcp_v4";
 import {
   get_iface_dhcp_v4_config,
+  create_dhcp_v4_config,
   update_dhcp_v4_config,
 } from "@/api/network/services/dhcp_v4";
 import { check_iface_enrolled_devices_validity } from "@/api/network/enrolled_device";
 import { IfaceZoneType } from "@landscape-router/types/api/schemas";
 import { useI18n } from "vue-i18n";
-import { useRouter } from "vue-router";
+import { useFrontEndStore } from "@/stores/app/front_end_config";
 
 const message = useMessage();
 const notification = useNotification();
-const router = useRouter();
+const frontEnd = useFrontEndStore();
 const networks = useLanNetworkStore();
 const { t } = useI18n();
 
@@ -41,6 +44,13 @@ const iface_info = defineProps<{
 }>();
 const origin_service_enable = ref(false);
 
+const { load, save, ready } = useServiceConfigEditor(
+  show_model,
+  get_iface_dhcp_v4_config,
+  create_dhcp_v4_config,
+  update_dhcp_v4_config,
+  "dhcp.config_not_found",
+);
 const service_config = ref(createDhcpV4Config(""));
 
 async function on_modal_enter() {
@@ -58,12 +68,15 @@ async function on_modal_enter() {
     return;
   }
   try {
-    let config = await get_iface_dhcp_v4_config(lanNetworkId);
+    const result = await load(lanNetworkId);
+    if (!result) return;
+    const { config } = result;
     service_config.value = createDhcpV4Config(lanNetworkId, config);
-    origin_service_enable.value = config.enable;
-  } catch (e) {
-    service_config.value = createDhcpV4Config(lanNetworkId);
-    origin_service_enable.value = false;
+    origin_service_enable.value = config?.enable ?? false;
+  } catch {
+    message.error(t("config.load_failed"));
+    show_model.value = false;
+    return;
   }
 }
 
@@ -94,7 +107,7 @@ async function save_config() {
 async function persist_config() {
   commit_loading.value = true;
   try {
-    await update_dhcp_v4_config(service_config.value);
+    if (!(await save(service_config.value))) return;
     await dhcpv4ConfigStore.UPDATE_INFO();
     show_model.value = false;
     origin_service_enable.value = service_config.value.enable;
@@ -113,17 +126,27 @@ async function persist_config() {
         duration: 15000,
         action: () =>
           h(
-            NButton,
+            "div",
             {
-              text: true,
-              type: "primary",
-              onClick: () => {
-                router.push("/mac-binding");
+              style: {
+                maxHeight: "30vh",
+                overflow: "auto",
+                display: "grid",
+                gap: "4px",
               },
             },
-            {
-              default: () => t("device.go_to_manage"),
-            },
+            invalidBindings.map((device) =>
+              h(
+                ResourceLink,
+                { resource: "device", resourceId: device.id, key: device.id },
+                () =>
+                  invalidBindings.length === 1
+                    ? t("device.go_to_manage")
+                    : frontEnd.MASK_INFO(
+                        [device.name, device.mac].filter(Boolean).join(" · "),
+                      ),
+              ),
+            ),
           ),
       });
     } else {
@@ -267,6 +290,7 @@ const network_mask = computed({
           :loading="commit_loading"
           round
           type="primary"
+          :disabled="!ready"
           @click="save_config"
         >
           {{ t("common.update") }}

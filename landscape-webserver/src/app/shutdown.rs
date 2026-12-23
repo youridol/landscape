@@ -12,6 +12,15 @@ impl LandscapeApp {
     pub async fn shutdown(&self) {
         tracing::info!("Shutting down all services...");
 
+        run_shutdown_phase("system_status_service", || async {
+            // A slow sensor read must not consume the entire application shutdown budget.
+            let stop = self.system.status_service.stop();
+            if tokio::time::timeout(Duration::from_secs(5), stop).await.is_err() {
+                tracing::warn!("System status sampler is still stopping");
+            }
+        })
+        .await;
+
         self.managed.lan_lifecycle.shutdown().await;
         run_shutdown_phase("preserve_critical_ips", || async {
             self.preserve_critical_ips().await;
@@ -144,12 +153,12 @@ impl LandscapeApp {
         let wan_links = self.managed.wan_link_service.list().await.unwrap_or_default();
 
         for link in &wan_links {
-            if link.v4.enable
+            if link.session.v4.enable
                 && let WanLinkV4Model::Static {
                     ipv4: Some(ipv4_addr),
                     ipv4_mask: Some(prefix_len),
                     ..
-                } = &link.v4.model
+                } = &link.session.ipv4_model()
             {
                 let ip = IpAddr::V4(*ipv4_addr);
                 tracing::info!(

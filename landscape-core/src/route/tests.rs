@@ -17,7 +17,6 @@ use uuid::Uuid;
 
 use super::flow_target::collect_target_batch;
 use super::lan::{Ipv4LanBucketUpdate, Ipv6LanRouteUpdate, reconcile_ipv4_lan_bucket};
-use super::wan::{WanRouteEvent, WanRouteEventKind};
 use super::*;
 
 fn ifindex_for(iface_name: &str) -> u32 {
@@ -127,10 +126,57 @@ fn run_async_test(test: impl std::future::Future<Output = ()>) {
 }
 
 #[test]
+fn event_hub_delivers_route_and_health_changes_to_independent_subscribers() {
+    use landscape_common::event::hub::WanChangeEvent;
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    run_async_test(async {
+        let (service, hub) = test_ip_route_with_events();
+        let mut flow = hub.subscribe_wan_changes();
+        let mut dns = hub.subscribe_wan_route();
+        let mut health = hub.subscribe_wan_health();
+        let id = Uuid::new_v4();
+        let route = ipv4_wan_route("wan0", Ipv4Addr::new(198, 51, 100, 10));
+        service.insert_ipv4_link_route(id, route).await;
+        let up = dns.try_recv().unwrap();
+        assert_eq!(up.kind, WanRouteEventKind::Upserted);
+        assert_eq!(flow.recv().await.unwrap(), WanChangeEvent::Route(up.clone()));
+        assert_eq!(health.try_recv(), Err(TryRecvError::Empty));
+
+        // A late subscriber starts at the current tail. Health changes alone
+        // must not trigger a WAN route restart in DNS.
+        let mut ddns = hub.subscribe_wan_route();
+        service.update_link_health(health_info(id, WanLinkHealthState::Unhealthy)).await;
+        let down = health.try_recv().unwrap();
+        assert_eq!(down.to, WanLinkHealthState::Unhealthy);
+        assert_eq!(flow.recv().await.unwrap(), WanChangeEvent::Health(down));
+        assert_eq!(dns.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(ddns.try_recv(), Err(TryRecvError::Empty));
+
+        service.remove_ipv4_link_route(id).await;
+        let cleared = health.try_recv().unwrap();
+        assert_eq!(cleared.to, WanLinkHealthState::Unknown);
+        let removed = WanRouteEvent { kind: WanRouteEventKind::Removed, ..up };
+        for reader in [&mut dns, &mut ddns] {
+            assert_eq!(reader.try_recv().unwrap(), removed);
+        }
+        let changes = [flow.recv().await.unwrap(), flow.recv().await.unwrap()];
+        assert!(changes.contains(&WanChangeEvent::Route(removed)));
+        assert!(changes.contains(&WanChangeEvent::Health(cleared)));
+
+        // The hub handle must not keep either publisher alive.
+        drop(service);
+        assert!(matches!(flow.recv().await, Err(tokio::sync::broadcast::error::RecvError::Closed)));
+        assert_eq!(dns.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(health.try_recv(), Err(TryRecvError::Closed));
+    });
+}
+
+#[test]
 fn wan_route_events_only_fire_on_real_changes() {
     run_async_test(async {
-        let service = test_used_ip_route();
-        let mut events = service.subscribe_wan_route_events();
+        let (service, hub) = test_ip_route_with_events();
+        let mut events = hub.subscribe_wan_route();
         let route = ipv4_wan_route("wan0", Ipv4Addr::new(198, 51, 100, 10));
         let owner = RouteOwner::Link(Uuid::nil());
 
@@ -162,8 +208,8 @@ fn wan_route_events_only_fire_on_real_changes() {
 #[test]
 fn wan_route_events_fire_on_chain_change() {
     run_async_test(async {
-        let service = test_used_ip_route();
-        let mut events = service.subscribe_wan_route_events();
+        let (service, hub) = test_ip_route_with_events();
+        let mut events = hub.subscribe_wan_route();
         let owner = RouteOwner::Link(Uuid::nil());
 
         service
@@ -195,8 +241,8 @@ fn wan_route_events_fire_on_chain_change() {
 #[test]
 fn remove_all_wan_docker_notifies_and_refreshes_default_router() {
     run_async_test(async {
-        let service = test_used_ip_route();
-        let mut events = service.subscribe_wan_route_events();
+        let (service, hub) = test_ip_route_with_events();
+        let mut events = hub.subscribe_wan_route();
 
         let docker_owner = RouteOwner::Netns("docker0".to_string());
         let wan_owner = RouteOwner::Link(Uuid::nil());
@@ -648,7 +694,7 @@ fn collect_v4_targets(
     routes: &WanRoutesByOwner,
     healths: &LinkHealths,
 ) -> std::collections::HashMap<FlowId, Vec<WanTargetCandidate>> {
-    collect_target_batch(configs, routes, &WanRoutesByOwner::new(), healths)
+    collect_target_batch(configs, routes, &WanRoutesByOwner::new(), healths, &LinkHealths::new())
         .v4
         .into_iter()
         .map(|flow| (flow.flow_id, flow.candidates))
@@ -980,7 +1026,7 @@ fn failover_prefers_highest_eligible_priority_then_config_order() {
 }
 
 #[test]
-fn failover_ipv6_follows_ipv4_but_cannot_move_it() {
+fn failover_uses_routes_and_health_per_family() {
     use landscape_common::domain::flow::config::FlowBalanceMode;
     let mut cfg = flow_config(5, true, vec![iface_target("wan1", 20), iface_target("wan2", 10)]);
     cfg.balance_mode = FlowBalanceMode::Failover;
@@ -992,7 +1038,8 @@ fn failover_ipv6_follows_ipv4_but_cannot_move_it() {
                  healths: &LinkHealths,
                  expected4: Option<&str>,
                  expected6: Option<&str>| {
-        let batch = collect_target_batch(std::slice::from_ref(&cfg), v4, v6, healths);
+        let batch =
+            collect_target_batch(std::slice::from_ref(&cfg), v4, v6, healths, &LinkHealths::new());
         for (flow, expected) in [(&batch.v4[0], expected4), (&batch.v6[0], expected6)] {
             assert_eq!(flow.balance_mode, FlowBalanceMode::Failover);
             assert_eq!(
@@ -1012,15 +1059,15 @@ fn failover_ipv6_follows_ipv4_but_cannot_move_it() {
     v6.insert(link_owner("wan1"), ipv6_wan_route("wan1", Ipv6Addr::LOCALHOST));
     check(&v4, &v6, &healths, primary, primary);
 
-    // Even with a higher-priority IPv6 route, follow the surviving IPv4 owner.
+    // Neither lost IPv4 routes nor IPv4 health affect IPv6.
     let route4 = v4.remove(&link_owner("wan1")).unwrap();
-    check(&v4, &v6, &healths, backup, backup);
+    check(&v4, &v6, &healths, backup, primary);
     v4.insert(link_owner("wan1"), route4);
     check(&v4, &v6, &healths, primary, primary);
 
     let id = named_uuid("wan1");
     healths.insert(id, health_info(id, WanLinkHealthState::Unhealthy));
-    check(&v4, &v6, &healths, backup, backup);
+    check(&v4, &v6, &healths, backup, primary);
     healths.clear();
     v6.remove(&link_owner("wan1"));
     check(&v4, &v6, &healths, primary, backup);
@@ -1069,12 +1116,14 @@ enum LanRouteOp {
 #[derive(Default)]
 struct RecordingRouteDataplane {
     calls: std::sync::Mutex<Vec<Vec<RouteTargetInfo>>>,
+    default_missing: std::sync::atomic::AtomicBool,
     v6_calls: std::sync::Mutex<Vec<Vec<RouteTargetInfo>>>,
     lan_ops: std::sync::Mutex<Vec<LanRouteOp>>,
     fail_next: std::sync::atomic::AtomicBool,
     fail_next_v6: std::sync::atomic::AtomicBool,
     policy_calls: std::sync::Mutex<Vec<Vec<WanRouteTarget>>>,
     fail_next_policy: std::sync::atomic::AtomicBool,
+    fail_next_selector: std::sync::atomic::AtomicBool,
     wan_slots_v4: std::sync::Mutex<HashMap<FlowId, Vec<WanTargetCandidate>>>,
     wan_slots_v6: std::sync::Mutex<HashMap<FlowId, Vec<WanTargetCandidate>>>,
     wan_modes_v4:
@@ -1154,6 +1203,10 @@ impl landscape_common::route::dataplane::RouteTableDataplane for RecordingRouteD
         &self,
         batch: &WanTargetBatch,
     ) -> Result<PublishOutcome, PublishError> {
+        if self.fail_next_selector.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(PublishError::new("simulated selector failure"));
+        }
+
         fn active_targets(
             candidates: &[WanTargetCandidate],
         ) -> Vec<((u32, bool, bool, u16), u128)> {
@@ -1235,6 +1288,14 @@ impl landscape_common::route::dataplane::RouteTableDataplane for RecordingRouteD
         !self.fail_next.swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
+    async fn kernel_default_missing(
+        &self,
+        _family: IpFamily,
+        _expected: &[RouteTargetInfo],
+    ) -> bool {
+        self.default_missing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     async fn sync_kernel_default_ipv6(&self, nexthops: &[RouteTargetInfo]) -> bool {
         self.v6_calls.lock().unwrap().push(nexthops.to_vec());
         !self.fail_next_v6.swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -1308,9 +1369,54 @@ fn kernel_default_clamps_zero_weight_and_normalizes() {
 
     assert_eq!(nexthops.len(), 1);
     assert_eq!(nexthops[0].weight, 1);
-    assert_eq!(nexthops[0].ifindex, 0);
+    assert_eq!(nexthops[0].ifindex, ifindex_for("wan0"));
     assert_eq!(nexthops[0].mac, None);
     assert_eq!(nexthops[0].iface_ip, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+}
+
+#[test]
+fn ppp_default_reinstalls_on_replacement_or_coalesced_address_loss() {
+    run_async_test(async {
+        let dataplane = Arc::new(RecordingRouteDataplane::default());
+        let service = IpRouteService::new(dataplane.clone());
+        let owner = link_owner("pppoe");
+        let mut target = WanRouteTarget::link(
+            1,
+            RouteTargetInfo::new_p2p_v4(
+                8,
+                "pppoe",
+                Ipv4Addr::new(198, 51, 100, 2),
+                Ipv4Addr::new(198, 51, 100, 1),
+                true,
+            ),
+        );
+        service.insert_ipv4_wan_route(&owner, target.clone()).await;
+        service.reconcile_kernel_default_ipv4().await;
+
+        // A redial may complete between polls with the exact same address pair.
+        target.info.ifindex = 9;
+        service.insert_ipv4_wan_route(&owner, target.clone()).await;
+        service.reconcile_kernel_default_ipv4().await;
+        assert_eq!(dataplane.calls().len(), 2);
+        assert_eq!(dataplane.calls()[1][0].ifindex, 9);
+
+        // Notifications may coalesce before the single writer runs.
+        service.reconcile_kernel_wan_policy_ipv4().await;
+        service.remove_ipv4_wan_route(&owner).await;
+        service.insert_ipv4_wan_route(&owner, target).await;
+        service.reconcile_kernel_default_ipv4().await;
+        service.reconcile_kernel_wan_policy_ipv4().await;
+        assert_eq!(dataplane.calls().len(), 3);
+        assert_eq!(dataplane.policy_calls().len(), 2);
+
+        service.check_kernel_routes().await;
+        service.reconcile_kernel_default_ipv4().await;
+        assert_eq!(dataplane.calls().len(), 3, "healthy defaults should not be rewritten");
+        dataplane.default_missing.store(true, std::sync::atomic::Ordering::SeqCst);
+        service.check_kernel_routes().await;
+        service.reconcile_kernel_default_ipv4().await;
+        assert_eq!(dataplane.calls().len(), 4);
+    });
 }
 
 #[test]
@@ -1471,7 +1577,7 @@ fn kernel_default_v6_clamps_zero_weight_and_normalizes() {
 
     assert_eq!(nexthops.len(), 1);
     assert_eq!(nexthops[0].weight, 1);
-    assert_eq!(nexthops[0].ifindex, 0);
+    assert_eq!(nexthops[0].ifindex, ifindex_for("wan0"));
     assert_eq!(nexthops[0].mac, None);
     assert_eq!(nexthops[0].iface_ip, IpAddr::V6(Ipv6Addr::UNSPECIFIED));
 }
@@ -2059,11 +2165,26 @@ fn default_router_dual_stack_failover_recovery_and_fail_open() {
         // Unknown -> Healthy transitions do not disturb Flow 0 or flush LAN cache unnecessarily.
         let invalidations_before = dataplane.lan_cache_invalidations();
         service.update_link_health(health_info(wan1_id, WanLinkHealthState::Healthy)).await;
+        service
+            .update_family_health(IpFamily::Ipv6, health_info(wan1_id, WanLinkHealthState::Healthy))
+            .await;
         service.update_link_health(health_info(wan2_id, WanLinkHealthState::Healthy)).await;
+        service
+            .update_family_health(IpFamily::Ipv6, health_info(wan2_id, WanLinkHealthState::Healthy))
+            .await;
         assert_eq!(dataplane.lan_cache_invalidations(), invalidations_before);
 
         // Primary flips Unhealthy: 0s dual-stack hot failover to WAN2 (eBPF v4/v6 + kernel v4/v6).
         service.update_link_health(health_info(wan1_id, WanLinkHealthState::Unhealthy)).await;
+        // Losing IPv4 reachability alone must leave IPv6 on the primary.
+        assert_eq!(dataplane.slots_v4(0).unwrap()[0].ifindex, 11);
+        assert_eq!(dataplane.slots_v6(0).unwrap()[0].ifindex, 10);
+        service
+            .update_family_health(
+                IpFamily::Ipv6,
+                health_info(wan1_id, WanLinkHealthState::Unhealthy),
+            )
+            .await;
         service.reconcile_kernel_default_ipv4().await;
         service.reconcile_kernel_default_ipv6().await;
         assert_eq!(dataplane.slots_v4(0).unwrap()[0].ifindex, 11);
@@ -2074,6 +2195,12 @@ fn default_router_dual_stack_failover_recovery_and_fail_open() {
 
         // Both WAN1 and WAN2 Unhealthy: fail-open stays on original primary WAN1, never Docker.
         service.update_link_health(health_info(wan2_id, WanLinkHealthState::Unhealthy)).await;
+        service
+            .update_family_health(
+                IpFamily::Ipv6,
+                health_info(wan2_id, WanLinkHealthState::Unhealthy),
+            )
+            .await;
         service.reconcile_kernel_default_ipv4().await;
         service.reconcile_kernel_default_ipv6().await;
         assert_eq!(dataplane.slots_v4(0).unwrap()[0].ifindex, 10);
@@ -2083,6 +2210,9 @@ fn default_router_dual_stack_failover_recovery_and_fail_open() {
 
         // WAN2 recovers while WAN1 remains Unhealthy: switches back to WAN2.
         service.update_link_health(health_info(wan2_id, WanLinkHealthState::Healthy)).await;
+        service
+            .update_family_health(IpFamily::Ipv6, health_info(wan2_id, WanLinkHealthState::Healthy))
+            .await;
         service.reconcile_kernel_default_ipv4().await;
         service.reconcile_kernel_default_ipv6().await;
         assert_eq!(dataplane.slots_v4(0).unwrap()[0].ifindex, 11);
@@ -2092,6 +2222,9 @@ fn default_router_dual_stack_failover_recovery_and_fail_open() {
 
         // Primary recovers Healthy: smoothly switches back to WAN1.
         service.update_link_health(health_info(wan1_id, WanLinkHealthState::Healthy)).await;
+        service
+            .update_family_health(IpFamily::Ipv6, health_info(wan1_id, WanLinkHealthState::Healthy))
+            .await;
         service.reconcile_kernel_default_ipv4().await;
         service.reconcile_kernel_default_ipv6().await;
         assert_eq!(dataplane.slots_v4(0).unwrap()[0].ifindex, 10);
@@ -2571,4 +2704,232 @@ fn sync_flow_wan_targets_skips_cache_invalidation_on_weight_swing_and_invalidate
         service.clear_flow_wan_targets(5).await;
         assert_eq!(dataplane.lan_cache_invalidations(), inv_before_clear + 1);
     });
+}
+
+#[tokio::test]
+async fn applied_routes_wait_for_kernel_and_retry_families_independently() {
+    let hub = landscape_common::event::hub::EventHub::new();
+    let dp = Arc::new(RecordingRouteDataplane::default());
+    let service = IpRouteService::with_events(dp.clone(), hub.route_sender());
+    let handle = hub.spawn();
+    let mut reader = handle.subscribe_applied_routes();
+    let link = named_uuid("wan1");
+    service
+        .insert_ipv4_link_route(link, ipv4_wan_route("wan1", Ipv4Addr::new(192, 0, 2, 10)))
+        .await;
+    service.insert_ipv6_link_route(link, ipv6_wan_default_route("wan1")).await;
+    assert!(!reader.has_changed().unwrap());
+
+    dp.set_fail_next_policy();
+    service.reconcile_kernel_routes().await;
+    {
+        let routes = reader.borrow_and_update();
+        assert!(routes.ipv4.is_empty());
+        assert!(routes.ipv6[&0].available);
+    }
+    service.reconcile_kernel_routes().await;
+    assert!(reader.borrow_and_update().ipv4[&0].available);
+    service.remove_ipv4_link_route(link).await;
+    dp.set_fail_next();
+    service.reconcile_kernel_routes().await;
+    assert!(!reader.has_changed().unwrap());
+    service.reconcile_kernel_routes().await;
+    assert!(!reader.borrow_and_update().ipv4[&0].available);
+    service.reconcile_kernel_routes().await;
+    assert!(!reader.has_changed().unwrap());
+    assert_eq!(handle.subscribe_applied_routes().borrow().ipv4[&0].generation, 2);
+}
+
+#[tokio::test]
+async fn applied_default_tracks_effective_health_and_intent_changes() {
+    let (service, hub) = test_ip_route_with_events();
+    let mut reader = hub.subscribe_applied_routes();
+    let primary = named_uuid("wan1");
+    let mut backup = ipv4_wan_route("wan2", Ipv4Addr::new(192, 0, 2, 2));
+    backup.info.default_route = false;
+    service.insert_ipv4_link_route(named_uuid("wan2"), backup).await;
+    service.reconcile_kernel_routes().await;
+    assert!(!reader.has_changed().unwrap());
+    service.set_link_default_intent(primary, true, false).await;
+    service.reconcile_kernel_routes().await;
+    assert!(reader.borrow_and_update().ipv4[&0].available);
+    service
+        .insert_ipv4_link_route(primary, ipv4_wan_route("wan1", Ipv4Addr::new(192, 0, 2, 3)))
+        .await;
+    service.reconcile_kernel_routes().await;
+    assert_eq!(reader.borrow_and_update().ipv4[&0].generation, 2);
+    service.update_link_health(health_info(primary, WanLinkHealthState::Healthy)).await;
+    service.reconcile_kernel_routes().await;
+    assert!(!reader.has_changed().unwrap());
+    for (generation, state) in
+        [(3, WanLinkHealthState::Unhealthy), (4, WanLinkHealthState::Healthy)]
+    {
+        service.update_link_health(health_info(primary, state)).await;
+        assert!(!reader.has_changed().unwrap());
+        service.reconcile_kernel_routes().await;
+        assert_eq!(reader.borrow_and_update().ipv4[&0].generation, generation);
+    }
+    service.remove_ipv4_link_route(primary).await;
+    service.reconcile_kernel_routes().await;
+    assert!(reader.borrow_and_update().ipv4[&0].available);
+    service.clear_link_default_intent(primary).await;
+    service.reconcile_kernel_routes().await;
+    assert!(!reader.borrow_and_update().ipv4[&0].available);
+}
+
+#[tokio::test]
+async fn applied_flows_track_same_address_redial_and_selector_removal() {
+    let (service, hub) = test_ip_route_with_events();
+    let mut reader = hub.subscribe_applied_routes();
+    let owner = link_owner("wan1");
+    let route = ipv4_wan_route("wan1", Ipv4Addr::new(192, 0, 2, 3));
+    let mut backup = ipv4_wan_route("wan2", Ipv4Addr::new(192, 0, 2, 4));
+    backup.info.default_route = false;
+    service.insert_ipv4_wan_route(&owner, route.clone()).await;
+    service.insert_ipv4_wan_route(&link_owner("wan2"), backup).await;
+    let flows = [
+        flow_config(7, true, vec![iface_target("wan1", 1)]),
+        flow_config(8, true, vec![iface_target("wan2", 1)]),
+    ];
+    service.sync_flow_wan_targets(&flows).await;
+    service.reconcile_kernel_routes().await;
+    assert_eq!(reader.borrow_and_update().ipv4[&7].generation, 1);
+    let started = service.route_revisions();
+    let old_batch = collect_target_batch(
+        &flows,
+        &service.clone_ipv4_wan_infos().await,
+        &HashMap::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    service.remove_ipv4_wan_route(&owner).await;
+    service.insert_ipv4_wan_route(&owner, route).await;
+    // The old selector write finishes after redial. Only the default route
+    // can be published until the next selector refresh has succeeded.
+    service.stage_flow_targets(&old_batch, Some(started));
+    service.reconcile_kernel_routes().await;
+    {
+        let routes = reader.borrow_and_update();
+        assert_eq!(routes.ipv4[&0].generation, 2);
+        assert_eq!(routes.ipv4[&7].generation, 1);
+    }
+    service.sync_flow_wan_targets(&flows).await;
+    service.reconcile_kernel_routes().await;
+    {
+        let routes = reader.borrow_and_update();
+        assert_eq!(routes.ipv4[&0].generation, 2);
+        assert_eq!(routes.ipv4[&7].generation, 2);
+        assert_eq!(routes.ipv4[&8].generation, 1);
+    }
+    service.sync_flow_wan_targets(&flows).await;
+    service.reconcile_kernel_routes().await;
+    assert!(!reader.has_changed().unwrap());
+    service.clear_flow_wan_targets(7).await;
+    service.reconcile_kernel_routes().await;
+    assert!(!reader.borrow_and_update().ipv4[&7].available);
+}
+
+#[tokio::test]
+async fn applied_routes_wait_for_selector_recovery_and_track_kernel_ecmp_changes() {
+    let hub = landscape_common::event::hub::EventHub::new();
+    let dp = Arc::new(RecordingRouteDataplane::default());
+    let service = IpRouteService::with_events(dp.clone(), hub.route_sender());
+    let handle = hub.spawn();
+    let mut reader = handle.subscribe_applied_routes();
+    dp.fail_next_selector.store(true, std::sync::atomic::Ordering::SeqCst);
+    service
+        .insert_ipv4_link_route(
+            named_uuid("wan1"),
+            ipv4_wan_route("wan1", Ipv4Addr::new(192, 0, 2, 10)),
+        )
+        .await;
+    service.reconcile_kernel_routes().await;
+    assert!(!reader.has_changed().unwrap());
+    service.refresh_default_router().await;
+    service.reconcile_kernel_routes().await;
+    assert_eq!(reader.borrow_and_update().ipv4[&0].generation, 1);
+
+    // Flow 0 still selects wan1, but the kernel now uses both nexthops.
+    service
+        .insert_ipv4_link_route(
+            named_uuid("wan2"),
+            ipv4_wan_route("wan2", Ipv4Addr::new(192, 0, 2, 11)),
+        )
+        .await;
+    service.reconcile_kernel_routes().await;
+    assert_eq!(reader.borrow_and_update().ipv4[&0].generation, 2);
+    assert_eq!(dp.calls().last().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn kernel_worker_publishes_flow_only_changes_without_a_wan_event() {
+    let (service, hub) = test_ip_route_with_events();
+    let mut reader = hub.subscribe_applied_routes();
+    service.spawn_kernel_default_sync_loop();
+    service
+        .insert_ipv4_link_route(
+            named_uuid("wan1"),
+            ipv4_wan_route("wan1", Ipv4Addr::new(192, 0, 2, 12)),
+        )
+        .await;
+    let wait = std::time::Duration::from_secs(2);
+    tokio::time::timeout(wait, reader.changed()).await.unwrap().unwrap();
+    assert!(reader.borrow_and_update().ipv4[&0].available);
+    service.sync_flow_wan_targets(&[flow_config(7, true, vec![iface_target("wan1", 1)])]).await;
+    tokio::time::timeout(wait, reader.changed()).await.unwrap().unwrap();
+    assert!(reader.borrow_and_update().ipv4[&7].available);
+}
+
+#[tokio::test]
+async fn renewals_cannot_restore_an_obsolete_default_intent() {
+    let dp = std::sync::Arc::new(RecordingRouteDataplane::default());
+    let service = IpRouteService::new(dp.clone());
+    let id = named_uuid("wan1");
+    let v4 = ipv4_wan_route("wan1", Ipv4Addr::new(198, 51, 100, 1));
+    let v6 = ipv6_wan_route("wan1", "2001:db8::1".parse().unwrap());
+    service.set_link_default_intent(id, true, false).await;
+    service.insert_ipv4_link_route(id, v4.clone()).await;
+    service.insert_ipv6_link_route(id, v6.clone()).await;
+    assert!(dp.slots_v4(0).is_some());
+    assert!(dp.slots_v6(0).is_none());
+    service.set_link_default_intent(id, false, true).await;
+    assert!(dp.slots_v4(0).is_none());
+    assert!(dp.slots_v6(0).is_some());
+    service.insert_ipv4_link_route(id, v4).await;
+    service.insert_ipv6_link_route(id, v6).await;
+    assert!(dp.slots_v4(0).is_none());
+    assert!(dp.slots_v6(0).is_some());
+}
+
+#[tokio::test]
+async fn removing_nondefault_netns_v6_keeps_unrelated_default_and_wakes_worker() {
+    let service = IpRouteService::new(Arc::new(RecordingRouteDataplane::default()));
+    let link = named_uuid("wan1");
+    let owner = RouteOwner::Netns("ns0".into());
+    let mut netns = ipv6_wan_default_route("ns0").info;
+    netns.default_route = false;
+    netns.is_docker = true;
+    service.insert_ipv6_link_route(link, ipv6_wan_default_route("wan1")).await;
+    service.insert_ipv6_wan_route(&owner, WanRouteTarget::netns(netns)).await;
+    service.reconcile_kernel_routes().await;
+    let before = service.kernel_default_ipv6_cache.read().await.clone().unwrap();
+    assert_eq!(before.len(), 1);
+    service.kernel_default_notify.notified().await;
+    service.remove_ipv6_wan_route(&owner).await;
+    assert_eq!(*service.kernel_default_ipv6_cache.read().await, Some(before));
+    tokio::time::timeout(Duration::from_secs(1), service.kernel_default_notify.notified())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn changing_one_default_intent_preserves_other_family_revision() {
+    let service = IpRouteService::new(Arc::new(RecordingRouteDataplane::default()));
+    let id = named_uuid("wan1");
+    service.set_link_default_intent(id, true, true).await;
+    let both = service.route_revisions();
+    service.set_link_default_intent(id, false, true).await;
+    let only_v6 = service.route_revisions();
+    assert_eq!(both.1, only_v6.1);
+    assert!(both.0 < only_v6.0);
 }

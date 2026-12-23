@@ -1,14 +1,19 @@
 export default {
   "wan_link.not_found": "找不到 WAN 链路 (ID: {0})",
   "wan_link.runtime_status_not_found": "找不到 WAN 链路的运行时状态 (ID: {0})",
+  "wan_link.in_use":
+    "WAN 链路“{link}”仍在使用，请先解除或修改以下引用：{references}。",
   "wan_link.unknown_reference": "引用的 WAN 链路 '{link_id}' 不存在",
   "wan_link.empty_attach_iface": "挂载网卡名称不能为空",
+  "wan_link.invalid_attach_iface": "WAN 接口名称 '{iface_name}' 无效或已被保留",
+  "wan_link.gateway_equals_address": "WAN 静态 IPv4 地址 {ip} 不能与网关相同",
+  "wan_link.lan_address_conflict": "WAN 静态 IPv4 地址 {ip} 已分配给 LAN",
   "wan_link.attach_iface_missing": "找不到挂载网卡 '{iface_name}'",
   "wan_link.invalid_chain_id":
     "link_chain_id ({chain_id}) 必须为 0（未分配）或介于 {min}～{max} 之间",
   "wan_link.empty_ppp_iface": "PPPoE 接口名称不能为空",
   "wan_link.invalid_ppp_iface":
-    "PPPoE 接口名称 '{iface_name}' 无效（仅允许 1～{max_len} 位 ASCII 字母、数字、'-' 或 '_'，且不能有首尾空格）",
+    "PPPoE 接口名称 '{iface_name}' 无效或已被保留（仅允许 1～{max_len} 位 ASCII 字母、数字、'-' 或 '_'，且不能有首尾空格）",
   "wan_link.ppp_same_as_attach":
     "PPPoE 接口名称 '{iface_name}' 不能与挂载物理网卡相同",
   "wan_link.empty_ppp_field": "PPPoE 字段 '{field}' 不能为空",
@@ -20,8 +25,6 @@ export default {
     "expected_pd_len ({len}) 必须介于 56～64 之间",
   "wan_link.invalid_mss_clamp_size":
     "clamp_size ({clamp_size}) 必须介于 536～1500 之间",
-  "wan_link.health_check.ipv6_unsupported":
-    "健康检查 ICMP 目标仅支持 IPv4 地址",
   "wan_link.health_check.nothing_to_probe":
     "启用健康检查时必须配置探测目标或开启网关探测",
   "wan_link.health_check.too_many_targets":
@@ -50,6 +53,8 @@ export default {
   "wan_link.vlan.invalid_pcp": "VLAN {field} ({pcp}) 必须介于 0～7 之间",
   "wan_link.vlan.invalid_tpid":
     "QinQ outer_tpid ({tpid}) 必须为 0x88a8 (802.1ad) 或 0x8100 (802.1Q)",
+  "wan_link.vlan.nested":
+    "VLAN 网卡“{iface_name}”已处理标签，WAN 链路不能再配置 VLAN 封装。",
   "wan_link.vlan.unsupported_for_pppd":
     "WAN 链路在 PPPD 模式下不支持原生 VLAN；请将 PPPD 挂载到内核 VLAN 接口",
   "wan_link.delete_enabled_pppd": "请先停用 PPPD 链路 (ID: {0}) 后再删除",

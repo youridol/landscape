@@ -1849,6 +1849,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fdeflate"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
+dependencies = [
+ "simd-adler32",
+]
+
+[[package]]
 name = "ff"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3023,7 +3032,7 @@ checksum = "a4933f3f57a8e9d9da04db23fb153356ecaf00cbd14aee46279c33dc80925c37"
 
 [[package]]
 name = "landscape"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3073,12 +3082,13 @@ dependencies = [
  "rustls-pki-types",
  "sea-orm",
  "serde",
+ "serde_ignored",
  "serde_json",
+ "serde_path_to_error",
  "sha1 0.11.0",
  "sha2 0.11.0",
  "socket2 0.6.5",
  "sysctl",
- "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3100,7 +3110,7 @@ dependencies = [
 
 [[package]]
 name = "landscape-behavior"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
  "blake3",
  "regex",
@@ -3111,11 +3121,12 @@ dependencies = [
 
 [[package]]
 name = "landscape-common"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
  "anyhow",
  "arc-swap",
  "async-trait",
+ "base64 0.23.1",
  "bytes",
  "clap 4.6.7",
  "dashmap 6.2.1",
@@ -3132,6 +3143,7 @@ dependencies = [
  "libc",
  "md-5 0.11.0",
  "once_cell",
+ "png",
  "regex",
  "serde",
  "serde_json",
@@ -3152,7 +3164,7 @@ dependencies = [
 
 [[package]]
 name = "landscape-container"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
  "chrono",
  "flate2",
@@ -3179,7 +3191,7 @@ dependencies = [
 
 [[package]]
 name = "landscape-core"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
  "ahash 0.8.12",
  "aho-corasick",
@@ -3190,6 +3202,8 @@ dependencies = [
  "idna",
  "landscape-common",
  "libc",
+ "md-5 0.11.0",
+ "nix 0.31.3",
  "pem 4.0.0",
  "rcgen",
  "regex",
@@ -3197,7 +3211,9 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "socket2 0.6.5",
  "sqlx",
+ "sysinfo",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -3209,7 +3225,7 @@ dependencies = [
 
 [[package]]
 name = "landscape-database"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
  "async-trait",
  "landscape-common",
@@ -3226,7 +3242,7 @@ dependencies = [
 
 [[package]]
 name = "landscape-dns"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3234,6 +3250,7 @@ dependencies = [
  "bytes",
  "clap 4.6.7",
  "dashmap 6.2.1",
+ "event-listener",
  "futures-util",
  "h2",
  "hdrhistogram",
@@ -3270,11 +3287,11 @@ dependencies = [
 
 [[package]]
 name = "landscape-dpi"
-version = "0.28.3"
+version = "0.29.1"
 
 [[package]]
 name = "landscape-ebpf"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3309,7 +3326,7 @@ dependencies = [
 
 [[package]]
 name = "landscape-gateway"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3332,7 +3349,7 @@ dependencies = [
 
 [[package]]
 name = "landscape-macro"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3344,7 +3361,7 @@ dependencies = [
 
 [[package]]
 name = "landscape-metric"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3363,7 +3380,7 @@ dependencies = [
 
 [[package]]
 name = "landscape-protobuf"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
  "landscape-common",
  "pb-rs",
@@ -3379,7 +3396,7 @@ dependencies = [
 
 [[package]]
 name = "landscape-webserver"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3476,9 +3493,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.190"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libcgroups"
@@ -3706,7 +3723,7 @@ dependencies = [
 
 [[package]]
 name = "migration"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
  "sea-orm-migration",
  "serde_json",
@@ -4799,6 +4816,19 @@ dependencies = [
  "pnet_base",
  "pnet_packet",
  "pnet_sys",
+]
+
+[[package]]
+name = "png"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
+dependencies = [
+ "bitflags 2.13.1",
+ "crc32fast",
+ "fdeflate",
+ "flate2",
+ "miniz_oxide",
 ]
 
 [[package]]
@@ -5946,6 +5976,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_json"
 version = "1.0.151"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6591,9 +6631,9 @@ dependencies = [
 
 [[package]]
 name = "sysinfo"
-version = "0.39.6"
+version = "0.40.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2071df9448915b71c4fe6d25deaf1c22f12bd234f01540b77312bb8e41361e6"
+checksum = "0ebe31c61260d7bc4bfc204a2d096c428a4c9ef59ca48bfa693d17fec4f129ad"
 dependencies = [
  "libc",
  "memchr",

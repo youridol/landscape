@@ -121,7 +121,8 @@ async fn udp_bind_failure_recovers_without_a_config_change() {
             .await;
     Arc::get_mut(&mut coordinator).unwrap().server.udp_listener_addr = addr;
     let (_events, receiver) = tokio::sync::mpsc::channel(1);
-    coordinator.spawn_event_loop(receiver);
+    let (_wan, wan_routes) = tokio::sync::watch::channel(Default::default());
+    coordinator.spawn_event_loop(receiver, wan_routes);
     coordinator.refresh_all(FlowRuntimeRefreshKind::Full).await.unwrap();
     assert_eq!(coordinator.server.failed_flow_ids().await, vec![1]);
     drop(held_port);
@@ -133,4 +134,48 @@ async fn udp_bind_failure_recovers_without_a_config_change() {
     .await
     .unwrap();
     coordinator.server.stop_service().await;
+}
+
+#[tokio::test]
+async fn applied_routes_replace_installed_resolvers_even_when_changes_coalesce() {
+    use landscape_common::domain::dns::config::DnsUpstreamConfig;
+    use landscape_common::event::hub::{AppliedRoute, AppliedRoutes};
+    use tokio::time::{Duration, timeout};
+
+    let coordinator = test_coordinator(Arc::new(FakeSource { flow_rules: HashMap::new() })).await;
+    let upstream = DnsUpstreamConfig::default();
+    let rule = serde_json::from_value(serde_json::json!({
+        "name": "WAN change", "index": 1, "enable": true, "upstream_id": upstream.id
+    }))
+    .unwrap();
+    let (_, engine, _) =
+        coordinator.builder.build_flow(0, vec![rule], vec![], vec![], vec![upstream]).await;
+    let resolver = engine.iter().next().unwrap().1.shared_resolver();
+    let first = resolver.current();
+
+    let (_events, receiver) = tokio::sync::mpsc::channel(1);
+    let (wan, wan_routes) = tokio::sync::watch::channel(AppliedRoutes::default());
+    let active = AppliedRoute { generation: 1, available: true };
+    // Two updates before the observer runs. IPv4 must remain visible.
+    wan.send_modify(|routes| {
+        routes.ipv4.insert(0, active);
+    });
+    wan.send_modify(|routes| {
+        routes.ipv6.insert(0, active);
+    });
+    coordinator.spawn_event_loop(receiver, wan_routes);
+    timeout(Duration::from_secs(3), async {
+        while Arc::ptr_eq(&first, &resolver.current()) {
+            tokio::task::yield_now().await;
+        }
+        let second = resolver.current();
+        wan.send_modify(|routes| {
+            routes.ipv4.get_mut(&0).unwrap().generation += 1;
+        });
+        while Arc::ptr_eq(&second, &resolver.current()) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }

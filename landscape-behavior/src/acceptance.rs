@@ -119,10 +119,10 @@ pub fn run_acceptance_checks() -> Vec<AcceptanceCheck> {
                 let at = |d: Weekday, h: u16, m: u16| {
                     d.index() * MINUTES_PER_DAY + h as u32 * 60 + m as u32
                 };
-                assert!(schedule_matches(&[win.clone()], at(Weekday::Mon, 8, 0)));
-                assert!(!schedule_matches(&[win.clone()], at(Weekday::Mon, 18, 0)));
+                assert!(schedule_matches(std::slice::from_ref(&win), at(Weekday::Mon, 8, 0)));
+                assert!(!schedule_matches(std::slice::from_ref(&win), at(Weekday::Mon, 18, 0)));
                 assert_eq!(
-                    next_schedule_boundary(&[win.clone()], at(Weekday::Mon, 7, 59)),
+                    next_schedule_boundary(std::slice::from_ref(&win), at(Weekday::Mon, 7, 59)),
                     Some(1)
                 );
                 assert_eq!(
@@ -275,7 +275,7 @@ pub fn run_acceptance_checks() -> Vec<AcceptanceCheck> {
                 };
                 let provisional = feature(LearnedFeatureStatus::Provisional, 0.0);
                 assert!(
-                    !plan_ttl_cleanup(&[provisional.clone()], PROVISIONAL_TTL_MS - 1.0)
+                    !plan_ttl_cleanup(std::slice::from_ref(&provisional), PROVISIONAL_TTL_MS - 1.0)
                         .contains(&"fp".to_string())
                 );
                 assert_eq!(
@@ -284,7 +284,7 @@ pub fn run_acceptance_checks() -> Vec<AcceptanceCheck> {
                 );
                 let confirmed = feature(LearnedFeatureStatus::Confirmed, 0.0);
                 assert!(
-                    !plan_ttl_cleanup(&[confirmed.clone()], CONFIRMED_TTL_MS - 1.0)
+                    !plan_ttl_cleanup(std::slice::from_ref(&confirmed), CONFIRMED_TTL_MS - 1.0)
                         .contains(&"fp".to_string())
                 );
                 assert_eq!(
@@ -295,9 +295,12 @@ pub fn run_acceptance_checks() -> Vec<AcceptanceCheck> {
                 let chunks = default_batch_chunks(&items);
                 assert_eq!(chunks.iter().map(|c| c.len()).collect::<Vec<_>>(), vec![200, 200, 50]);
                 assert!(chunks.iter().all(|c| c.len() <= MAX_BATCH_SIZE));
-                assert!(
-                    DEFAULT_BATCH_SIZE >= MIN_BATCH_SIZE && DEFAULT_BATCH_SIZE <= MAX_BATCH_SIZE
-                );
+                const {
+                    assert!(
+                        DEFAULT_BATCH_SIZE >= MIN_BATCH_SIZE
+                            && DEFAULT_BATCH_SIZE <= MAX_BATCH_SIZE
+                    );
+                }
                 "TTL 7d/90d 边界命中; chunks [200,200,50]".into()
             },
         ),
@@ -585,7 +588,9 @@ pub fn run_acceptance_checks() -> Vec<AcceptanceCheck> {
                 let mut resumed = RetentionJob::new();
                 resumed.resume_from(job.last_bucket_hour);
                 assert_eq!(resumed.step(&buckets, 30), vec![30]);
-                assert!(RETENTION_MAX_BATCH > 0);
+                const {
+                    assert!(RETENTION_MAX_BATCH > 0);
+                }
                 assert_eq!(
                     job.chunks(&[1, 2, 3]).iter().map(|c| c.len()).collect::<Vec<_>>(),
                     vec![3]
@@ -952,7 +957,7 @@ pub fn run_acceptance_checks() -> Vec<AcceptanceCheck> {
                 kind: SharedKind::NatMultiUser,
                 confidence: "c".into(),
             };
-            assert_eq!(apply_shared_flag(false, Some(&finding)), true);
+            assert!(apply_shared_flag(false, Some(&finding)));
             "shared_flag 写入（非阻断路径）".into()
         }),
         check(
@@ -1015,7 +1020,9 @@ pub fn run_acceptance_checks() -> Vec<AcceptanceCheck> {
         check("23-3", "明确旁路模式，不承诺 eBPF 线速", || {
             use crate::file_dlp::{DLP_EBPF_LINE_SPEED_CLAIMED, DLP_MODE};
             assert_eq!(DLP_MODE, "userspace_bypass_or_proxy");
-            assert!(!DLP_EBPF_LINE_SPEED_CLAIMED);
+            const {
+                assert!(!DLP_EBPF_LINE_SPEED_CLAIMED);
+            }
             "DLP_MODE=userspace_bypass_or_proxy; 不宣称线速".into()
         }),
         check("24-1", "协议级审计覆盖 FTP/HTTP/DNS/Telnet/SNMP/邮件等 9 类", || {

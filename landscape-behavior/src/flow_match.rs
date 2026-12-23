@@ -60,10 +60,10 @@ fn ip_in_text_list(ip: &str, text: &str) -> bool {
 
 /// 规则是否作用于这条 flow（所有维度 AND；空条件=任意）。
 pub fn rule_matches_flow(rule: &RuleMatchShape<'_>, flow: &FlowDescriptor, now_ms: f64) -> bool {
-    if let Some(valid_until) = rule.valid_until {
-        if now_ms > valid_until {
-            return false;
-        }
+    if let Some(valid_until) = rule.valid_until
+        && now_ms > valid_until
+    {
+        return false;
     }
     if !rule.schedule.is_empty() {
         let Some(minute) = flow.minute_of_week else { return false };

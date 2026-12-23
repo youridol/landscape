@@ -3,7 +3,7 @@ import type {
   LanTopology,
 } from "@landscape-router/types/api/schemas";
 import { lanIface } from "./lan";
-import type { NetDev } from "@/lib/network/dev";
+import { isContainerBridge, type NetDev } from "@/lib/network/dev";
 import type { WanLink } from "@/lib/network/wan/wan_link";
 
 export interface PhysicalPppDependent {
@@ -16,14 +16,14 @@ export interface PhysicalVlanDependent {
   dev: NetDev;
   vlanId?: number;
   parentBridge?: NetDev;
-  ethernetLink?: WanLink;
+  ethernetLinks: WanLink[];
   pppDependents: PhysicalPppDependent[];
 }
 
 export interface PhysicalNicEntry {
   dev: NetDev;
   parentBridge?: NetDev;
-  ethernetLink?: WanLink;
+  ethernetLinks: WanLink[];
   vlanDependents: PhysicalVlanDependent[];
   pppDependents: PhysicalPppDependent[];
 }
@@ -33,13 +33,35 @@ export interface VirtualBridgeEntry {
   members: NetDev[];
 }
 
+// A managed interface may still have been attached by another program.
+export function externalBridgePorts(
+  bridge: VirtualBridgeEntry,
+  configured?: string[],
+) {
+  const names = configured && new Set(configured);
+  return bridge.members.filter(
+    (d) =>
+      d.present &&
+      d.controller_id === bridge.dev.index &&
+      (names ? !names.has(d.name) : d.controller_name !== bridge.dev.name),
+  );
+}
+
+interface LanInventoryPort {
+  name: string;
+  dev?: NetDev;
+  configured: boolean;
+  tagged?: boolean;
+  external?: boolean;
+}
+
 export interface LanInventoryEntry {
   key: string;
   name: string;
   iface: string;
   lan?: LanNetworkConfig;
   bridge?: VirtualBridgeEntry;
-  memberNames: string[];
+  ports: LanInventoryPort[];
   missing: boolean;
 }
 
@@ -54,11 +76,43 @@ export function buildLanInventory(
     devices &&
     new Set(devices.filter((d) => d.present && !d.virtual).map((d) => d.name));
   const unbound = new Map(bridges.map((bridge) => [bridge.dev.name, bridge]));
-  const members = new Map<string, string[]>();
-  for (const { lan_network_id, iface_name } of topology.members) {
-    const names = members.get(lan_network_id) ?? [];
-    names.push(iface_name);
-    members.set(lan_network_id, names);
+  const byName = new Map(devices?.map((dev) => [dev.name, dev]));
+  const members = new Map<string, LanTopology["members"]>();
+  for (const member of topology.members) {
+    const group = members.get(member.lan_network_id) ?? [];
+    group.push(member);
+    members.set(member.lan_network_id, group);
+  }
+
+  function portsFor(lan?: LanNetworkConfig, bridge?: VirtualBridgeEntry) {
+    // Keep saved members even when the adapter or the bridge is missing.
+    const ports = new Map<string, LanInventoryPort>();
+    const configured = lan?.id ? members.get(lan.id) : undefined;
+    for (const member of configured ?? []) {
+      const name = member.iface_name;
+      ports.set(name, {
+        name,
+        dev: byName.get(name),
+        configured: true,
+        tagged: lan?.mode.t === "vlan_filtering" ? !!member.tagged : undefined,
+      });
+    }
+    if (bridge) {
+      const configuredNames =
+        lan?.mode.t === "interface" && lan.mode.create_bridge
+          ? [...ports.keys()]
+          : undefined;
+      const external = new Set(externalBridgePorts(bridge, configuredNames));
+      for (const dev of bridge.members) {
+        ports.set(dev.name, {
+          name: dev.name,
+          dev,
+          configured: ports.has(dev.name),
+          external: external.has(dev),
+        });
+      }
+    }
+    return sortByName([...ports.values()]);
   }
   const rows: LanInventoryEntry[] = topology.networks.map((lan) => {
     const iface = lanIface(lan);
@@ -75,7 +129,7 @@ export function buildLanInventory(
         : lan.mode.t === "interface" &&
           !lan.mode.create_bridge &&
           present?.has(iface) === false,
-      memberNames: lan.id ? (members.get(lan.id) ?? []) : [],
+      ports: portsFor(lan, bridge),
     };
   });
   for (const [iface, bridge] of unbound) {
@@ -84,7 +138,7 @@ export function buildLanInventory(
       name: iface,
       iface,
       bridge,
-      memberNames: [],
+      ports: portsFor(undefined, bridge),
       missing: !bridge.dev.present,
     });
   }
@@ -106,7 +160,7 @@ export function isBridge(dev: NetDev): boolean {
   );
 }
 
-function isVlan(dev: NetDev): boolean {
+export function isVlan(dev: NetDev): boolean {
   return dev.dev_kind === "vlan" || dev.create_dev_type?.t === "vlan";
 }
 
@@ -121,12 +175,18 @@ function isPhysicalNic(dev: NetDev): boolean {
   );
 }
 
-// Existing bridges are bound directly to a LAN without creating an iface record.
+// Direct LAN binding and explicit interface management are independent.
 export function isAdoptableIface(dev: NetDev): boolean {
-  if (dev.managed || dev.virtual || !dev.present || isBridge(dev)) {
+  if (
+    dev.managed ||
+    dev.virtual ||
+    !dev.present ||
+    isPpp(dev) ||
+    isContainerBridge(dev.name)
+  ) {
     return false;
   }
-  return isVlan(dev) || isPhysicalNic(dev);
+  return isBridge(dev) || isVlan(dev) || isPhysicalNic(dev);
 }
 
 function sortByName<T extends { name: string }>(list: T[]): T[] {
@@ -165,8 +225,14 @@ export function buildPhysicalInventory(
     nonLoopback.filter((d) => !isBridge(d) && isVlan(d)),
   );
 
+  // Container and VM ports are already visible under their bridge. Keep
+  // unattached virtual ports discoverable in the other devices section.
+  const guestPort = (d: NetDev) =>
+    !d.managed && (d.dev_kind === "veth" || d.dev_kind === "tun");
   const physicalDevs = sortByName(
-    nonLoopback.filter((d) => !isBridge(d) && !isVlan(d) && !isPpp(d)),
+    nonLoopback.filter(
+      (d) => !isBridge(d) && !isVlan(d) && !isPpp(d) && !guestPort(d),
+    ),
   );
   const physicalNameSet = new Set(physicalDevs.map((d) => d.name));
 
@@ -196,7 +262,7 @@ export function buildPhysicalInventory(
       .filter(
         (link) =>
           link.attach_iface_name === attachIfaceName &&
-          link.kind.t === "pppd" &&
+          link.session.kind.t === "pppd" &&
           link.ppp_iface_name,
       )
       .map((link) => {
@@ -223,8 +289,9 @@ export function buildPhysicalInventory(
   const physicalNics: PhysicalNicEntry[] = physicalDevs.map((dev) => {
     const parentBridge = resolveParentBridge(dev);
 
-    const ethernetLink = wanLinks.find(
-      (link) => link.attach_iface_name === dev.name && link.kind.t !== "pppd",
+    const ethernetLinks = wanLinks.filter(
+      (link) =>
+        link.attach_iface_name === dev.name && link.session.kind.t !== "pppd",
     );
     const pppDependents = collectPppDependents(dev.name);
 
@@ -234,9 +301,10 @@ export function buildPhysicalInventory(
       dev: vlanDev,
       vlanId: vlanDev.vlan_id,
       parentBridge: resolveParentBridge(vlanDev),
-      ethernetLink: wanLinks.find(
+      ethernetLinks: wanLinks.filter(
         (link) =>
-          link.attach_iface_name === vlanDev.name && link.kind.t !== "pppd",
+          link.attach_iface_name === vlanDev.name &&
+          link.session.kind.t !== "pppd",
       ),
       pppDependents: collectPppDependents(vlanDev.name),
     }));
@@ -244,7 +312,7 @@ export function buildPhysicalInventory(
     return {
       dev,
       parentBridge,
-      ethernetLink,
+      ethernetLinks,
       vlanDependents,
       pppDependents,
     };
@@ -284,11 +352,15 @@ export function buildPhysicalInventory(
     }
   }
 
+  const bridgeIndices = new Set(bridgeDevs.map((d) => d.index));
+  const isBridgeController = (d: NetDev) =>
+    d.controller_id !== undefined && bridgeIndices.has(d.controller_id);
   const otherDevices = sortByName(
     nonLoopback.filter(
       (d) =>
         !isBridge(d) &&
-        ((isPpp(d) && !coveredPppNames.has(d.name)) ||
+        ((guestPort(d) && !isBridgeController(d)) ||
+          (isPpp(d) && !coveredPppNames.has(d.name)) ||
           (isVlan(d) && !coveredVlanNames.has(d.name))),
     ),
   );

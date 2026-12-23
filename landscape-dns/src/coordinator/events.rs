@@ -1,5 +1,6 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
+use landscape_common::event::hub::AppliedRoutesReader;
 use landscape_common::{
     concurrency::{spawn_task, task_label},
     domain::dns::error::DnsServiceError,
@@ -11,19 +12,41 @@ use super::DnsCoordinator;
 use crate::server::{FlowDependencySelector, FlowRuntimeRefreshKind};
 
 impl DnsCoordinator {
+    /// Seed new pools before building the initial rule set. A change during
+    /// the initial refresh remains visible to the event loop.
+    pub fn apply_routes(&self, routes: &mut AppliedRoutesReader) {
+        let snapshot = routes.borrow_and_update().clone();
+        let restarted = self.builder.apply_routes(snapshot);
+        if restarted > 0 {
+            tracing::info!(restarted, "restarted DNS upstreams after route synchronization");
+        }
+    }
+
     /// Consumes DNS change events until the channel closes. A failed refresh
     /// is logged and does not stop the observer.
-    pub fn spawn_event_loop(self: &Arc<Self>, mut receiver: mpsc::Receiver<DnsEvent>) {
+    pub fn spawn_event_loop(
+        self: &Arc<Self>,
+        mut receiver: mpsc::Receiver<DnsEvent>,
+        mut routes: AppliedRoutesReader,
+    ) {
         let coordinator = self.clone();
         spawn_task(task_label::task::DNS_SERVICE_OBSERVER, async move {
             let mut delay = Duration::from_secs(1);
             let mut retry_at = None;
+            let mut routes_open = true;
             loop {
                 tokio::select! {
                     event = receiver.recv() => {
                         let Some(event) = event else { break };
                         if let Err(error) = coordinator.handle_event(event).await {
                             tracing::error!(%error, "failed to apply DNS event");
+                        }
+                    }
+                    change = routes.changed(), if routes_open => {
+                        if change.is_ok() {
+                            coordinator.apply_routes(&mut routes);
+                        } else {
+                            routes_open = false;
                         }
                     }
                     _ = coordinator.server.wait_for_listener_failure(), if retry_at.is_none() => {
@@ -88,8 +111,8 @@ impl DnsCoordinator {
             }
             DnsEvent::UpstreamsChanged { upstream_ids } => {
                 let upstream_ids = upstream_ids.into_iter().collect::<HashSet<_>>();
-                // Drop pooled resolvers unconditionally so the dependent flows
-                // below rebuild them.
+                // Rebuild the affected keys. Existing rules keep receiving
+                // route changes until their replacement is installed.
                 self.builder.invalidate_upstreams(&upstream_ids);
                 self.refresh_dependent_flows(
                     FlowDependencySelector::Upstreams(upstream_ids),

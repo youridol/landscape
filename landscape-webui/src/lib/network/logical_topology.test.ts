@@ -80,13 +80,15 @@ describe("logical_topology", () => {
       id: "link-pppoe",
       name: "China Telecom",
       attach_iface_name: "eth0",
-      kind: {
-        t: "pppd",
-        ppp_iface_name: "ppp0",
-        peer_id: "user",
-        password: "pwd",
-        ac: null,
-        plugin: "rp_pppoe",
+      session: {
+        kind: {
+          t: "pppd",
+          ppp_iface_name: "ppp0",
+          peer_id: "user",
+          password: "pwd",
+          ac: null,
+          plugin: "rp_pppoe",
+        },
       },
       nat: {
         enable: true,
@@ -361,6 +363,110 @@ describe("logical_topology", () => {
     ).toBe(true);
   });
 
+  it("filters before grouping, keeping full counts and hiding a down LAN with its clients", () => {
+    const lanDevices = Array.from({ length: 9 }, (_, i) => ({
+      entry_id: String(i),
+      iface_name: i === 8 ? "guest" : "office",
+      online: i === 0,
+      last_active: 0,
+      arp_presence: [],
+      ipv6_addrs: [],
+    }));
+    const visibleClientIds = new Set(["1", "2", "3", "4", "5", "6", "8"]);
+    const input = {
+      topology: {
+        networks: ["office", "guest"].map((id) => ({
+          ...configuredLan(id).networks[0],
+          id,
+        })),
+        members: [],
+      },
+      devs: [
+        makeDev({ name: "office", index: 1 }),
+        makeDev({ name: "guest", index: 2, dev_status: { t: "down" } }),
+      ],
+      wanLinks: [],
+      wanStatuses: new Map(),
+      wanHealths: new Map(),
+      ifaceStats: [],
+      lanDevices,
+      visibleClientIds,
+      hideInactiveNetworks: true,
+      dhcpV4StatusOf: () => undefined,
+      lanIpv6StatusOf: () => undefined,
+    };
+    const graph = buildLogicalTopology(input);
+    expect(graph.nodes.filter((n) => n.column === 3)).toHaveLength(6);
+    expect(graph.nodes.some((n) => n.id === "lan:guest")).toBe(false);
+    expect(graph.edges.some((e) => e.target.includes("guest"))).toBe(false);
+    expect(graph.nodes.find((n) => n.id === "router-core")?.data).toMatchObject(
+      { lanCount: 2, totalClientCount: 9, onlineClientCount: 1 },
+    );
+    expect(graph.nodes.find((n) => n.id === "lan:office")?.data).toMatchObject({
+      totalClientCount: 8,
+      onlineClientCount: 1,
+    });
+    visibleClientIds.add("7");
+    const clustered = buildLogicalTopology(input);
+    expect(
+      clustered.nodes.find((n) => n.id === "clients:office")?.data,
+    ).toMatchObject({ totalCount: 7, onlineCount: 0 });
+    expect(
+      clustered.edges.find((e) => e.target === "clients:office")?.active,
+    ).toBe(false);
+    expect(
+      buildLogicalTopology({
+        ...input,
+        hideInactiveNetworks: false,
+      }).nodes.some((n) => n.id === "client:guest:8"),
+    ).toBe(true);
+    visibleClientIds.clear();
+    expect(buildLogicalTopology(input).nodes.some((n) => n.column === 3)).toBe(
+      false,
+    );
+  });
+
+  it("distinguishes LAN creation modes from the device a network binds", () => {
+    const { nodes } = buildLogicalTopology({
+      topology: {
+        networks: [
+          { id: "tagged", mode: { t: "vlan_filtering", vid: 10 } },
+          {
+            id: "new",
+            mode: { t: "interface", iface_name: "br0", create_bridge: true },
+          },
+          {
+            id: "bound",
+            mode: { t: "interface", iface_name: "br1", create_bridge: false },
+          },
+          { id: "docker", mode: { t: "interface", iface_name: "docker0" } },
+          { id: "direct", mode: { t: "interface", iface_name: "eth0.10" } },
+        ],
+        members: [],
+      },
+      devs: [
+        makeDev({ name: "br1", index: 3, dev_kind: "bridge" }),
+        makeDev({ name: "eth0.10", index: 4, dev_kind: "vlan" }),
+      ],
+      wanLinks: [],
+      wanStatuses: new Map(),
+      wanHealths: new Map(),
+      ifaceStats: [],
+      lanDevices: [],
+      dhcpV4StatusOf: () => undefined,
+      lanIpv6StatusOf: () => undefined,
+    });
+    expect(
+      nodes.filter((n) => n.data.kind === "lan_network").map((n) => n.data),
+    ).toMatchObject([
+      { mode: "vlan", vid: 10, ifaceName: undefined },
+      { mode: "bridge", ifaceName: "br0", missing: true },
+      { mode: "existing_bridge", ifaceName: "br1" },
+      { mode: "docker_bridge", ifaceName: "docker0" },
+      { mode: "direct_iface", ifaceName: "eth0.10" },
+    ]);
+  });
+
   it("keeps configured missing networks and omits bare offline adapters", () => {
     const devs = [
       makeDev({
@@ -408,11 +514,283 @@ describe("logical_topology", () => {
     const lanNode = visible.nodes.find((n) => n.id === "lan:office");
     expect(lanNode).toBeDefined();
     const lanData = lanNode!.data as LogicalLanNetworkData;
+    expect(lanData.mode).toBe("existing_bridge");
     expect(lanData.missing).toBe(true);
     expect(lanData.online).toBe(false);
     expect(visible.nodes.map((n) => n.id)).toEqual([
       "router-core",
       "lan:office",
     ]);
+  });
+});
+
+it("counts a shared interface once and uses per-link status and routes", () => {
+  const links = [41, 42, 43, 44].map(
+    (vid) =>
+      new WanLink({
+        id: String(vid),
+        attach_iface_name: "eth0",
+        vlan: { t: "single", vid },
+        session: { v4: { enable: vid !== 43, model: { t: "dhcp_client" } } },
+      }),
+  );
+  const stopped = { t: "stop" } as const;
+  const base = {
+    state: "running" as const,
+    firewall: stopped,
+    health_check: stopped,
+    health_check_v6: stopped,
+    ipv4: stopped,
+    mss: stopped,
+    nat4: stopped,
+    nat6: stopped,
+    pd: stopped,
+  };
+  const { nodes } = buildLogicalTopology({
+    topology: { networks: [], members: [] },
+    devs: [makeDev({ name: "eth0", index: 4, zone_type: IfaceZoneType.wan })],
+    wanLinks: links,
+    wanHealths: new Map(),
+    wanStatuses: new Map<
+      string,
+      import("@landscape-router/types/api/schemas").WanLinkStatus
+    >([
+      ["41", { ...base, session: { t: "running" } }],
+      ["42", { ...base, state: "failed", session: { t: "failed" } }],
+      ["43", { ...base, session: { t: "running" } }],
+      [
+        "44",
+        {
+          ...base,
+          state: "starting",
+          session: { t: "running" },
+          ipv4: { t: "staring" },
+        },
+      ],
+    ]),
+    routeStatus: {
+      ipv4_wan: [
+        {
+          owner: { Link: "41" },
+          info: {
+            iface_name: "eth0",
+            ifindex: 4,
+            iface_ip: "192.0.2.1",
+            gateway_ip: "192.0.2.254",
+            is_docker: false,
+            weight: 1,
+            default_route: true,
+          },
+        },
+      ],
+      ipv4_lan: [],
+      ipv6_lan: [],
+      ipv6_wan: [],
+    },
+    lanDevices: [],
+    dhcpV4StatusOf: () => undefined,
+    lanIpv6StatusOf: () => undefined,
+    ifaceStats: [
+      {
+        ifindex: 4,
+        last_report_time: 1,
+        stats: {
+          ingress_bps: 1000,
+          egress_bps: 500,
+          active_conns: 4,
+          egress_pps: 5,
+          ingress_pps: 10,
+        },
+      },
+    ],
+  });
+  const data = (id: string) => nodes.find((n) => n.id === id)?.data;
+  expect(data("router-core")).toMatchObject({
+    wanOnlineCount: 1,
+    ingressBps: 1000,
+    egressBps: 500,
+    activeConns: 4,
+  });
+  expect(data("wan:41")).toMatchObject({
+    online: true,
+    sharedPort: true,
+    ipv4: "192.0.2.1",
+    title: "eth0 · DHCP · VLAN 41",
+  });
+  expect(data("wan:42")).toMatchObject({
+    online: false,
+    ipv4: undefined,
+    defaultRoute: false,
+  });
+  expect(data("wan:43")).toMatchObject({ online: false });
+  expect(data("wan:44")).toMatchObject({ online: false });
+});
+
+describe("logical WAN diagnostics", () => {
+  function fixture() {
+    const link = new WanLink({
+      id: "link",
+      attach_iface_name: "eth0",
+      session: { v4: { enable: true, model: { t: "dhcp_client" } } },
+    });
+    const running = { t: "running" } as const;
+    const stop = { t: "stop" } as const;
+    const status: import("@landscape-router/types/api/schemas").WanLinkStatus =
+      {
+        state: "running",
+        session: running,
+        ipv4: running,
+        pd: stop,
+        nat4: stop,
+        nat6: stop,
+        firewall: stop,
+        mss: stop,
+        health_check: stop,
+        health_check_v6: stop,
+      };
+    const input: import("./logical_topology").LogicalGraphInput = {
+      topology: { networks: [], members: [] },
+      devs: [makeDev({ name: "eth0", index: 1 })],
+      wanLinks: [link],
+      wanStatuses: new Map([[link.id, status]]),
+      wanHealths: new Map(),
+      wrLoadState: "ready",
+      wrStatuses: new Map([["eth0", running]]),
+      ifaceStats: [],
+      lanDevices: [],
+      dhcpV4StatusOf: () => undefined,
+      lanIpv6StatusOf: () => undefined,
+    };
+    const read = () =>
+      buildLogicalTopology(input).nodes[0]!.data as LogicalWanLinkData;
+    return { link, input, status, read };
+  }
+
+  it("hides stopped and disabled uplinks but keeps WAN failures visible", () => {
+    const { link, input, status, read } = fixture();
+    input.hideInactiveNetworks = true;
+    expect(read().state).toBe("connected");
+    status.session = { t: "failed" };
+    expect(read().state).toBe("failed");
+    status.session = { t: "stop" };
+    expect(buildLogicalTopology(input).edges).toHaveLength(0);
+    status.session = { t: "running" };
+    link.session.v4.enable = false;
+    expect(buildLogicalTopology(input).nodes.map((n) => n.id)).toEqual([
+      "router-core",
+    ]);
+    input.hideInactiveNetworks = false;
+    expect(read().state).toBe("disabled");
+  });
+
+  it("separates missing, disabled, failed and unreadable WR from the session", () => {
+    const { input, read } = fixture();
+    input.wrStatuses!.clear();
+    input.wrLoadState = "pending";
+    expect(read().issues).toEqual([]);
+    input.wrLoadState = "failed";
+    expect(read().issues[0]?.key).toBe("wr_unknown");
+    input.wrLoadState = "ready";
+    expect(read().issues[0]?.key).toBe("wr_missing");
+    input.wrStatuses!.set("eth0", { t: "disabled" });
+    expect(read()).toMatchObject({
+      online: true,
+      issues: [{ key: "wr_disabled", params: { iface: "eth0" } }],
+    });
+    input.wrStatuses!.set("eth0", { t: "failed" });
+    expect(read()).toMatchObject({
+      online: true,
+      issues: [{ key: "wr_failed" }],
+    });
+  });
+
+  it("prioritizes link intent and device availability over runtime snapshots", () => {
+    const { link, input, read } = fixture();
+    input.devs[0]!.carrier = false;
+    expect(read().state).toBe("no_carrier");
+    input.devs = [];
+    expect(read().state).toBe("missing");
+    input.deviceLoadState = "failed";
+    expect(read().state).toBe("unknown");
+    link.session.v4.enable = false;
+    expect(read()).toMatchObject({
+      state: "disabled",
+      online: false,
+      issues: [],
+    });
+    link.session.pd.enable = true;
+    expect(read().state).toBe("unknown");
+  });
+
+  it("waits for PPPD and then checks its own WR instead of the carrier", () => {
+    const { input, link, status, read } = fixture();
+    link.session.kind = {
+      t: "pppd",
+      ppp_iface_name: "ppp0",
+      peer_id: "demo",
+      plugin: "rp_pppoe",
+      password: "",
+      ac: null,
+    };
+    status.session = { t: "staring" };
+    status.state = "starting";
+    expect(read()).toMatchObject({
+      state: "dialing",
+      issues: [{ key: "waiting_ppp" }],
+    });
+    status.session = { t: "failed" };
+    expect(read()).toMatchObject({ state: "dial_failed", issues: [] });
+    input.devs.push(makeDev({ name: "ppp0", index: 2, dev_type: "ppp" }));
+    input.wrStatuses!.set("ppp0", { t: "disabled" });
+    status.session = { t: "running" };
+    status.state = "running";
+    expect(read().issues).toMatchObject([
+      { key: "wr_disabled", params: { iface: "ppp0" } },
+    ]);
+  });
+
+  it("reports family and service failures only while the session is live", () => {
+    const { link, input, status, read } = fixture();
+    link.session.pd.enable = true;
+    link.health_check.enable = true;
+    link.health_check.probe.probe_gateway = true;
+    link.nat.enable = true;
+    status.state = "degraded";
+    status.pd = { t: "failed" };
+    status.nat4 = { t: "failed" };
+    input.routeStatus = {
+      ipv4_wan: [
+        {
+          owner: { Link: link.id },
+          health: "unhealthy",
+          info: {
+            iface_name: "eth0",
+            ifindex: 1,
+            iface_ip: "192.0.2.1",
+            gateway_ip: "192.0.2.254",
+            is_docker: false,
+            weight: 1,
+            default_route: false,
+          },
+        },
+      ],
+      ipv6_wan: [],
+      ipv4_lan: [],
+      ipv6_lan: [],
+    };
+    expect(read()).toMatchObject({
+      state: "connected",
+      issues: [
+        { key: "pd" },
+        { key: "health", params: { family: "IPv4" } },
+        { key: "service", params: { service: "NAT4" } },
+      ],
+    });
+    status.session = { t: "stop" };
+    expect(read()).toMatchObject({
+      online: false,
+      state: "stopped",
+      issues: [],
+    });
   });
 });

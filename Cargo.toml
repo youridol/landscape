@@ -1,5 +1,5 @@
 [workspace.package]
-version = "0.28.3"
+version = "0.29.1"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/ThisSeanZhang/landscape"
@@ -38,7 +38,7 @@ dbg_macro = "deny"
 # ============================================================================
 # Core & System Utilities
 # ============================================================================
-sysinfo = "0.39.6"
+sysinfo = "0.40.5"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 once_cell = "1.21.4"
@@ -73,12 +73,15 @@ tokio-util = { version = "0.7.20", features = ["codec", "net"] }
 tokio-rustls = "0.26.6"
 async-trait = "0.1.92"
 futures = "0.3.34"
+event-listener = "5.4.2"
 futures-util = { version = "0.3.34", default-features = false }
 
 # ============================================================================
 # Serialization & Data Formats
 # ============================================================================
 serde = { version = "1.0.229", features = ["derive"] }
+serde_ignored = "0.1"
+serde_path_to_error = "0.1.20"
 serde_json = { version = "1.0.151" }
 toml = "1.1.8"
 toml_edit = "0.25.17"
@@ -156,6 +159,7 @@ pem = "4.0.0"
 rcgen = "0.14.10"
 instant-acme = "0.8.5"
 base64 = "0.23.1"
+png = "0.18.1"
 x509-parser = "0.18.1"
 sha2 = "0.11.0"
 blake3 = "1.8.2"

@@ -31,7 +31,7 @@ use landscape::{
         ebpf_service::LandscapeEbpfService, gateway::GatewayService,
     },
     wan_link_service::WanLinkServiceManagerService,
-    wan_link_service::probe::IcmpV4Probe,
+    wan_link_service::probe::IcmpProbe,
     wan_service::generate_wan_iid,
     wan_service::wan_route_service::RouteWanServiceManagerService,
     wan_shaper::{TcShaperDataplane, WanShaperService, XdpShaperDataplane},
@@ -49,7 +49,6 @@ use landscape_core::pd_prefix::IAPrefixMap;
 use landscape_core::time::SyncTimeService;
 use landscape_database::provider::LandscapeDBServiceProvider;
 use landscape_ebpf::chain::ip6_dao_event::Ip6DaoEventSource;
-use landscape_ebpf::maps::LandscapeMapPath;
 use landscape_ebpf::runtime::EbpfRuntime;
 use tokio::sync::mpsc;
 
@@ -59,7 +58,6 @@ use crate::{DNS_EVENT_CHANNEL_SIZE, DST_IP_EVENT_CHANNEL_SIZE, StartupError, log
 pub(crate) struct BootstrappedApp {
     pub app: LandscapeApp,
     pub auth: Arc<ArcSwap<AuthRuntimeConfig>>,
-    pub ebpf_paths: Arc<LandscapeMapPath>,
 }
 
 pub(crate) async fn build_app(
@@ -96,6 +94,7 @@ pub(crate) async fn build_app(
     let ipv6_prefix_sender = event_hub.ipv6_prefix_sender();
     let lan_discovery_sender = event_hub.lan_discovery_sender();
     let lan_device_sender = event_hub.lan_device_sender();
+    let route_events = event_hub.route_sender();
     let event_handle = event_hub.spawn();
 
     startup_phase!(
@@ -121,8 +120,10 @@ pub(crate) async fn build_app(
         DNSRuleService::new(db_store_provider.clone(), dns_service_tx.clone()).await?
     );
 
-    let route_service =
-        startup_phase!("route_service.new", IpRouteService::new(ebpf_rt.clone().route_table()));
+    let route_service = startup_phase!(
+        "route_service.new",
+        IpRouteService::with_events(ebpf_rt.clone().route_table(), route_events)
+    );
     route_service.spawn_kernel_default_sync_loop();
 
     let flow_rule_service = startup_phase!(
@@ -132,6 +133,7 @@ pub(crate) async fn build_app(
             dns_service_tx.clone(),
             route_service.clone(),
             event_handle.subscribe_device(),
+            event_handle.subscribe_wan_changes(),
             ebpf_rt.clone().flow_rules(),
         )
         .await
@@ -216,7 +218,8 @@ pub(crate) async fn build_app(
             dns_redirect_service.clone(),
             geo_site_service.clone(),
             dns_upstream_service.clone(),
-            route_service.clone(),
+            route_service.local_addr_view(),
+            event_handle.subscribe_applied_routes(),
             config_service.subscribe_dns_cache(),
             config_service.subscribe_doh(),
             cert_service.clone(),
@@ -280,6 +283,7 @@ pub(crate) async fn build_app(
         lan_device_directory.clone(),
         event_handle.subscribe_lan_device(),
         event_handle.subscribe_ipv6_prefix(),
+        event_handle.subscribe_wan_route(),
     )
     .await;
 
@@ -356,7 +360,7 @@ pub(crate) async fn build_app(
         event_handle.subscribe_iface(),
         route_service.clone(),
         ebpf_rt.clone(),
-        Arc::new(IcmpV4Probe),
+        Arc::new(IcmpProbe),
         prefix_map.clone(),
         ipv6_prefix_sender.clone(),
         shared_wan_iid,
@@ -418,7 +422,7 @@ pub(crate) async fn build_app(
     let auth_share = config_service.shared_auth();
     let app = LandscapeApp {
         home_path,
-        ebpf_paths: ebpf_paths.clone(),
+        ebpf_paths,
         route_cache: ebpf_rt.route_cache().clone(),
         route_service,
         lan_device_directory,
@@ -463,5 +467,5 @@ pub(crate) async fn build_app(
     };
 
     app.start_lan_observer(lan_events).await;
-    Ok(BootstrappedApp { app, auth: auth_share, ebpf_paths })
+    Ok(BootstrappedApp { app, auth: auth_share })
 }

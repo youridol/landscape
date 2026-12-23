@@ -5,16 +5,15 @@ import type {
   WanLinkSectionsSnapshot,
 } from "@landscape-router/types/api/schemas";
 import { useThemeVars } from "naive-ui";
-import { changeColor } from "seemly";
 import { computed, onUnmounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useRouter } from "vue-router";
 
+import { wanStateTone } from "@/lib/network/logical_wan";
+import { healthFamilies } from "@/lib/network/wan/wan_link";
 import { get_wan_link_runtime_status } from "@/api/network/services/wan_link";
-import {
-  formatDeviceName,
-  type LogicalNodeData,
-} from "@/lib/network/logical_topology";
+import { formatDeviceName } from "@/lib/network/lan_device";
+import type { LogicalNodeData } from "@/lib/network/logical_topology";
 import { formatPackets, formatRate } from "@/lib/util";
 import {
   formatHealthRuntime,
@@ -29,15 +28,14 @@ import { useFrontEndStore } from "@/stores/app/front_end_config";
 
 const props = defineProps<{
   node: LogicalNodeData;
-  inDrawer?: boolean;
 }>();
 
 const emit = defineEmits<{
   close: [];
-  manage: [ifaceName: string];
+  client: [entryId: string];
 }>();
 
-const { t } = useI18n();
+const { t, te } = useI18n();
 const router = useRouter();
 const themeVars = useThemeVars();
 const frontEndStore = useFrontEndStore();
@@ -52,7 +50,9 @@ const runtimeMask: RuntimeMask = (value) =>
   frontEndStore.MASK_INFO(value) || value;
 
 const activeLinkId = computed(() =>
-  props.node.kind === "wan_link" ? props.node.link?.id : undefined,
+  props.node.kind === "wan_link" && props.node.state !== "disabled"
+    ? props.node.link.id
+    : undefined,
 );
 
 async function refreshRuntime(linkId: string) {
@@ -100,6 +100,21 @@ function pdLease(rt: WanLinkSectionsSnapshot["pd"]): PdLease | undefined {
 }
 
 const runtimeRows = computed(() => {
+  const rows: Array<{ label: string; display: RuntimeDisplay }> = [];
+  if (props.node.kind === "lan_network") {
+    const { dhcpV4Status, lanIpv6Status } = props.node;
+    if (dhcpV4Status)
+      rows.push({
+        label: t("topology.panel.open_dhcp_v4"),
+        display: formatServiceStatus(dhcpV4Status, runtimeRt),
+      });
+    if (lanIpv6Status)
+      rows.push({
+        label: t("topology.panel.open_lanv6"),
+        display: formatServiceStatus(lanIpv6Status, runtimeRt),
+      });
+    return rows;
+  }
   if (
     props.node.kind !== "wan_link" ||
     !props.node.link ||
@@ -109,15 +124,19 @@ const runtimeRows = computed(() => {
   }
   const link = props.node.link;
   const snap = runtimeSnapshot.value;
-  const rows: Array<{ label: string; display: RuntimeDisplay }> = [];
 
-  if (link.v4.enable) {
+  const ppp =
+    snap.session?.t === "pppoe" || snap.session?.t === "pppd"
+      ? snap.session
+      : undefined;
+  const address = ppp ?? snap.v4;
+  if (link.session.v4.enable) {
     rows.push({
-      label: t("topology.panel.runtime_v4"),
-      display: formatV4Runtime(snap.v4, runtimeRt, runtimeMask),
+      label: ppp ? "IPv4 · IPCP" : t("topology.panel.runtime_v4"),
+      display: formatV4Runtime(address, runtimeRt, runtimeMask),
     });
   }
-  if (link.pd.enable) {
+  if (link.session.pd.enable) {
     const lease = pdLease(snap.pd);
     if (lease?.wan_ip) {
       rows.push({
@@ -130,13 +149,13 @@ const runtimeRows = computed(() => {
       display: formatPdRuntime(snap.pd, runtimeRt, runtimeMask),
     });
   }
-  if (link.nat.enable) {
+  if (link.nat.enable && link.session.v4.enable) {
     rows.push({
       label: t("topology.panel.runtime_nat4"),
       display: formatServiceStatus(snap.nat4, runtimeRt),
     });
   }
-  if (link.nat.enable && link.pd.enable) {
+  if (link.nat.enable && link.session.pd.enable) {
     rows.push({
       label: t("topology.panel.runtime_nat6"),
       display: formatServiceStatus(snap.nat6, runtimeRt),
@@ -154,10 +173,14 @@ const runtimeRows = computed(() => {
       display: formatServiceStatus(snap.firewall, runtimeRt),
     });
   }
-  if (link.health_check.enable) {
-    const h = formatHealthRuntime(snap.health_check, runtimeRt, runtimeMask);
+  for (const family of healthFamilies(link)) {
+    const h = formatHealthRuntime(
+      family === "IPv4" ? snap.health_check : snap.health_check_v6,
+      runtimeRt,
+      runtimeMask,
+    );
     rows.push({
-      label: t("topology.panel.runtime_health"),
+      label: family + " · " + t("topology.panel.runtime_health"),
       display: h.verdict,
     });
   }
@@ -171,19 +194,15 @@ function mask(value?: string | null) {
 
 const panelStyle = computed(() => ({
   "--ldp-border": themeVars.value.borderColor,
-  "--ldp-bg": changeColor(themeVars.value.cardColor, { alpha: 0.98 }),
-  "--ldp-bg-soft": changeColor(themeVars.value.bodyColor, { alpha: 0.92 }),
+  "--ldp-bg": themeVars.value.modalColor,
+  "--ldp-bg-soft": themeVars.value.actionColor,
   "--ldp-text": themeVars.value.textColor1,
-  "--ldp-muted": themeVars.value.textColor3,
+  "--ldp-muted": themeVars.value.textColor2,
 }));
 </script>
 
 <template>
-  <div
-    class="logical-detail"
-    :class="{ 'in-drawer': inDrawer }"
-    :style="panelStyle"
-  >
+  <aside class="logical-detail" :style="panelStyle">
     <div class="logical-detail__header">
       <div class="logical-detail__title-col">
         <h3 class="logical-detail__title">
@@ -193,9 +212,10 @@ const panelStyle = computed(() => ({
                   name: node.parentLanName,
                 })
               : node.kind === "lan_client"
-                ? node.title
-                  ? mask(node.title)
-                  : t("topology.logical.unnamed_device")
+                ? formatDeviceName(
+                    node.device,
+                    frontEndStore.presentation_mode,
+                  ) || t("topology.logical.unnamed_device")
                 : node.title
           }}
         </h3>
@@ -218,57 +238,78 @@ const panelStyle = computed(() => ({
       <!-- WAN Link Detail -->
       <template v-if="node.kind === 'wan_link'">
         <div class="logical-detail__section">
-          <div v-if="node.ipv4" class="logical-detail__kv">
-            <span>IPv4</span><span class="mono">{{ mask(node.ipv4) }}</span>
-          </div>
-          <div v-if="node.ipv6" class="logical-detail__kv">
-            <span>IPv6</span><span class="mono">{{ mask(node.ipv6) }}</span>
+          <div class="logical-detail__kv">
+            <span>{{ t("topology.logical.status") }}</span>
+            <n-tag size="small" :type="wanStateTone[node.state]">{{
+              t(`topology.logical.wan_state.${node.state}`)
+            }}</n-tag>
           </div>
           <div class="logical-detail__kv">
-            <span>{{ t("topology.logical.status") }}</span
-            ><span>{{
-              t(
-                node.online
-                  ? "topology.logical.device_online"
-                  : "topology.logical.device_offline",
-              )
-            }}</span>
+            <span>{{ t("topology.logical.attach_iface") }}</span>
+            <span class="mono">{{ node.link.attach_iface_name }}</span>
           </div>
-        </div>
-        <div class="logical-detail__section">
-          <h4>{{ t("topology.panel.runtime_status") }}</h4>
-          <div v-if="runtimeRows.length" class="logical-detail__kv-list">
-            <div
-              v-for="row in runtimeRows"
-              :key="row.label"
-              class="logical-detail__kv"
+          <div v-if="node.online && node.ipv4" class="logical-detail__kv">
+            <span>IPv4</span><span class="mono">{{ mask(node.ipv4) }}</span>
+          </div>
+          <div v-if="node.online && node.ipv6" class="logical-detail__kv">
+            <span>IPv6</span
+            ><span class="mono address">{{ mask(node.ipv6) }}</span>
+          </div>
+          <div
+            v-if="
+              node.wr &&
+              node.state !== 'disabled' &&
+              !node.issues.some((issue) => issue.key.startsWith('wr_'))
+            "
+            class="logical-detail__kv"
+          >
+            <span
+              >{{ t("topology.panel.open_route_wan") }} ·
+              {{ node.link.section_iface_name() }}</span
             >
-              <span>{{ row.label }}</span>
-              <n-tag
-                size="small"
-                :type="
-                  row.display.tone === 'success'
-                    ? 'success'
-                    : row.display.tone === 'error'
-                      ? 'error'
-                      : row.display.tone === 'warning'
-                        ? 'warning'
-                        : 'default'
-                "
-              >
-                {{ row.display.text }}
-              </n-tag>
-            </div>
+            <n-tag
+              size="small"
+              :type="formatServiceStatus(node.wr, runtimeRt).tone"
+              >{{ formatServiceStatus(node.wr, runtimeRt).text }}</n-tag
+            >
           </div>
-          <div v-else class="logical-detail__muted">
+          <p
+            v-if="te(`topology.logical.wan_hint.${node.state}`)"
+            class="logical-detail__hint"
+          >
             {{
-              runtimeState === "pending"
-                ? "…"
-                : runtimeState === "not_running"
-                  ? t("topology.panel.runtime_not_running")
-                  : t("topology.panel.runtime_unavailable")
+              t(`topology.logical.wan_hint.${node.state}`, {
+                iface: node.link.attach_iface_name,
+              })
             }}
-          </div>
+          </p>
+          <n-alert
+            v-for="issue in node.issues"
+            :key="
+              issue.key + (issue.params.service ?? issue.params.family ?? '')
+            "
+            :type="issue.tone"
+            :show-icon="false"
+            :title="t(`topology.logical.wan_issue.${issue.key}`, issue.params)"
+          >
+            {{ t(`topology.logical.wan_hint.${issue.key}`, issue.params) }}
+            <n-button
+              v-if="issue.key.startsWith('wr_') && !node.isPppd"
+              text
+              type="primary"
+              class="logical-detail__wr-link"
+              @click="
+                router.push({
+                  name: 'routes.topology-physical',
+                  query: { iface: node.manageIfaceName },
+                })
+              "
+            >
+              {{
+                t("topology.logical.manage_wr", { iface: node.manageIfaceName })
+              }}
+            </n-button>
+          </n-alert>
         </div>
       </template>
 
@@ -312,6 +353,14 @@ const panelStyle = computed(() => ({
       <!-- LAN Network Detail -->
       <template v-else-if="node.kind === 'lan_network'">
         <div class="logical-detail__section">
+          <div class="logical-detail__kv">
+            <span>{{ t("lan.mode") }}</span>
+            <span>{{ t(`lan.${node.mode}`) }}</span>
+          </div>
+          <div v-if="node.ifaceName" class="logical-detail__kv">
+            <span>{{ t("lan.linked_iface") }}</span>
+            <span class="mono">{{ node.ifaceName }}</span>
+          </div>
           <div v-if="node.vid" class="logical-detail__kv">
             <span>VID</span><span>{{ node.vid }}</span>
           </div>
@@ -398,16 +447,6 @@ const panelStyle = computed(() => ({
               <span class="mono">{{ formatRate(node.speed.ingressBps) }}</span>
             </div>
           </template>
-          <n-button
-            block
-            secondary
-            size="small"
-            style="margin-top: 6px"
-            @click="router.push({ name: 'routes.lan-devices' })"
-          >
-            <template #icon><n-icon :component="ExternalLinkIcon" /></template>
-            {{ t("topology.logical.open_lan_devices") }}
-          </n-button>
         </div>
       </template>
 
@@ -415,23 +454,25 @@ const panelStyle = computed(() => ({
       <template v-else-if="node.kind === 'lan_clients'">
         <div class="logical-detail__section">
           <div class="logical-detail__client-items">
-            <div
+            <button
+              type="button"
+              @click="emit('client', dev.entry_id)"
               v-for="dev in node.devices"
               :key="dev.entry_id"
               class="logical-detail__client-item"
             >
-              <div class="logical-detail__client-head">
+              <span class="logical-detail__client-head">
                 <span
                   class="logical-detail__client-dot"
                   :class="{ 'is-online': dev.online }"
                 />
                 <span class="logical-detail__client-name">
                   {{
-                    frontEndStore.MASK_INFO(formatDeviceName(dev)) ||
+                    formatDeviceName(dev, frontEndStore.presentation_mode) ||
                     t("topology.logical.unnamed_device")
                   }}
                 </span>
-              </div>
+              </span>
               <span
                 v-if="node.speedByEntryId[dev.entry_id]"
                 class="mono logical-detail__muted"
@@ -446,30 +487,57 @@ const panelStyle = computed(() => ({
                 }}
                 ↓{{ formatRate(node.speedByEntryId[dev.entry_id]!.ingressBps) }}
               </span>
-            </div>
+            </button>
           </div>
-          <n-button
-            block
-            secondary
-            size="small"
-            style="margin-top: 10px"
-            @click="router.push({ name: 'routes.lan-devices' })"
-          >
-            <template #icon><n-icon :component="ExternalLinkIcon" /></template>
-            {{ t("topology.logical.open_lan_devices") }}
-          </n-button>
         </div>
       </template>
+
+      <div
+        v-if="activeLinkId || runtimeRows.length"
+        class="logical-detail__section"
+      >
+        <h4>{{ t("topology.panel.runtime_status") }}</h4>
+        <div v-if="runtimeRows.length" class="logical-detail__kv-list">
+          <div
+            v-for="row in runtimeRows"
+            :key="row.label"
+            class="logical-detail__kv"
+          >
+            <span>{{ row.label }}</span>
+            <n-tag size="small" :type="row.display.tone">
+              {{ row.display.text }}
+            </n-tag>
+          </div>
+        </div>
+        <div v-else class="logical-detail__muted">
+          {{
+            runtimeState === "pending"
+              ? "…"
+              : runtimeState === "not_running"
+                ? t("topology.panel.runtime_not_running")
+                : t("topology.panel.runtime_unavailable")
+          }}
+        </div>
+      </div>
 
       <!-- Live Traffic Section (if available on node) -->
       <div
         v-if="
-          (node.kind === 'wan_link' || node.kind === 'lan_network') &&
+          ((node.kind === 'wan_link' && node.online) ||
+            node.kind === 'lan_network') &&
           node.metric
         "
         class="logical-detail__section"
       >
-        <h4>{{ t("topology.logical.realtime_traffic") }}</h4>
+        <h4>
+          {{
+            node.kind === "wan_link" && node.sharedPort
+              ? t("interface.shared_rate", {
+                  name: node.link.attach_iface_name,
+                })
+              : t("topology.logical.realtime_traffic")
+          }}
+        </h4>
         <div class="logical-detail__kv">
           <span>↑ {{ t("topology.logical.egress") }}</span>
           <span class="mono">
@@ -487,10 +555,7 @@ const panelStyle = computed(() => ({
       </div>
     </div>
 
-    <div
-      v-if="node.kind === 'wan_link' || node.kind === 'lan_network'"
-      class="logical-detail__footer"
-    >
+    <div v-if="node.kind !== 'router'" class="logical-detail__footer">
       <n-button
         v-if="node.kind === 'lan_network'"
         block
@@ -510,32 +575,50 @@ const panelStyle = computed(() => ({
         type="primary"
         secondary
         block
-        v-else
-        @click="emit('manage', node.manageIfaceName)"
+        v-else-if="node.kind === 'wan_link'"
+        @click="
+          router.push({
+            name: 'routes.topology-physical',
+            query: { iface: node.manageIfaceName, link: node.link.id },
+          })
+        "
       >
         <template #icon><n-icon :component="SettingsIcon" /></template>
         {{ t("topology.logical.manage_in_physical") }}
       </n-button>
+      <n-button
+        v-else
+        type="primary"
+        secondary
+        block
+        @click="
+          router.push({
+            name: 'routes.lan-devices',
+            query:
+              node.kind === 'lan_client'
+                ? node.device.device_id
+                  ? { device_id: node.device.device_id }
+                  : { entry: node.device.entry_id }
+                : { iface: node.ifaceName },
+          })
+        "
+      >
+        <template #icon><n-icon :component="ExternalLinkIcon" /></template>
+        {{ t("topology.logical.open_lan_devices") }}
+      </n-button>
     </div>
-  </div>
+  </aside>
 </template>
 
 <style scoped>
 .logical-detail {
   display: flex;
   flex-direction: column;
-  height: 100%;
   border-radius: 6px;
-  border: 1px solid var(--ldp-border);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.18);
   background: var(--ldp-bg);
   overflow: hidden;
   box-sizing: border-box;
-}
-
-.logical-detail.in-drawer {
-  border: none;
-  border-radius: 0;
-  box-shadow: none;
 }
 
 .logical-detail__header {
@@ -570,14 +653,26 @@ const panelStyle = computed(() => ({
 }
 
 .logical-detail__body {
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
 
+.logical-detail__hint {
+  margin: 0;
+  color: var(--ldp-muted);
+  font-size: 13px;
+}
+.logical-detail__wr-link {
+  display: flex;
+  margin-top: 8px;
+  font-size: 13px;
+}
 .logical-detail__section {
   display: flex;
   flex-direction: column;
@@ -639,7 +734,17 @@ const panelStyle = computed(() => ({
   gap: 8px;
 }
 
+.logical-detail__client-item:hover,
+.logical-detail__client-item:focus-visible {
+  background: var(--ldp-bg-soft);
+}
 .logical-detail__client-item {
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  padding: 6px;
+  border-radius: 4px;
   display: flex;
   align-items: center;
   justify-content: space-between;

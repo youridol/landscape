@@ -14,6 +14,9 @@ import {
 import { useLanTopologyStore } from "@/stores/network/lan_topology";
 import { useLanEditor } from "./useLanEditor";
 import IfaceStatus from "./IfaceStatus.vue";
+import LanFieldLabel from "./LanFieldLabel.vue";
+import LanMemberTag from "./LanMemberTag.vue";
+import LanRoutingState from "./LanRoutingState.vue";
 import LanServices from "./LanServices.vue";
 
 const props = defineProps<{ dev: NetDev }>();
@@ -26,15 +29,11 @@ const {
   selected,
   busy,
   saveMemberships,
-  add,
   refresh,
-  canCreateBridgeLan,
-  canAdd,
   directByIface,
   isLanBridge,
+  hasVlanChildren,
 } = useLanEditor();
-const isDockerBridge = computed(() => props.dev.name === "docker0");
-const showCreateLan = computed(() => canCreateBridgeLan(props.dev));
 const direct = computed(() => directByIface.value.get(props.dev.name));
 const rows = computed(() => {
   const modes = ifaceMemberships(topology.value, props.dev.name);
@@ -45,6 +44,7 @@ const rows = computed(() => {
       label: n.name || lanIface(n),
       iface: lanIface(n),
       vid: lanVid(n),
+      routing: n.enable_routing,
       tagged: modes[n.id!],
     }))
     .sort((a, b) => Number(a.tagged) - Number(b.tagged));
@@ -70,7 +70,8 @@ const nativeOptions = computed(() =>
   choices.value.map((o) => ({
     ...o,
     disabled:
-      tagged.value.includes(o.value) || (o.bridge && !!tagged.value.length),
+      tagged.value.includes(o.value) ||
+      (o.bridge && (!!tagged.value.length || hasVlanChildren(props.dev))),
   })),
 );
 const taggedOptions = computed(() =>
@@ -112,7 +113,7 @@ async function save() {
 </script>
 <template>
   <section
-    v-if="base && (direct || rows.length || showCreateLan || isLanIface(dev))"
+    v-if="base && (direct || rows.length || isLanIface(dev))"
     class="memberships"
   >
     <n-flex align="center" justify="space-between">
@@ -124,16 +125,6 @@ async function save() {
         @click="selected = direct.id"
         >{{ direct.name || lanIface(direct) }}</n-button
       >
-      <n-button
-        v-else-if="showCreateLan"
-        size="small"
-        secondary
-        type="primary"
-        :disabled="!canAdd"
-        @click="add(dev.name)"
-      >
-        {{ t("lan.create_network") }}
-      </n-button>
       <n-button
         v-else-if="isLanIface(dev)"
         size="small"
@@ -154,9 +145,15 @@ async function save() {
       </n-flex>
       <n-flex align="center" justify="space-between">
         <n-text depth="3">{{ t("lan.routing_state") }}</n-text>
-        <span>{{
-          t(direct.enable_routing ? "common.enabled" : "common.disabled")
-        }}</span>
+        <LanRoutingState :enabled="direct.enable_routing" />
+      </n-flex>
+      <n-flex
+        v-if="direct.enable_routing && dev.present"
+        align="center"
+        justify="space-between"
+      >
+        <n-text depth="3">{{ t("lan.forwarding_status") }}</n-text>
+        <IfaceStatus :name="dev.name" :bridge="isLanBridge(dev.name)" />
       </n-flex>
       <strong>{{ t("lan.services") }}</strong>
       <LanServices
@@ -166,12 +163,6 @@ async function save() {
         @refresh="refresh"
       />
     </template>
-    <n-text v-else-if="showCreateLan && isDockerBridge" depth="3">{{
-      t("lan.docker_hint")
-    }}</n-text>
-    <n-text v-else-if="showCreateLan && !dev.managed" depth="3">{{
-      t("lan.external_bridge_hint")
-    }}</n-text>
     <n-text v-else-if="!direct && !rows.length" depth="3">{{
       t("lan.unassigned")
     }}</n-text>
@@ -180,9 +171,16 @@ async function save() {
         <n-button text type="primary" @click="selected = row.id"
           >{{ row.label }}{{ row.vid ? " · VID " + row.vid : "" }}</n-button
         >
-        <n-tag size="small">{{ row.tagged ? "Tagged" : "Native" }}</n-tag>
+        <LanMemberTag v-if="row.vid" :tagged="row.tagged" size="small" />
       </n-flex>
-      <IfaceStatus v-if="row.vid" :name="dev.name" :vid="row.vid" />
+      <n-flex
+        v-if="row.vid && row.routing"
+        align="center"
+        justify="space-between"
+      >
+        <n-text depth="3">{{ t("lan.forwarding_status") }}</n-text>
+        <IfaceStatus :name="dev.name" :vid="row.vid" />
+      </n-flex>
       <LanServices :network-id="row.id" :iface="row.iface" @refresh="refresh" />
     </div>
     <n-modal
@@ -203,7 +201,13 @@ async function save() {
         t("lan.no_networks")
       }}</n-text>
       <n-form v-else label-placement="top">
-        <n-form-item :label="t('lan.native')" :show-feedback="false">
+        <n-form-item :show-feedback="false">
+          <template #label>
+            <LanFieldLabel
+              :label="t('lan.native')"
+              :hint="t('lan.native_hint')"
+            />
+          </template>
           <n-select
             v-model:value="native"
             clearable
@@ -216,9 +220,15 @@ async function save() {
         <n-form-item
           v-if="!nativeOnly(dev) && !exclusive"
           style="margin-top: 16px"
-          :label="t('lan.tagged') + ' · ' + tagged.length + ' / ' + maxTagged"
           :show-feedback="false"
         >
+          <template #label>
+            <LanFieldLabel
+              :label="t('lan.tagged')"
+              :hint="t('lan.tagged_hint')"
+            />
+            <span> · {{ tagged.length }} / {{ maxTagged }}</span>
+          </template>
           <n-select
             v-model:value="tagged"
             clearable

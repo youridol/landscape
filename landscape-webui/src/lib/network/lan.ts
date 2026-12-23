@@ -1,9 +1,16 @@
 import type {
+  EnrolledDevice,
+  LanDeviceView,
   LanTopology,
   LanNetworkConfig,
   WanLinkVlanConfig,
 } from "@landscape-router/types/api/schemas";
-import type { NetDev } from "./dev";
+import { isContainerBridge, isDockerBridge, type NetDev } from "./dev";
+
+export type LanClient = LanDeviceView &
+  Partial<
+    Pick<EnrolledDevice, "icon" | "show_in_topology" | "tag_ids" | "fake_name">
+  >;
 
 export const maxTagged = 8;
 export const svi = (vid: number) => `ld_sw.${vid}`;
@@ -17,6 +24,20 @@ export function isLanIface(d: NetDev) {
     d.create_dev_type?.t !== "bridge" &&
     d.dev_kind !== "bridge" &&
     (!d.controller_name || d.controller_name === "ld_sw")
+  );
+}
+
+export function canHostVlan(dev: NetDev, topology: LanTopology) {
+  if (dev.dev_kind === "bridge" || dev.dev_kind === "vlan") return false;
+  if (dev.zone_type === "wan") return false;
+  if (dev.controller_name && dev.controller_name !== "ld_sw") return false;
+  const memberships = topology.members.filter((m) => m.iface_name === dev.name);
+  if (!memberships.length)
+    return dev.controller_id === undefined && !dev.controller_name;
+  return memberships.every((m) =>
+    topology.networks.some(
+      (n) => n.id === m.lan_network_id && n.mode.t === "vlan_filtering",
+    ),
   );
 }
 
@@ -74,8 +95,23 @@ function validIfaceName(name: string) {
   );
 }
 
+function validGatewayMac(mac: string | undefined) {
+  return (
+    !!mac &&
+    /^[a-f\d][02468ace](:[a-f\d]{2}){5}$/i.test(mac) &&
+    mac !== "00:00:00:00:00:00"
+  );
+}
+
 // A direct binding can use an external bridge, including docker0.
 export function directIfaceOptions(devs: NetDev[], topology: LanTopology) {
+  const byIndex = new Map(devs.map((d) => [d.index, d]));
+  function hasInvalidParent(dev: NetDev) {
+    if (!dev.present || dev.dev_kind !== "vlan") return false;
+    if (dev.peer_link_id === undefined) return true;
+    const parent = byIndex.get(dev.peer_link_id);
+    return !parent || !canHostVlan(parent, topology);
+  }
   const used = new Set([
     ...topology.networks.map(lanIface),
     ...topology.members.map((m) => m.iface_name),
@@ -90,6 +126,9 @@ export function directIfaceOptions(devs: NetDev[], topology: LanTopology) {
       disabled:
         used.has(d.name) ||
         d.zone_type === "wan" ||
+        (d.present && (d.dev_type !== "ethernet" || !validGatewayMac(d.mac))) ||
+        hasInvalidParent(d) ||
+        (d.managed && d.zone_type !== "lan") ||
         d.controller_id !== undefined ||
         !!d.controller_name,
     }))
@@ -124,8 +163,10 @@ export function checkNetwork(
       issues.push({ key: "pcp", args: { name } });
   } else {
     const iface = mode.iface_name;
-    if (mode.create_bridge && iface === "docker0")
+    if (mode.create_bridge && isDockerBridge(iface))
       issues.push({ key: "docker_bridge", args: {} });
+    else if (mode.create_bridge && isContainerBridge(iface))
+      issues.push({ key: "container_bridge", args: {} });
     else if (!validIfaceName(iface)) issues.push({ key: "iface", args: {} });
     else if (
       saved.networks.some(
@@ -136,12 +177,7 @@ export function checkNetwork(
       issues.push({ key: "in_use", args: { iface } });
   }
   const mac = network.mac;
-  if (
-    mac &&
-    (!/^[a-f\d][02468ace](:[a-f\d]{2}){5}$/i.test(mac) ||
-      mac === "00:00:00:00:00:00")
-  )
-    issues.push({ key: "mac", args: { name } });
+  if (mac && !validGatewayMac(mac)) issues.push({ key: "mac", args: { name } });
   return issues;
 }
 

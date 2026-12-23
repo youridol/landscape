@@ -43,9 +43,8 @@ impl RepoValidator<LanIPv6ServiceConfigV2> for LanIPv6V2ServiceRepository {
 
     /// PD prefix-group parents reference wan links by uuid
     /// (`parent.link_id`); resolve strictly and refresh the
-    /// `depend_iface` mirror, then verify global /64 slot uniqueness across
-    /// all stored LAN IPv6 configs.
-    async fn validate_cross(
+    /// `depend_iface` mirror.
+    async fn normalize(
         &self,
         txn: &DatabaseTransaction,
         config: &mut LanIPv6ServiceConfigV2,
@@ -70,7 +69,16 @@ impl RepoValidator<LanIPv6ServiceConfigV2> for LanIPv6V2ServiceRepository {
                 }
             }
         }
+        Ok(())
+    }
 
+    // A single edit needs the other stored LANs. Import validates the whole
+    // candidate set once in memory before inserting any rows.
+    async fn validate_cross(
+        &self,
+        txn: &DatabaseTransaction,
+        config: &mut LanIPv6ServiceConfigV2,
+    ) -> Result<(), DbError> {
         use crate::repository::TryFromModel;
         let existing: Vec<LanIPv6ServiceConfigV2> = LanIPv6ServiceConfigV2Entity::find()
             .all(txn)
@@ -87,6 +95,7 @@ impl RepoValidator<LanIPv6ServiceConfigV2> for LanIPv6V2ServiceRepository {
 #[cfg(test)]
 mod tests {
     use landscape_common::database::store::ConfigStore;
+    use landscape_common::database::store::InternalConfigStore;
     use landscape_common::domain::lan::ipv6::{
         IPv6ServiceMode, LanIPv6ConfigV2, LanIPv6ServiceConfigV2, LanPrefixGroupConfig,
         PrefixParentSource, RaPrefixConfig, RouterFlags,
@@ -99,7 +108,7 @@ mod tests {
     async fn add_network(provider: &LandscapeDBServiceProvider, vid: u16) {
         provider
             .lan_network_store()
-            .checked_upsert(
+            .insert(
                 serde_json::from_value(serde_json::json!({
                     "mode":{"t":"vlan_filtering","vid":vid}, "id":Uuid::from_u128(vid.into())
                 }))
@@ -115,10 +124,12 @@ mod tests {
             name: String::new(),
             attach_iface_name: attach.to_string(),
             link_chain_id: 0,
-            kind,
+            session: landscape_common::domain::wan::link::WanSessionConfig {
+                kind,
+                v4: Default::default(),
+                pd: Default::default(),
+            },
             vlan: Default::default(),
-            v4: Default::default(),
-            pd: Default::default(),
             nat: Default::default(),
             firewall: Default::default(),
             mss: Default::default(),
@@ -140,7 +151,11 @@ mod tests {
     async fn setup() -> LandscapeDBServiceProvider {
         let provider = LandscapeDBServiceProvider::mem_test_db().await;
         add_network(&provider, 1).await;
-        provider.wan_link_store().upsert(link(Uuid::new_v4(), "eth9", pppd("ppp9"))).await.unwrap();
+        provider
+            .wan_link_store()
+            .upsert_unchecked(link(Uuid::new_v4(), "eth9", pppd("ppp9")))
+            .await
+            .unwrap();
         provider
     }
 
@@ -198,11 +213,84 @@ mod tests {
         // a stale mirror on a valid reference is refreshed
         let saved = provider
             .lan_ipv6_v2_service_store()
-            .checked_upsert(pd_config(link_id, "stale-name"))
+            .insert(pd_config(link_id, "stale-name"))
             .await
             .unwrap()
             .new;
         assert_eq!(parent_depend_iface(&saved), "ppp9");
+    }
+
+    #[tokio::test]
+    async fn pd_parent_blocks_link_removal_and_zone_change_until_reassigned() {
+        use landscape_common::database::{ServiceConfigError, error::DbError};
+        use landscape_common::domain::iface::IfaceZoneType;
+        use landscape_common::domain::wan::link::WanLinkConfigError;
+
+        let provider = setup().await;
+        let links = provider.wan_link_store();
+        let services = provider.lan_ipv6_v2_service_store();
+        let ifaces = provider.iface_store();
+        let mut iface = ifaces
+            .insert(
+                serde_json::from_value(serde_json::json!({
+                    "name": "eth9", "zone_type": "wan"
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .new;
+        let first = links.list().await.unwrap()[0].id;
+        let second = Uuid::new_v4();
+        links.upsert_unchecked(link(second, "eth9", pppd("ppp10"))).await.unwrap();
+        let mut config = pd_config(first, "ppp9");
+        config.enable = false;
+        let mut saved = services.insert(config).await.unwrap().new;
+        iface.zone_type = IfaceZoneType::Lan;
+        let ops = provider.iface_ops();
+        for error in [
+            links.delete_and_get(first).await.err(),
+            links.ensure_iface_links_deletable("eth9").await.err(),
+            ops.change_zone_cascade(iface.clone()).await.err(),
+            ops.delete_iface_cascade("eth9".into()).await.err(),
+        ] {
+            assert!(
+                matches!(error,
+                    Some(DbError::Validation(ServiceConfigError::WanLink(
+                        WanLinkConfigError::InUse { ref references, .. }
+                    ))) if references == "LAN IPv6 PD ld_sw.1"
+                ),
+                "unexpected result: {error:?}"
+            );
+        }
+        assert_eq!(
+            ifaces.find_by_id("eth9".into()).await.unwrap().unwrap().zone_type,
+            IfaceZoneType::Wan
+        );
+        assert_eq!(links.list().await.unwrap().len(), 2);
+        assert_eq!(
+            services.find_by_id(saved.lan_network_id).await.unwrap().unwrap().update_at,
+            saved.update_at
+        );
+
+        // Another link on this carrier can take over the prefix without blocking the first.
+        let PrefixParentSource::Pd { link_id, .. } = &mut saved.config.prefix_groups[0].parent
+        else {
+            unreachable!()
+        };
+        *link_id = second;
+        let mut saved = services.update(saved).await.unwrap().new;
+        assert!(links.delete_and_get(first).await.unwrap().is_some());
+        assert!(links.delete_and_get(second).await.is_err());
+        saved.config.prefix_groups[0].parent = PrefixParentSource::Static {
+            base_prefix: "fd00:1::".parse().unwrap(),
+            parent_prefix_len: 60,
+        };
+        services.update(saved).await.unwrap();
+        let (_, deleted) = ops.change_zone_cascade(iface).await.unwrap();
+        assert_eq!(deleted.wan_links.len(), 1);
+        assert_eq!(deleted.wan_links[0].id, second);
+        assert_eq!(services.list().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -213,10 +301,8 @@ mod tests {
 
         let provider = setup().await;
 
-        let result = provider
-            .lan_ipv6_v2_service_store()
-            .checked_upsert(pd_config(Uuid::nil(), "ppp9"))
-            .await;
+        let result =
+            provider.lan_ipv6_v2_service_store().insert(pd_config(Uuid::nil(), "ppp9")).await;
         assert!(
             matches!(
                 result,
@@ -236,10 +322,8 @@ mod tests {
 
         let provider = setup().await;
 
-        let result = provider
-            .lan_ipv6_v2_service_store()
-            .checked_upsert(pd_config(Uuid::new_v4(), "ppp9"))
-            .await;
+        let result =
+            provider.lan_ipv6_v2_service_store().insert(pd_config(Uuid::new_v4(), "ppp9")).await;
         assert!(
             matches!(
                 result,
@@ -260,12 +344,12 @@ mod tests {
             parent_prefix_len: 60,
         };
 
-        let result = provider.lan_ipv6_v2_service_store().checked_upsert(config).await;
+        let result = provider.lan_ipv6_v2_service_store().insert(config).await;
         assert!(result.is_ok(), "no PD parents → nothing to resolve");
     }
 
     #[tokio::test]
-    async fn cross_network_prefix_slot_conflict_is_rejected_by_checked_upsert() {
+    async fn cross_network_prefix_slot_conflict_is_rejected_by_insert() {
         use landscape_common::database::ServiceConfigError;
         use landscape_common::database::error::DbError;
         use landscape_common::domain::lan::ipv6::LanIPv6ConfigError;
@@ -278,11 +362,11 @@ mod tests {
             base_prefix: "fd00:1::".parse().unwrap(),
             parent_prefix_len: 60,
         };
-        provider.lan_ipv6_v2_service_store().checked_upsert(first.clone()).await.unwrap();
+        provider.lan_ipv6_v2_service_store().insert(first.clone()).await.unwrap();
 
         let mut second = first;
         second.lan_network_id = Uuid::from_u128(2);
-        let err = provider.lan_ipv6_v2_service_store().checked_upsert(second).await.unwrap_err();
+        let err = provider.lan_ipv6_v2_service_store().insert(second).await.unwrap_err();
         assert!(matches!(
             err,
             DbError::Validation(ServiceConfigError::LanIpv6(

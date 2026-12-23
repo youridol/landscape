@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use landscape_common::{
     database::{error::DbError, validator::ValidatableConfig},
-    domain::init::InitConfig,
+    domain::init::{InitConfig, InitConfigError},
     system::config::StoreRuntimeConfig,
 };
 use migration::Migrator;
@@ -12,27 +12,40 @@ use sea_orm::{
 };
 
 use crate::lan_network::repository::{LanNetworkMemberRepository, LanNetworkRepository};
+use crate::validator::RepoValidator;
 use crate::{
-    cert::repository::CertRepository, cert_account::repository::CertAccountRepository,
+    cert::repository::CertRepository,
+    cert_account::repository::CertAccountRepository,
     container::repository::ContainerRepository,
-    container_network::repository::ContainerNetworkRepository, ddns::repository::DdnsJobRepository,
+    container_network::repository::ContainerNetworkRepository,
+    ddns::repository::DdnsJobRepository,
     dhcp_v4_server::repository::DHCPv4ServerRepository,
     dns_provider_profile::repository::DnsProviderProfileRepository,
-    dns_redirect::repository::DNSRedirectRuleRepository, dns_rule::repository::DNSRuleRepository,
-    dns_upstream::repository::DnsUpstreamRepository, dst_ip_rule::repository::DstIpRuleRepository,
-    enrolled_device::repository::EnrolledDeviceRepository,
+    dns_redirect::repository::DNSRedirectRuleRepository,
+    dns_rule::repository::DNSRuleRepository,
+    dns_upstream::repository::DnsUpstreamRepository,
+    dst_ip_rule::repository::DstIpRuleRepository,
+    enrolled_device::{repository::EnrolledDeviceRepository, tag::DeviceTagRepository},
     firewall_blacklist::repository::FirewallBlacklistRepository,
-    firewall_rule::repository::FirewallRuleRepository, flow_rule::repository::FlowConfigRepository,
+    firewall_rule::repository::FirewallRuleRepository,
+    flow_rule::repository::FlowConfigRepository,
     flow_wan::repository::FlowWanServiceRepository,
     gateway::repository::GatewayHttpUpstreamRepository,
-    geo_ip::repository::GeoIpSourceConfigRepository, geo_site::repository::GeoSiteConfigRepository,
-    iface::repository::NetIfaceRepository, lan_ipv6_v2::repository::LanIPv6V2ServiceRepository,
+    geo_ip::repository::GeoIpSourceConfigRepository,
+    geo_site::repository::GeoSiteConfigRepository,
+    iface::repository::NetIfaceRepository,
+    lan_ipv6_v2::repository::LanIPv6V2ServiceRepository,
     route_wan::repository::RouteWanServiceRepository,
     static_nat_mapping_v4::repository::StaticNatMappingV4Repository,
     static_nat_mapping_v6::repository::StaticNatMappingV6Repository,
-    static_route::repository::StaticRouteRepository, wan_link::repository::WanLinkRepository,
-    wan_link_shaper::repository::WanLinkShaperRepository, wifi::repository::WifiServiceRepository,
+    static_route::repository::StaticRouteRepository,
+    wan_link::repository::WanLinkRepository,
+    wan_link_shaper::repository::WanLinkShaperRepository,
+    wifi::repository::WifiServiceRepository,
 };
+
+mod import_error;
+pub(crate) use import_error::SnapshotError;
 
 pub async fn db_action(
     config: &StoreRuntimeConfig,
@@ -124,13 +137,20 @@ impl LandscapeDBServiceProvider {
 
         Ok(Self { database })
     }
+
     pub async fn mem_test_db() -> Self {
+        Self::in_memory().await.expect("test database initialization failed")
+    }
+
+    async fn in_memory() -> Result<Self, DbError> {
         let mut opt: migration::sea_orm::ConnectOptions = "sqlite::memory:".into();
         // in-memory DB: every connection is a separate database, so force a single connection
         opt.max_connections(1);
-        let database = Database::connect(opt).await.expect("Database connection failed");
-        migration::runner::up_transactional::<Migrator, _>(&database, None).await.unwrap();
-        Self { database }
+        let database = Database::connect(opt).await.map_err(DbError::database)?;
+        migration::runner::up_transactional::<Migrator, _>(&database, None)
+            .await
+            .map_err(DbError::database)?;
+        Ok(Self { database })
     }
 
     #[cfg(test)]
@@ -155,8 +175,96 @@ impl LandscapeDBServiceProvider {
     }
 
     pub async fn validate_init_config_can_import(config: InitConfig) -> Result<(), DbError> {
-        Self::mem_test_db().await.truncate_and_fit_from(Some(config)).await
+        Self::preflight(config).await.map(|_| ()).map_err(|e| e.source)
     }
+
+    /// Return the normalized candidate so upload and startup use the same values.
+    pub async fn prepare_init_config(config: InitConfig) -> Result<InitConfig, InitConfigError> {
+        Self::preflight(config).await.map_err(SnapshotError::into_init_error)
+    }
+
+    async fn preflight(config: InitConfig) -> Result<InitConfig, SnapshotError> {
+        Self::in_memory().await?.replace_snapshot(config, || Ok(())).await
+    }
+}
+
+// Check whole collections and service-level references without contacting
+// providers, changing account state or running background jobs.
+fn validate_collections(cfg: &InitConfig) -> Result<(), SnapshotError> {
+    use crate::validator::reject;
+    use landscape_common::domain::{
+        cert::{
+            CertConfigError,
+            order::{CertType, ChallengeType},
+        },
+        ddns::{DdnsConfigError, DdnsSource},
+        device::{EnrolledDeviceConfigError, validate_static_ipv6_suffix},
+        lan::ipv6::validate_global_prefix_conflicts,
+        wan::shaper::error::WanShaperConfigError,
+    };
+    use std::collections::HashSet;
+
+    // The global checker compares every pair, including pairs in the existing slice.
+    if let Some((first, others)) = cfg.lan_ipv6s.split_first() {
+        validate_global_prefix_conflicts(first, others, None)
+            .map_err(|e| SnapshotError::prefix_conflict(&cfg.lan_ipv6s, e))?;
+    }
+
+    let accounts: HashSet<_> = cfg.cert_accounts.iter().map(|a| a.id).collect();
+    let profiles: HashSet<_> = cfg.dns_provider_profiles.iter().map(|p| p.id).collect();
+    let devices: HashSet<_> = cfg.enrolled_devices.iter().map(|d| d.id).collect();
+    let links: HashSet<_> = cfg.wan_links.iter().map(|l| l.id).collect();
+    for (i, device) in cfg.enrolled_devices.iter().enumerate() {
+        if let Some(ipv6) = device.ipv6 {
+            validate_static_ipv6_suffix(ipv6)
+                .map_err(|e| SnapshotError::at(format!("enrolled_devices[{i}].ipv6"), reject(e)))?;
+        }
+    }
+    for (i, shaper) in cfg.wan_link_shapers.iter().enumerate() {
+        if !links.contains(&shaper.link_id) {
+            return Err(SnapshotError::at(
+                format!("wan_link_shapers[{i}].link_id"),
+                reject(WanShaperConfigError::UnknownReference { link_id: shaper.link_id }),
+            ));
+        }
+    }
+    for (i, cert) in cfg.certs.iter().enumerate() {
+        if let CertType::Acme(acme) = &cert.cert_type {
+            if !accounts.contains(&acme.account_id) {
+                return Err(SnapshotError::at(
+                    format!("certs[{i}].cert_type.account_id"),
+                    reject(CertConfigError::AccountNotFound(acme.account_id)),
+                ));
+            }
+            if let ChallengeType::Dns { provider_profile_id } = acme.challenge_type
+                && !profiles.contains(&provider_profile_id)
+            {
+                return Err(SnapshotError::at(
+                    format!("certs[{i}].cert_type.challenge_type.dns.provider_profile_id"),
+                    reject(CertConfigError::DnsProviderProfileNotFound(provider_profile_id)),
+                ));
+            }
+        }
+    }
+    for (i, job) in cfg.ddns_jobs.iter().enumerate() {
+        if !profiles.contains(&job.provider_profile_id) {
+            return Err(SnapshotError::at(
+                format!("ddns_jobs[{i}].provider_profile_id"),
+                reject(DdnsConfigError::ProviderProfileNotFound(job.provider_profile_id)),
+            ));
+        }
+        for (j, source) in job.sources.iter().enumerate() {
+            if let DdnsSource::EnrolledDevice { device_id, .. } = source
+                && !devices.contains(device_id)
+            {
+                return Err(SnapshotError::at(
+                    format!("ddns_jobs[{i}].sources[{j}].device_id"),
+                    reject(EnrolledDeviceConfigError::NotFound(*device_id)),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 macro_rules! truncate_tables_reverse {
@@ -179,30 +287,63 @@ macro_rules! define_store {
                 }
             )*
 
-            async fn import_init_config_in_transaction(
-                txn: &DatabaseTransaction,
-                cfg: InitConfig,
-            ) -> Result<(), DbError> {
-                // Imports insert active models directly, bypassing checked_upsert.
-                for iface in &cfg.ifaces {
-                    iface.validate()?;
+            fn prepare_snapshot(cfg: &mut InitConfig) -> Result<(), SnapshotError> {
+                crate::enrolled_device::tag::prepare_import(cfg)?;
+                for iface in &mut cfg.ifaces {
+                    if cfg.container_networks.iter().any(|n| n.bridge_name == iface.name) {
+                        iface.lifecycle = landscape_common::domain::iface::IfaceLifecycle::External;
+                    }
                 }
-                crate::wan_link::repository::validate_carrier_bindings(&cfg.wan_links)?;
-                for route in &cfg.static_routes {route.validate()?;}
-                crate::lan_network::orphan::replace(txn, cfg.orphan_lan_services).await?;
+                crate::lan_network::repository::restore_legacy_lan_zones(cfg);
+                // Validate before conversion to active models (e.g. DHCP mask arithmetic).
+                $(
+                    for (i, item) in cfg.$init_field.iter().enumerate() {
+                        ValidatableConfig::validate(item)
+                            .map_err(|e| SnapshotError::item(stringify!($init_field), i, e.into()))?;
+                    }
+                )*
+                let vlans = crate::iface::repository::validate_vlan_parents(cfg)?;
+                crate::wan_link::repository::validate_carrier_bindings(&cfg.wan_links, &vlans)?;
+                validate_collections(cfg)
+            }
+
+            async fn import_init_config_in_transaction(
+                &self,
+                txn: &DatabaseTransaction,
+                cfg: &mut InitConfig,
+            ) -> Result<(), SnapshotError> {
+                crate::lan_network::detach::before_import(txn).await?;
+                crate::lan_network::orphan::replace(txn, cfg.orphan_lan_services.clone()).await
+                    .map_err(|e| SnapshotError::at("orphan_lan_services", e))?;
                 truncate_tables_reverse!(
                     txn,
                     $( $store_name : ($repo_type, $init_field), )*
                 );
 
+                // WAN links precede every domain that normalizes a link name by UUID.
                 $(
-                    for each_config in cfg.$init_field {
+                    let repo = self.$store_name();
+                    for (i, item) in cfg.$init_field.iter_mut().enumerate() {
+                        let at = |e| SnapshotError::item(stringify!($init_field), i, e);
+                        repo.normalize(txn, item).await.map_err(at)?;
                         let active_model: <$repo_type as crate::repository::Repository>::ActiveModel =
-                            each_config.into();
-                        active_model.insert(txn).await.map_err(DbError::database)?;
+                            item.clone().into();
+                        active_model.insert(txn).await.map_err(DbError::database).map_err(at)?;
                     }
                 )*
-                Ok(())
+                // Only the complete snapshot can resolve forward references (e.g. NAT -> device).
+                $(
+                    let repo = self.$store_name();
+                    for (i, item) in cfg.$init_field.iter().enumerate() {
+                        let at = |e| SnapshotError::item(stringify!($init_field), i, e);
+                        repo.check_zone(txn, item).await.map_err(at)?;
+                        repo.validate_snapshot(txn, item).await.map_err(at)?;
+                    }
+                )*
+                // Check individual references first so a missing network points
+                // to the service that references it, with its original index.
+                crate::lan_network::repository::validate_import(txn).await
+                    .map_err(|e| SnapshotError::at("lan_networks", e))
             }
 
             pub async fn truncate_and_fit_from_before_commit<F>(
@@ -213,19 +354,30 @@ macro_rules! define_store {
             where
                 F: FnOnce() -> Result<(), DbError>,
             {
+                self.replace_snapshot(config, before_commit).await.map(|_| ()).map_err(|e| e.source)
+            }
+
+            async fn replace_snapshot<F>(
+                &self,
+                mut config: InitConfig,
+                before_commit: F,
+            ) -> Result<InitConfig, SnapshotError>
+            where
+                F: FnOnce() -> Result<(), DbError>,
+            {
+                Self::prepare_snapshot(&mut config)?;
                 let txn = self.database.begin().await.map_err(DbError::database)?;
                 let result = async {
-                    Self::import_init_config_in_transaction(&txn, config).await?;
-                    crate::lan_network::repository::validate_import(&txn).await?;
+                    self.import_init_config_in_transaction(&txn, &mut config).await?;
                     before_commit()?;
-                    Ok::<(), DbError>(())
+                    Ok::<(), SnapshotError>(())
                 }
                 .await;
 
                 match result {
                     Ok(()) => {
                         txn.commit().await.map_err(DbError::database)?;
-                        Ok(())
+                        Ok(config)
                     }
                     Err(e) => {
                         if let Err(rollback_err) = txn.rollback().await {
@@ -269,6 +421,7 @@ define_store!(
     static_nat_mapping_v6_store: (StaticNatMappingV6Repository, static_nat_mappings_v6),
     dns_redirect_rule_store: (DNSRedirectRuleRepository, dns_redirects),
     dns_upstream_config_store: (DnsUpstreamRepository, dns_upstream_configs),
+    device_tag_store: (DeviceTagRepository, device_tags),
     enrolled_device_store: (EnrolledDeviceRepository, enrolled_devices),
     lan_ipv6_v2_service_store: (LanIPv6V2ServiceRepository, lan_ipv6s),
     cert_account_store: (CertAccountRepository, cert_accounts),
@@ -309,6 +462,9 @@ impl LandscapeDBServiceProvider {
 }
 
 #[cfg(test)]
+mod import_tests;
+
+#[cfg(test)]
 mod tests {
     use landscape_common::database::error::DbError;
     use landscape_common::database::store::ConfigStore;
@@ -322,6 +478,7 @@ mod tests {
     fn wan_link(id: &str, attach: &str, chain: u16) -> WanLinkConfig {
         let mut link: WanLinkConfig = serde_json::from_value(serde_json::json!({
             "id": id,
+            "session": {},
             "attach_iface_name": attach,
         }))
         .unwrap();
@@ -391,6 +548,13 @@ mod tests {
     pub async fn import_allocates_distinct_chain_ids_for_duplicate_values() {
         let provider = LandscapeDBServiceProvider::mem_test_db().await;
         let init_config = InitConfig {
+            ifaces: ["wan0", "wan1"]
+                .into_iter()
+                .map(|name| {
+                    serde_json::from_value(serde_json::json!({"name": name, "zone_type": "wan"}))
+                        .unwrap()
+                })
+                .collect(),
             wan_links: vec![
                 wan_link("0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0001", "wan0", 5),
                 wan_link("0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0002", "wan1", 5),

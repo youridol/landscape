@@ -7,7 +7,7 @@ pub use error::InitConfigError;
 use crate::domain::cert::account::CertAccountConfig;
 use crate::domain::cert::order::CertConfig;
 use crate::domain::ddns::DdnsJob;
-use crate::domain::device::EnrolledDevice;
+use crate::domain::device::{DeviceTag, EnrolledDevice};
 use crate::domain::dns::config::DnsUpstreamConfig;
 use crate::domain::dns::provider_profile::DnsProviderProfile;
 use crate::domain::dns::redirect::DNSRedirectRule;
@@ -36,7 +36,8 @@ use crate::system::container::{Container, ContainerNetwork};
 /// Boot/import config snapshot.
 ///
 /// Only configs exported by the current version are accepted; no
-/// cross-version compatibility. Unknown sections are ignored on load.
+/// cross-version compatibility. File imports also check for unknown fields
+/// before applying defaults and persisting the normalized snapshot.
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct InitConfig {
@@ -88,6 +89,8 @@ pub struct InitConfig {
     pub dns_redirects: Vec<DNSRedirectRule>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dns_upstream_configs: Vec<DnsUpstreamConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub device_tags: Vec<DeviceTag>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub enrolled_devices: Vec<EnrolledDevice>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

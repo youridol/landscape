@@ -15,7 +15,8 @@ async fn setup() -> LanNetworkService {
     let db = LandscapeDBServiceProvider::mem_test_db().await;
     let mut port = NetworkIfaceConfig::crate_bridge("p0".into(), Some(IfaceZoneType::Lan));
     port.create_dev_type = CreateDevType::NoNeedToCreate;
-    db.iface_store().checked_upsert(port).await.unwrap();
+    port.lifecycle = landscape_common::domain::iface::IfaceLifecycle::External;
+    db.iface_store().insert(port).await.unwrap();
     LanNetworkService::new(&db)
 }
 
@@ -160,6 +161,88 @@ fn ip(command: &str) {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "requires CAP_NET_ADMIN, /dev/net/tun and iproute2 in a private network namespace"]
+async fn incompatible_direct_lan_is_isolated_and_recovers_on_replacement() -> Result<()> {
+    use landscape_common::error::LdApiErrorInfo;
+    assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+    let service = setup().await;
+    let direct = |name: &str, routing: bool| -> CreateLanNetworkConfig {
+        serde_json::from_value(json!({
+            "mode": {"t":"interface","iface_name":name}, "enable_routing":routing
+        }))
+        .unwrap()
+    };
+    ip("link add p0 type dummy");
+    ip("link set p0 up");
+    let good = service.create(direct("p0", true)).await?;
+    ip("tuntap add dev tun0 mode tun");
+    let err = service.create(direct("tun0", false)).await.unwrap_err();
+    assert_eq!(err.error_id(), "lan_network.unsupported_interface");
+    let mut edit = good.clone();
+    edit.mode = direct("tun0", true).mode;
+    assert_eq!(service.update(edit).await.unwrap_err().error_id(), err.error_id());
+    assert_eq!(service.get(good.id).await?, good);
+
+    // Simulate a migrated binding, including the routing-disabled case.
+    let saved = service.networks.insert(direct("tun0", false).into()).await?.new;
+    let boot = service.initialize(MAC).await?.unwrap();
+    assert!(boot.missing_ifaces.is_empty());
+    assert!(boot.state.unsupported_ifaces.contains("tun0"));
+    assert!(boot.state.gateway(&saved).is_none());
+    let index = boot.state.gateway(&good).unwrap().index;
+    assert_eq!(service.get(saved.id).await?, saved);
+    service.delete(saved.id).await?;
+
+    // An offline interface may be configured before its link type is known.
+    ip("tuntap del dev tun0 mode tun");
+    let offline = service.create(direct("tun0", true)).await?;
+    assert!(service.reconcile(MAC).await?.missing_ifaces.contains("tun0"));
+    ip("tuntap add dev tun0 mode tun");
+    let networks = service.list().await?;
+    let live = lan_switch::live_lans(&networks).await?.unwrap();
+    assert!(live.unsupported_ifaces.contains("tun0"));
+    let update = service.reconcile(MAC).await?;
+    assert_eq!(update.state, live);
+    assert!(update.missing_ifaces.is_empty());
+    let members = build_member_configs(&live, &networks)?;
+    assert_eq!(members.keys().copied().collect::<Vec<_>>(), vec![index]);
+
+    // TAP and TUN share a driver. Only TAP carries Ethernet frames.
+    ip("tuntap del dev tun0 mode tun");
+    ip("tuntap add dev tun0 mode tap");
+    let restored = service.reconcile(MAC).await?;
+    assert!(restored.state.unsupported_ifaces.is_empty());
+    assert!(restored.state.gateway(&offline).is_some());
+    assert_eq!(restored.state.gateway(&good).unwrap().index, index);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires CAP_NET_ADMIN, private network namespace and iproute2"]
+async fn direct_lan_checks_external_vlan_parent_on_create_and_update() -> Result<()> {
+    assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+    let service = setup().await;
+    let mut wan = NetworkIfaceConfig::crate_bridge("wan0".into(), Some(IfaceZoneType::Wan));
+    wan.create_dev_type = CreateDevType::NoNeedToCreate;
+    wan.lifecycle = landscape_common::domain::iface::IfaceLifecycle::External;
+    service.ifaces.insert(wan).await?;
+    ip("link add wan0 type dummy");
+    ip("link add p0 type dummy");
+    ip("link add link wan0 name blocked type vlan id 41");
+    ip("link add link p0 name allowed type vlan id 41");
+    let direct = |name: &str| -> CreateLanNetworkConfig {
+        serde_json::from_value(json!({"mode":{"t":"interface","iface_name":name}})).unwrap()
+    };
+    assert!(service.create(direct("blocked")).await.is_err());
+    let mut lan = service.create(direct("allowed")).await?;
+    lan.mode = direct("blocked").mode;
+    assert!(service.update(lan.clone()).await.is_err());
+    assert_eq!(service.get(lan.id).await?.iface_name(), "allowed");
+    assert!(service.ifaces.find_by_id("allowed".into()).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "requires CAP_NET_ADMIN, private network namespace and iproute2"]
 async fn startup_uses_network_members_and_only_creates_svis() -> Result<()> {
     assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
@@ -170,7 +253,8 @@ async fn startup_uses_network_members_and_only_creates_svis() -> Result<()> {
     let guest = service.create(network(20)).await?;
     let mut port = NetworkIfaceConfig::crate_bridge("p0".into(), Some(IfaceZoneType::Lan));
     port.create_dev_type = CreateDevType::NoNeedToCreate;
-    db.iface_store().checked_upsert(port).await?;
+    port.lifecycle = landscape_common::domain::iface::IfaceLifecycle::External;
+    db.iface_store().insert(port).await?;
     service.save_member(office.id, "p0".into(), false, None).await?;
     service.save_member(guest.id, "p0".into(), true, None).await?;
     ip("link add p0 type dummy");
@@ -192,7 +276,7 @@ async fn hotplug_restores_vlan_member_after_parent_appears() -> Result<()> {
     let service = LanNetworkService::new(&db);
     let office = service.create(network(30)).await?;
     db.iface_store()
-        .checked_upsert(NetworkIfaceConfig::create_vlan(
+        .insert(NetworkIfaceConfig::create_vlan(
             "p0.10".into(),
             "p0".into(),
             10,
@@ -200,12 +284,18 @@ async fn hotplug_restores_vlan_member_after_parent_appears() -> Result<()> {
         ))
         .await?;
     service.save_member(office.id, "p0.10".into(), false, None).await?;
+    let mut external =
+        NetworkIfaceConfig::create_vlan("p0.20".into(), "p0".into(), 20, Some(IfaceZoneType::Lan));
+    external.lifecycle = landscape_common::domain::iface::IfaceLifecycle::External;
+    db.iface_store().insert(external).await?;
+    service.save_member(office.id, "p0.20".into(), false, None).await?;
     let boot = service.initialize(MAC).await?.unwrap();
     assert!(boot.missing_ifaces.contains("p0.10"));
     ip("link add p0 type dummy");
     ip("link set p0 up");
     let restored = service.reconcile(MAC).await?;
-    assert!(restored.missing_ifaces.is_empty());
+    assert!(restored.missing_ifaces.contains("p0.20"));
+    assert!(crate::get_iface_by_name("p0.20").await.is_none());
     assert!(restored.state.ports["p0.10"].vlans.contains_key(&30));
     assert!(!restored.state.ports.contains_key("p0"));
     assert_eq!(boot.state.interfaces, restored.state.interfaces);
@@ -244,19 +334,33 @@ async fn upgrade_keeps_original_bridges_and_direct_nics() -> Result<()> {
     let lan = service.update(lan).await?;
     let old = crate::get_iface_by_name("br_lan").await.unwrap().index;
     assert!(service.initialize(MAC).await.is_err());
+    assert!(service.networks.pending_legacy_bridges().await?.contains_key(&lan.id));
     assert_eq!(crate::get_iface_by_name("other").await.unwrap().index, other);
     ip("link set p1 nomaster");
     for _ in 0..2 {
         let update = service.initialize(MAC).await?.unwrap();
         assert!(lan_switch::snapshot().await?.is_none());
         assert_eq!(update.state.gateway(&lan).unwrap().index, old);
-        assert_eq!(crate::get_iface_by_name("foreign").await.unwrap().index, foreign);
+        let live = crate::get_iface_by_name("foreign").await.unwrap();
+        assert_eq!(live.index, foreign);
+        assert_eq!(live.controller_id, Some(old));
         assert!(crate::get_iface_by_name("cold").await.is_some());
         let configs = build_member_configs(&update.state, &service.list().await?)?;
         assert_eq!(configs.len(), 2);
         assert_eq!(configs[&old].native.unwrap().lan_vid, 0);
         assert_eq!(configs[&old].native.unwrap().svi_ifindex, old);
     }
+    assert!(service.networks.pending_legacy_bridges().await?.is_empty());
+
+    // A later unmarked bridge with the same name cannot inherit the upgrade grant.
+    ip("link del br_lan");
+    ip("link add br_lan type bridge");
+    ip("link set foreign master br_lan");
+    let replacement = crate::get_iface_by_name("br_lan").await.unwrap().index;
+    let restarted = LanNetworkService::new(&db);
+    assert!(restarted.initialize(MAC).await.is_err());
+    assert_eq!(crate::get_iface_by_name("p0").await.unwrap().controller_id, None);
+    assert_eq!(crate::get_iface_by_name("foreign").await.unwrap().controller_id, Some(replacement));
     Ok(())
 }
 
@@ -296,6 +400,73 @@ async fn member_configs_use_live_svis_and_only_enabled_routes() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "requires CAP_NET_ADMIN, private network namespace and iproute2"]
+async fn upgrade_retries_member_removal_before_first_bridge_adoption() -> Result<()> {
+    assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("upgrade.sqlite");
+    landscape_database::lan_network::test_support::create_legacy_lan_db(&path).await?;
+    let db = LandscapeDBServiceProvider::file_test_db(&path).await;
+    let service = LanNetworkService::new(&db);
+    let lan = service.list().await?.into_iter().find(|n| n.name == "br_lan").unwrap();
+    ip("link add br_lan type bridge");
+    for name in ["p0", "p1", "foreign"] {
+        ip(&format!("link add {name} type dummy"));
+        ip(&format!("link set {name} master br_lan"));
+    }
+    let index = crate::get_iface_by_name("br_lan").await.unwrap().index;
+    service.remove_member(lan.id, "p0".into()).await?;
+    // A normal apply cannot adopt an unmarked bridge. It must preserve the request.
+    assert!(service.reconcile(MAC).await.is_err());
+    assert_eq!(service.networks.pending_detaches().await?.len(), 1);
+    assert_eq!(crate::get_iface_by_name("p0").await.unwrap().controller_id, Some(index));
+    service.initialize(MAC).await?;
+    assert!(service.networks.pending_detaches().await?.is_empty());
+    assert_eq!(crate::get_iface_by_name("p0").await.unwrap().controller_id, None);
+    for name in ["p1", "foreign"] {
+        assert_eq!(crate::get_iface_by_name(name).await.unwrap().controller_id, Some(index));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires CAP_NET_ADMIN, private network namespace and iproute2"]
+async fn import_before_first_adoption_checks_original_network_and_bridge_name() -> Result<()> {
+    use landscape_common::domain::init::InitConfig;
+    assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+    for external in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("upgrade.sqlite");
+        landscape_database::lan_network::test_support::create_legacy_lan_db(&path).await?;
+        let db = LandscapeDBServiceProvider::file_test_db(&path).await;
+        let service = LanNetworkService::new(&db);
+        let mut old = service.list().await?.into_iter().find(|n| n.name == "br_lan").unwrap();
+        ip("link add br_lan type bridge");
+        ip("link add p0 type dummy");
+        ip("link set p0 master br_lan");
+        let index = crate::get_iface_by_name("br_lan").await.unwrap().index;
+        let mut snapshot = InitConfig::default();
+        if external {
+            old.id = Uuid::new_v4();
+            old.mode =
+                LanNetworkMode::Interface { iface_name: "br_lan".into(), create_bridge: false };
+            snapshot.lan_networks.push(old);
+        }
+        db.truncate_and_fit_from(Some(snapshot)).await?;
+        service.initialize(MAC).await?;
+        assert_eq!(
+            crate::get_iface_by_name("p0").await.unwrap().controller_id,
+            external.then_some(index)
+        );
+        assert!(service.networks.pending_detaches().await?.is_empty());
+        assert!(service.networks.pending_legacy_bridges().await?.is_empty());
+        ip("link del p0");
+        ip("link del br_lan");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "requires BPF, CAP_NET_ADMIN, a private network namespace and iproute2"]
 async fn member_tc_tracks_route_changes_and_link_recreation() -> Result<()> {
     fn tc(args: &str) -> String {
@@ -317,7 +488,8 @@ async fn member_tc_tracks_route_changes_and_link_recreation() -> Result<()> {
     for name in ["p0", "p1"] {
         let mut iface = NetworkIfaceConfig::crate_bridge(name.into(), Some(IfaceZoneType::Lan));
         iface.create_dev_type = CreateDevType::NoNeedToCreate;
-        db.iface_store().checked_upsert(iface).await?;
+        iface.lifecycle = landscape_common::domain::iface::IfaceLifecycle::External;
+        db.iface_store().insert(iface).await?;
         service.save_member(home.id, name.into(), false, None).await?;
         ip(&format!("link add {name} type dummy"));
     }
@@ -419,5 +591,107 @@ async fn external_bridge_and_its_ports_survive_lan_removal() -> Result<()> {
     let ports =
         std::process::Command::new("ip").args(["link", "show", "master", "docker0"]).output()?;
     assert!(String::from_utf8(ports.stdout)?.contains("outside"));
+    Ok(())
+}
+
+fn managed_bridge(name: &str) -> CreateLanNetworkConfig {
+    serde_json::from_value(json!({"mode":{"t":"interface","iface_name":name,"create_bridge":true}}))
+        .unwrap()
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires CAP_NET_ADMIN, private network namespace and iproute2"]
+async fn managed_bridge_preserves_foreign_ports_across_moves_restart_and_removal() -> Result<()> {
+    assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+    let service = setup().await;
+    ip("link add p0 type dummy");
+    let lan = service.create(managed_bridge("office")).await?;
+    let second = service.create(managed_bridge("guest")).await?;
+    let member = service.save_member(lan.id, "p0".into(), false, None).await?;
+    service.reconcile(MAC).await?;
+    let office = crate::get_iface_by_name("office").await.unwrap().index;
+    ip("link add veth123 type veth peer name peer");
+    ip("link set veth123 master office");
+    assert!(!service.reconcile(MAC).await?.changed);
+    assert!(service.delete(lan.id).await.err().unwrap().to_string().contains("veth123"));
+    let mut rename = lan.clone();
+    rename.mode = managed_bridge("renamed").mode;
+    assert!(service.update(rename).await.is_err());
+    assert_eq!(service.get(lan.id).await?, lan);
+    service
+        .replace_iface_memberships(
+            "p0",
+            &BTreeMap::from([(lan.id, member.update_at)]),
+            &BTreeMap::from([(second.id, false)]),
+        )
+        .await?;
+    // Restart between committing the move and touching the kernel.
+    let service = LanNetworkService::new(&service.db);
+    service.initialize(MAC).await?;
+    assert!(service.networks.pending_detaches().await?.is_empty());
+    let guest = crate::get_iface_by_name("guest").await.unwrap().index;
+    assert_eq!(crate::get_iface_by_name("p0").await.unwrap().controller_id, Some(guest));
+    assert_eq!(crate::get_iface_by_name("veth123").await.unwrap().controller_id, Some(office));
+    service.remove_member(second.id, "p0".into()).await?;
+    ip("link set p0 nomaster");
+    ip("link set p0 master office");
+    service.reconcile(MAC).await?;
+    assert_eq!(crate::get_iface_by_name("p0").await.unwrap().controller_id, Some(office));
+    // Simulate an out-of-band change (e.g. a snapshot replacement) bypassing API checks.
+    service.networks.delete_network(lan.id).await?;
+    service.reconcile(MAC).await?;
+    assert_eq!(crate::get_iface_by_name("veth123").await.unwrap().controller_id, Some(office));
+    ip("link set p0 nomaster");
+    ip("link del veth123");
+    service.reconcile(MAC).await?;
+    assert!(crate::get_iface_by_name("office").await.is_none());
+    service.save_member(second.id, "p0".into(), false, None).await?;
+    service.reconcile(MAC).await?;
+    service.delete(second.id).await?;
+    service.reconcile(MAC).await?;
+    assert!(crate::get_iface_by_name("guest").await.is_none());
+    assert_eq!(crate::get_iface_by_name("p0").await.unwrap().controller_id, None);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires CAP_NET_ADMIN, private network namespace and iproute2"]
+async fn switch_detaches_unconfigured_ports_on_reconcile_and_startup() -> Result<()> {
+    assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+    let service = setup().await;
+    ip("link add p0 type dummy");
+    let first = service.create(network(10)).await?;
+    let second = service.create(network(20)).await?;
+    service.save_member(first.id, "p0".into(), false, None).await?;
+    service.save_member(second.id, "p0".into(), true, None).await?;
+    service.reconcile(MAC).await?;
+    service.delete(first.id).await?;
+    assert!(service.networks.pending_detaches().await?.is_empty());
+    let state = service.reconcile(MAC).await?.state;
+    assert_eq!(state.ports["p0"].vlans.len(), 1);
+    assert!(state.ports["p0"].vlans.contains_key(&20));
+    service.remove_member(second.id, "p0".into()).await?;
+    service.save_member(second.id, "p0".into(), true, None).await?;
+    assert!(!service.reconcile(MAC).await?.changed);
+    ip("link add unknown type veth peer name peer");
+    let index = crate::get_iface_by_name("unknown").await.unwrap().index;
+    for startup in [false, true] {
+        ip("link set unknown master ld_sw");
+        let update = if startup {
+            service.initialize(MAC).await?.unwrap()
+        } else {
+            service.reconcile(MAC).await?
+        };
+        assert!(update.changed);
+        assert_eq!(update.state, state);
+        let live = crate::get_iface_by_name("unknown").await.unwrap();
+        assert_eq!(live.index, index);
+        assert_eq!(live.controller_id, None);
+        assert!(!service.reconcile(MAC).await?.changed);
+    }
+    service.remove_member(second.id, "p0".into()).await?;
+    assert!(service.networks.pending_detaches().await?.is_empty());
+    service.initialize(MAC).await?;
+    assert_eq!(crate::get_iface_by_name("p0").await.unwrap().controller_id, None);
     Ok(())
 }

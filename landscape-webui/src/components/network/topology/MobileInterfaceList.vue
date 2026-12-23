@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { wanLinkEnabled } from "@/lib/network/wan/wan_link";
 import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useThemeVars } from "naive-ui";
@@ -15,7 +16,6 @@ import {
 } from "@/stores/network/iface_node";
 import type { NetDev } from "@/lib/network/dev";
 import TopologyDetailDrawer from "./TopologyDetailDrawer.vue";
-import PPPDCreateConfigModal from "@/components/network/pppd/CreatePPPDConfigModal.vue";
 
 const { t } = useI18n();
 const theme = useThemeVars();
@@ -25,10 +25,6 @@ const selectedIndex = ref<number>();
 const selected = computed(() =>
   devices.value.find((dev) => dev.index === selectedIndex.value),
 );
-const virtualLink = computed(() =>
-  selected.value?.virtual ? selected.value.wan_link : undefined,
-);
-
 function close() {
   selectedIndex.value = undefined;
 }
@@ -57,7 +53,7 @@ function role(dev: NetDev) {
 function status(dev: NetDev) {
   if (dev.virtual)
     return t(
-      dev.wan_link?.v4.enable
+      dev.wan_link && wanLinkEnabled(dev.wan_link)
         ? "pppoe.status_not_dialed"
         : "pppoe.status_disabled",
     );
@@ -121,18 +117,7 @@ function status(dev: NetDev) {
       <n-icon class="open-icon" :component="ChevronRightIcon" />
     </button>
   </section>
-  <TopologyDetailDrawer
-    :node="selected?.virtual ? undefined : selected"
-    @close="close"
-  />
-  <PPPDCreateConfigModal
-    v-if="virtualLink"
-    :show="true"
-    :attach_iface_name="virtualLink.attach_iface_name"
-    :origin_value="virtualLink"
-    @update:show="!$event && close()"
-    @refresh="refresh"
-  />
+  <TopologyDetailDrawer :node="selected" @close="close" />
 </template>
 
 <style scoped>

@@ -8,7 +8,7 @@ test("failover reuses weights as priorities without changing target order", asyn
     id: `00000000-0000-4000-8000-00000000000${i + 1}`,
     attach_iface_name: "wan" + i,
     name,
-    kind: { t: "ethernet" },
+    session: { kind: { t: "ethernet" } },
   }));
   const targets = links.map((link, i) => ({
     target: { t: "interface" as const, link_id: link.id },
@@ -30,17 +30,19 @@ test("failover reuses weights as priorities without changing target order", asyn
   await page.route("**/api/v1/docker/containers", (route) =>
     route.fulfill({ json: { data: [] } }),
   );
-  await page.route("**/api/v1/flow/rules", (route) => {
-    if (route.request().method() === "POST") {
-      flow = route.request().postDataJSON();
-      return route.fulfill({ json: { data: flow } });
-    }
-    return route.fulfill({ json: { data: [flow] } });
-  });
-  await page.route("**/api/v1/flow/rules/" + flow.id, (route) =>
-    route.fulfill({ json: { data: flow } }),
+  await page.route("**/api/v1/flow/rules", (route) =>
+    route.fulfill({ json: { data: [flow] } }),
   );
+  await page.route("**/api/v1/flow/rules/" + flow.id, (route) => {
+    if (route.request().method() === "PUT")
+      flow = route.request().postDataJSON();
+    return route.fulfill({ json: { data: flow } });
+  });
   await page.goto("/flow");
+  await expect(page.getByRole("link", { name: "Fiber" })).toHaveAttribute(
+    "href",
+    "/topology/physical?link=" + links[0].id,
+  );
   const edit = page.getByRole("button", { name: "Edit", exact: true });
   await edit.click();
   await expect(page.getByPlaceholder("Weight", { exact: true })).toHaveCount(2);
@@ -57,7 +59,9 @@ test("failover reuses weights as priorities without changing target order", asyn
   await page.getByText("Failover", { exact: true }).click();
   await help.hover();
   await expect(hcHint).toBeVisible();
-  await expect(page.getByText(/IPv6 follows IPv4 when possible/)).toBeVisible();
+  await expect(
+    page.getByText(/IPv4 and IPv6 fail over independently/),
+  ).toBeVisible();
   await expect(page.getByText(/Per-Destination: traffic/)).toBeHidden();
   await expect(priority.first()).toHaveValue("10");
   await expect(priority.last()).toHaveValue("20");

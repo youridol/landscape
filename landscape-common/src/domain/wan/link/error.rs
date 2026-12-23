@@ -19,9 +19,25 @@ pub enum WanLinkConfigError {
     #[api_error(id = "wan_link.unknown_reference", status = 422)]
     UnknownReference { link_id: ConfigId },
 
+    #[error("WAN link '{link}' is still in use by {references}")]
+    #[api_error(id = "wan_link.in_use", status = 409)]
+    InUse { link: String, references: String },
+
     #[error("Attach interface name must not be empty")]
     #[api_error(id = "wan_link.empty_attach_iface", status = 422)]
     EmptyAttachIface,
+
+    #[error("Invalid or reserved WAN interface name '{iface_name}'")]
+    #[api_error(id = "wan_link.invalid_attach_iface", status = 422)]
+    InvalidAttachIface { iface_name: String },
+
+    #[error("Static WAN IPv4 address {ip} must differ from its gateway")]
+    #[api_error(id = "wan_link.gateway_equals_address", status = 422)]
+    GatewayEqualsAddress { ip: std::net::Ipv4Addr },
+
+    #[error("Static WAN IPv4 address {ip} is also assigned to a LAN")]
+    #[api_error(id = "wan_link.lan_address_conflict", status = 409)]
+    LanAddressConflict { ip: std::net::Ipv4Addr },
 
     #[error("link_chain_id ({chain_id}) must be 0 (unassigned) or between {min} and {max}")]
     #[api_error(id = "wan_link.invalid_chain_id", status = 422)]
@@ -32,7 +48,7 @@ pub enum WanLinkConfigError {
     EmptyPppIface,
 
     #[error(
-        "Invalid PPPoE interface name '{iface_name}' (1..={max_len} ASCII letters, digits, '-' or '_', without surrounding whitespace)"
+        "Invalid or reserved PPPoE interface name '{iface_name}' (1..={max_len} ASCII letters, digits, '-' or '_', without surrounding whitespace)"
     )]
     #[api_error(id = "wan_link.invalid_ppp_iface", status = 422)]
     InvalidPppIface { iface_name: String, max_len: usize },
@@ -60,10 +76,6 @@ pub enum WanLinkConfigError {
     #[error("clamp_size ({clamp_size}) must be between 536 and 1500")]
     #[api_error(id = "wan_link.invalid_mss_clamp_size", status = 422)]
     InvalidMssClampSize { clamp_size: u16 },
-
-    #[error("Health check ICMP targets must be IPv4 addresses")]
-    #[api_error(id = "wan_link.health_check.ipv6_unsupported", status = 422)]
-    HealthCheckIpv6Unsupported,
 
     #[error("Health check enabled but nothing to probe: set targets or probe_gateway")]
     #[api_error(id = "wan_link.health_check.nothing_to_probe", status = 422)]
@@ -134,6 +146,10 @@ pub enum WanLinkConfigError {
     #[error("QinQ outer_tpid (0x{tpid:04x}) must be 0x88a8 (802.1ad) or 0x8100 (802.1Q)")]
     #[api_error(id = "wan_link.vlan.invalid_tpid", status = 422)]
     InvalidVlanTpid { tpid: u16 },
+
+    #[error("VLAN interface '{iface_name}' requires a WAN link without additional VLAN tags")]
+    #[api_error(id = "wan_link.vlan.nested", status = 422)]
+    NestedVlan { iface_name: String },
 
     #[error(
         "Native VLAN on WAN link is not supported in PPPD mode; attach PPPD to a kernel VLAN interface instead"

@@ -42,8 +42,8 @@ pub struct WanLinkConfig {
     /// Pure remark; the reference key is the uuid.
     #[serde(default)]
     pub name: String,
-    /// The kernel interface the link rides on. Always the underlying
-    /// physical attach iface; for pppd links the pppX device is carried in
+    /// The kernel interface the link rides on, including a standalone VLAN
+    /// interface. For pppd links the pppX device is carried in
     /// the `Pppd` variant's `ppp_iface_name` (see
     /// `RuntimeWanLinkConfig::section_iface_name`).
     pub attach_iface_name: String,
@@ -51,15 +51,13 @@ pub struct WanLinkConfig {
     #[serde(default)]
     #[cfg_attr(feature = "openapi", schema(required = false))]
     pub link_chain_id: u16,
-    #[serde(default)]
-    pub kind: WanLinkKind,
-    /// Optional native eBPF VLAN encapsulation (single 802.1Q or double QinQ).
+    /// Access protocol and address acquisition settings.
+    pub session: WanSessionConfig,
+    /// Optional native eBPF encapsulation (802.1Q or QinQ). Omit or use
+    /// `none` when the attach interface already handles VLAN tagging.
     #[serde(default)]
     pub vlan: WanLinkVlanConfig,
-    #[serde(default)]
-    pub v4: WanLinkV4Config,
-    #[serde(default)]
-    pub pd: WanLinkPdConfig,
+
     #[serde(default)]
     pub nat: WanLinkNatConfig,
     #[serde(default)]
@@ -71,6 +69,60 @@ pub struct WanLinkConfig {
     #[serde(default = "get_f64_timestamp")]
     #[cfg_attr(feature = "openapi", schema(required = false))]
     pub update_at: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct WanSessionConfig {
+    #[serde(default)]
+    pub kind: WanLinkKind,
+    #[serde(default)]
+    pub v4: WanLinkV4Config,
+    #[serde(default)]
+    pub pd: WanLinkPdConfig,
+}
+
+impl WanSessionConfig {
+    /// PPP always includes IPCP. Its v1 IPv4 switch controls the whole
+    /// connection, while Ethernet may acquire a PD prefix without IPv4.
+    pub fn active(&self) -> bool {
+        self.v4.enable || (matches!(self.kind, WanLinkKind::Ethernet) && self.pd.enable)
+    }
+
+    pub fn ipv4_active(&self) -> bool {
+        self.v4.enable && !matches!(self.ipv4_model(), WanLinkV4Model::Nothing)
+    }
+
+    pub fn active_static_ipv4(&self) -> Option<Ipv4Addr> {
+        match (&self.kind, &self.v4.model) {
+            (WanLinkKind::Ethernet, WanLinkV4Model::Static { ipv4, .. }) if self.v4.enable => *ipv4,
+            _ => None,
+        }
+    }
+
+    /// Retain the user's PD preference while a PPP connection is disabled.
+    pub fn pd_active(&self) -> bool {
+        self.active() && self.pd.enable
+    }
+
+    /// The access protocol determines how a PPP address is obtained.
+    pub fn ipv4_model(&self) -> WanLinkV4Model {
+        match self.kind {
+            WanLinkKind::Ethernet => self.v4.model.clone(),
+            _ => WanLinkV4Model::Ipcp { default_router: self.v4.model.default_router() },
+        }
+    }
+}
+
+impl WanLinkV4Model {
+    pub fn default_router(&self) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Ipcp { default_router }
+            | Self::Static { default_router, .. }
+            | Self::DhcpClient { default_router, .. } => *default_router,
+        }
+    }
 }
 
 impl LandscapeDBStore<Uuid> for WanLinkConfig {
@@ -86,21 +138,24 @@ impl LandscapeDBStore<Uuid> for WanLinkConfig {
 }
 
 impl WanLinkConfig {
-    /// True when the link has an acquisition/anchor intent.
-    /// - PPP kinds: gated by the service switch (`v4.enable`); PD cannot bring
-    ///   the session up on its own.
-    /// - Ethernet: v4 or PD (V6-only still anchors the attach iface).
-    pub fn active(&self) -> bool {
-        match &self.kind {
-            WanLinkKind::Pppd { .. } | WanLinkKind::PppoeNative { .. } => self.v4.enable,
-            WanLinkKind::Ethernet => self.v4.enable || self.pd.enable,
+    /// A kernel VLAN device already handles encapsulation in both directions.
+    pub fn validate_vlan_carrier(&self, is_vlan: bool) -> Result<(), WanLinkConfigError> {
+        if is_vlan && self.vlan.is_tagged() {
+            return Err(WanLinkConfigError::NestedVlan {
+                iface_name: self.attach_iface_name.clone(),
+            });
         }
+        Ok(())
+    }
+
+    pub fn active(&self) -> bool {
+        self.session.active()
     }
 
     /// The net iface this link's references mirror: the ppp device for
     /// pppd links, the attach iface otherwise.
     pub fn section_iface_name(&self) -> &str {
-        match &self.kind {
+        match &self.session.kind {
             WanLinkKind::Pppd { ppp_iface_name, .. } => ppp_iface_name,
             WanLinkKind::Ethernet | WanLinkKind::PppoeNative { .. } => &self.attach_iface_name,
         }
@@ -339,7 +394,7 @@ pub struct WanLinkHealthCheckConfig {
 pub enum WanHealthProbeConfig {
     /// ICMP echo bound to the section iface and source address.
     Icmp {
-        /// Probe targets; v1 accepts IPv4 only. Empty means only the
+        /// IPv4 and IPv6 targets are grouped by address family. Empty means only the
         /// gateway (if `probe_gateway`) is probed. At most
         /// [`MAX_HEALTH_TARGETS`] targets may be configured.
         #[serde(default)]
@@ -400,6 +455,19 @@ impl ValidatableConfig for WanLinkConfig {
         if self.attach_iface_name.is_empty() {
             return Err(WanLinkConfigError::EmptyAttachIface.into());
         }
+        if !crate::domain::iface::is_valid_port_name(&self.attach_iface_name) {
+            return Err(WanLinkConfigError::InvalidAttachIface {
+                iface_name: self.attach_iface_name.clone(),
+            }
+            .into());
+        }
+        if let Some(ip) = self.session.active_static_ipv4()
+            && let WanLinkV4Model::Static { default_router_ip: Some(gateway), .. } =
+                self.session.v4.model
+            && ip == gateway
+        {
+            return Err(WanLinkConfigError::GatewayEqualsAddress { ip }.into());
+        }
 
         if self.link_chain_id > LINK_CHAIN_ID_MAX {
             return Err(WanLinkConfigError::InvalidChainId {
@@ -410,7 +478,7 @@ impl ValidatableConfig for WanLinkConfig {
             .into());
         }
 
-        match &self.kind {
+        match &self.session.kind {
             WanLinkKind::Ethernet => {}
             WanLinkKind::Pppd { ppp_iface_name, peer_id, password, ac, plugin } => {
                 if self.vlan.is_tagged() {
@@ -473,7 +541,7 @@ impl ValidatableConfig for WanLinkConfig {
             }
         }
 
-        if let Some(expected_pd_len) = self.pd.expected_pd_len
+        if let Some(expected_pd_len) = self.session.pd.expected_pd_len
             && !(56..=64).contains(&expected_pd_len)
         {
             return Err(WanLinkConfigError::InvalidExpectedPdLen { len: expected_pd_len }.into());
@@ -491,9 +559,6 @@ impl ValidatableConfig for WanLinkConfig {
 
         let health = &self.health_check;
         let WanHealthProbeConfig::Icmp { targets, probe_gateway } = &health.probe;
-        if targets.iter().any(|target| !target.is_ipv4()) {
-            return Err(WanLinkConfigError::HealthCheckIpv6Unsupported.into());
-        }
         if health.enable && targets.is_empty() && !*probe_gateway {
             return Err(WanLinkConfigError::HealthCheckNothingToProbe.into());
         }
@@ -567,6 +632,7 @@ mod tests {
     fn minimal() -> WanLinkConfig {
         serde_json::from_value(serde_json::json!({
             "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
+            "session": {},
             "attach_iface_name": "eth0"
         }))
         .unwrap()
@@ -623,7 +689,7 @@ mod tests {
             targets: vec![IpAddr::V6(Ipv6Addr::LOCALHOST)],
             probe_gateway: false,
         };
-        assert!(config.validate().is_err(), "v6 targets are rejected in v1");
+        assert!(config.validate().is_ok(), "IPv6 probe targets are supported");
 
         let mut config = minimal();
         config.health_check.enable = true;

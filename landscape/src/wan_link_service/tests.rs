@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use arc_swap::ArcSwap;
@@ -22,6 +22,7 @@ use super::{
 fn link_config(nat_enable: bool) -> WanLinkConfig {
     serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
+        "session": {},
         "attach_iface_name": "eth0",
         "nat": { "enable": nat_enable }
     }))
@@ -48,7 +49,7 @@ fn live_config_compares_kind_variants_and_retries_a_failed_instance() {
     }))
     .unwrap();
     for kind in [pppd_kind("one"), native, WanLinkKind::Ethernet] {
-        cfg.kind = kind;
+        cfg.session.kind = kind;
         cfg.update_at += 1.0;
         assert!(updates.queue(&cfg));
         assert!(rx.has_changed().is_err());
@@ -116,13 +117,13 @@ async fn kind_restart_drains_the_old_run_and_starts_with_the_latest_save() {
     let old = tokio::time::timeout(timeout, started.recv()).await.unwrap().unwrap();
 
     let mut next = first.clone();
-    next.kind = pppd_kind("one");
+    next.session.kind = pppd_kind("one");
     next.update_at += 1.0;
     updates.deliver(&manager, &next, timeout).await;
     tokio::time::timeout(timeout, old.status.stop_token().cancelled()).await.unwrap();
 
     let mut latest = next.clone();
-    latest.kind = pppd_kind("two");
+    latest.session.kind = pppd_kind("two");
     latest.update_at += 1.0;
     updates.deliver(&manager, &latest, timeout).await;
     updates.deliver(&manager, &next, timeout).await; // A delayed notification for the older write.
@@ -133,7 +134,7 @@ async fn kind_restart_drains_the_old_run_and_starts_with_the_latest_save() {
     let mut new = tokio::time::timeout(timeout, started.recv()).await.unwrap().unwrap();
     assert_eq!(old.status.current(), ServiceStatus::Stop);
     assert_eq!(new.initial, latest);
-    latest.kind = pppd_kind("three");
+    latest.session.kind = pppd_kind("three");
     latest.update_at += 1.0;
     assert!(!updates.queue(&latest));
     assert!(new.updates.has_changed().unwrap());
@@ -154,7 +155,7 @@ async fn deleting_a_draining_link_withdraws_its_queued_restart() {
     let manager = ServiceManager::init(vec![cfg.clone()], starter).await;
     let old = tokio::time::timeout(timeout, started.recv()).await.unwrap().unwrap();
 
-    cfg.kind = pppd_kind("one");
+    cfg.session.kind = pppd_kind("one");
     cfg.update_at += 1.0;
     updates.deliver(&manager, &cfg, timeout).await;
     tokio::time::timeout(timeout, old.status.stop_token().cancelled()).await.unwrap();
@@ -248,59 +249,66 @@ async fn failed_dataplane_replaces_both_wan_status_views() {
 }
 
 #[test]
-fn pd_toggle_changes_active_and_restarts_v4() {
+fn pd_toggle_changes_active_and_restarts_session() {
     // Ethernet, v4 disabled, PD enabled -> active (lease-less anchor).
     let applied: WanLinkConfig = serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
         "attach_iface_name": "eth0",
-        "pd": { "enable": true, "mac": "00:00:00:00:00:00", "expected_pd_len": 60 }
+        "session": {
+            "pd": { "enable": true, "mac": "00:00:00:00:00:00", "expected_pd_len": 60 }
+        }
     }))
     .unwrap();
     let new: WanLinkConfig = serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
         "attach_iface_name": "eth0",
-        "pd": { "enable": false, "mac": "00:00:00:00:00:00", "expected_pd_len": 60 }
+        "session": {
+            "pd": { "enable": false, "mac": "00:00:00:00:00:00", "expected_pd_len": 60 }
+        }
     }))
     .unwrap();
 
     assert!(applied.active());
     assert!(!new.active());
 
-    // pd.enable off must restart v4 so the lease-less anchor is dropped.
+    // pd.enable off must restart the session so the lease-less anchor is dropped.
     let tags = config_change_tags(&applied, &new);
-    assert!(tags.contains(&SectionTag::V4));
+    assert!(tags.contains(&SectionTag::Session));
     assert!(tags.contains(&SectionTag::Pd));
 }
 
 #[test]
-fn pd_default_router_toggle_restarts_pd_only() {
+fn pd_default_router_toggle_preserves_pd_and_session() {
     let applied: WanLinkConfig = serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
         "attach_iface_name": "eth0",
-        "pd": {
-            "enable": true,
-            "default_router": true,
-            "mac": "00:00:00:00:00:00",
-            "expected_pd_len": 60
+        "session": {
+            "pd": {
+                "enable": true,
+                "default_router": true,
+                "mac": "00:00:00:00:00:00",
+                "expected_pd_len": 60
+            }
         }
     }))
     .unwrap();
     let new: WanLinkConfig = serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
         "attach_iface_name": "eth0",
-        "pd": {
-            "enable": true,
-            "default_router": false,
-            "mac": "00:00:00:00:00:00",
-            "expected_pd_len": 60
+        "session": {
+            "pd": {
+                "enable": true,
+                "default_router": false,
+                "mac": "00:00:00:00:00:00",
+                "expected_pd_len": 60
+            }
         }
     }))
     .unwrap();
 
     assert!(applied.active() && new.active());
     let tags = config_change_tags(&applied, &new);
-    assert!(tags.contains(&SectionTag::Pd));
-    assert!(!tags.contains(&SectionTag::V4));
+    assert!(tags.is_empty());
 }
 
 #[test]
@@ -308,29 +316,33 @@ fn pppd_disable_is_inactive_and_restarts_v4() {
     let applied: WanLinkConfig = serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
         "attach_iface_name": "eth0",
-        "kind": {
-            "t": "pppd",
-            "ppp_iface_name": "ppp0",
-            "peer_id": "u",
-            "password": "p",
-            "ac": null,
-            "plugin": "rp_pppoe"
-        },
-        "v4": { "enable": true, "model": { "t": "ipcp", "default_router": true } }
+        "session": {
+            "kind": {
+                "t": "pppd",
+                "ppp_iface_name": "ppp0",
+                "peer_id": "u",
+                "password": "p",
+                "ac": null,
+                "plugin": "rp_pppoe"
+            },
+            "v4": { "enable": true, "model": { "t": "ipcp", "default_router": true } }
+        }
     }))
     .unwrap();
     let new: WanLinkConfig = serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
         "attach_iface_name": "eth0",
-        "kind": {
-            "t": "pppd",
-            "ppp_iface_name": "ppp0",
-            "peer_id": "u",
-            "password": "p",
-            "ac": null,
-            "plugin": "rp_pppoe"
-        },
-        "v4": { "enable": false, "model": { "t": "ipcp", "default_router": true } }
+        "session": {
+            "kind": {
+                "t": "pppd",
+                "ppp_iface_name": "ppp0",
+                "peer_id": "u",
+                "password": "p",
+                "ac": null,
+                "plugin": "rp_pppoe"
+            },
+            "v4": { "enable": false, "model": { "t": "ipcp", "default_router": true } }
+        }
     }))
     .unwrap();
 
@@ -342,33 +354,36 @@ fn pppd_disable_is_inactive_and_restarts_v4() {
 }
 
 #[test]
-fn pppd_pd_alone_is_inactive() {
-    // A pppd link whose service switch (v4) is off stays inactive even with PD
-    // enabled: PD cannot bring the PPP session up on its own.
+fn pd_alone_only_activates_ethernet() {
     let link: WanLinkConfig = serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
         "attach_iface_name": "eth0",
-        "kind": {
-            "t": "pppd",
-            "ppp_iface_name": "ppp0",
-            "peer_id": "u",
-            "password": "p",
-            "ac": null,
-            "plugin": "rp_pppoe"
-        },
-        "v4": { "enable": false, "model": { "t": "nothing" } },
-        "pd": { "enable": true, "mac": "00:00:00:00:00:00", "expected_pd_len": 60 }
+        "session": {
+            "kind": {
+                "t": "pppd",
+                "ppp_iface_name": "ppp0",
+                "peer_id": "u",
+                "password": "p",
+                "ac": null,
+                "plugin": "rp_pppoe"
+            },
+            "v4": { "enable": false, "model": { "t": "nothing" } },
+            "pd": { "enable": true, "mac": "00:00:00:00:00:00", "expected_pd_len": 60 }
+        }
     }))
     .unwrap();
 
     assert!(!link.active());
+    assert!(!link.session.pd_active());
 
     // The same shape on an ethernet link is active (V6-only anchor).
     let eth: WanLinkConfig = serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
         "attach_iface_name": "eth0",
-        "v4": { "enable": false, "model": { "t": "nothing" } },
-        "pd": { "enable": true, "mac": "00:00:00:00:00:00", "expected_pd_len": 60 }
+        "session": {
+            "v4": { "enable": false, "model": { "t": "nothing" } },
+            "pd": { "enable": true, "mac": "00:00:00:00:00:00", "expected_pd_len": 60 }
+        }
     }))
     .unwrap();
     assert!(eth.active());
@@ -378,12 +393,14 @@ fn pppd_pd_alone_is_inactive() {
 fn normalized_nat_defaults_do_not_restart() {
     let applied: WanLinkConfig = serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
+        "session": {},
         "attach_iface_name": "eth0",
         "nat": { "enable": true }
     }))
     .unwrap();
     let new: WanLinkConfig = serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
+        "session": {},
         "attach_iface_name": "eth0",
         "nat": {
             "enable": true,
@@ -405,9 +422,11 @@ fn link_default_intents_tracks_active_v4_and_pd_default_router() {
     let disabled_primary: WanLinkConfig = serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0000",
         "attach_iface_name": "enp1s0",
-        "kind": { "t": "pppoe_native", "username": "u", "password": "p", "requested_mru": 1492 },
-        "v4": { "enable": false, "model": { "t": "ipcp", "default_router": true } },
-        "pd": { "enable": false, "default_router": true, "mac": "02:00:00:00:00:01", "expected_pd_len": 60 }
+        "session": {
+            "kind": { "t": "pppoe_native", "username": "u", "password": "p", "requested_mru": 1492 },
+            "v4": { "enable": false, "model": { "t": "ipcp", "default_router": true } },
+            "pd": { "enable": false, "default_router": true, "mac": "02:00:00:00:00:01", "expected_pd_len": 60 }
+        }
     }))
     .unwrap();
     assert_eq!(link_default_intents(&disabled_primary), (false, false));
@@ -415,9 +434,11 @@ fn link_default_intents_tracks_active_v4_and_pd_default_router() {
     let active_primary: WanLinkConfig = serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0001",
         "attach_iface_name": "enp1s0.105",
-        "kind": { "t": "pppoe_native", "username": "u", "password": "p", "requested_mru": 1492 },
-        "v4": { "enable": true, "model": { "t": "ipcp", "default_router": true } },
-        "pd": { "enable": true, "default_router": true, "mac": "02:00:00:00:00:01", "expected_pd_len": 60 }
+        "session": {
+            "kind": { "t": "pppoe_native", "username": "u", "password": "p", "requested_mru": 1492 },
+            "v4": { "enable": true, "model": { "t": "ipcp", "default_router": true } },
+            "pd": { "enable": true, "default_router": true, "mac": "02:00:00:00:00:01", "expected_pd_len": 60 }
+        }
     }))
     .unwrap();
     assert_eq!(link_default_intents(&active_primary), (true, true));
@@ -425,9 +446,11 @@ fn link_default_intents_tracks_active_v4_and_pd_default_router() {
     let active_secondary: WanLinkConfig = serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0002",
         "attach_iface_name": "enp1s0.101",
-        "kind": { "t": "pppoe_native", "username": "u", "password": "p", "requested_mru": 1492 },
-        "v4": { "enable": true, "model": { "t": "ipcp", "default_router": false } },
-        "pd": { "enable": true, "default_router": false, "mac": "02:00:00:00:00:02", "expected_pd_len": 60 }
+        "session": {
+            "kind": { "t": "pppoe_native", "username": "u", "password": "p", "requested_mru": 1492 },
+            "v4": { "enable": true, "model": { "t": "ipcp", "default_router": false } },
+            "pd": { "enable": true, "default_router": false, "mac": "02:00:00:00:00:02", "expected_pd_len": 60 }
+        }
     }))
     .unwrap();
     assert_eq!(link_default_intents(&active_secondary), (false, false));
@@ -435,9 +458,11 @@ fn link_default_intents_tracks_active_v4_and_pd_default_router() {
     let v4_default_only: WanLinkConfig = serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0003",
         "attach_iface_name": "enp1s0.101",
-        "kind": { "t": "pppoe_native", "username": "u", "password": "p", "requested_mru": 1492 },
-        "v4": { "enable": true, "model": { "t": "ipcp", "default_router": true } },
-        "pd": { "enable": true, "default_router": false, "mac": "02:00:00:00:00:03", "expected_pd_len": 60 }
+        "session": {
+            "kind": { "t": "pppoe_native", "username": "u", "password": "p", "requested_mru": 1492 },
+            "v4": { "enable": true, "model": { "t": "ipcp", "default_router": true } },
+            "pd": { "enable": true, "default_router": false, "mac": "02:00:00:00:00:03", "expected_pd_len": 60 }
+        }
     }))
     .unwrap();
     assert_eq!(link_default_intents(&v4_default_only), (true, false));
@@ -445,8 +470,10 @@ fn link_default_intents_tracks_active_v4_and_pd_default_router() {
     let v6_only_eth: WanLinkConfig = serde_json::from_value(serde_json::json!({
         "id": "0b6e4e88-0a85-4e1f-8e15-7d1d3d0d0004",
         "attach_iface_name": "eth0",
-        "v4": { "enable": false, "model": { "t": "nothing" } },
-        "pd": { "enable": true, "default_router": true, "mac": "02:00:00:00:00:04", "expected_pd_len": 60 }
+        "session": {
+            "v4": { "enable": false, "model": { "t": "nothing" } },
+            "pd": { "enable": true, "default_router": true, "mac": "02:00:00:00:00:04", "expected_pd_len": 60 }
+        }
     }))
     .unwrap();
     assert_eq!(link_default_intents(&v6_only_eth), (false, true));
@@ -510,7 +537,6 @@ async fn session_scope_reattaches_on_reanchor_not_lease_change() {
 
     let (link_state, state_rx) = LinkStateHandle::new(None);
     let (_cfg_tx, cfg_rx) = watch::channel(link_config(true));
-    let (_reconfig_tx, reconfig_rx) = broadcast::channel(8);
 
     let starts = Arc::new(AtomicUsize::new(0));
     let handle = tokio::spawn(run_dependent_section(
@@ -518,7 +544,6 @@ async fn session_scope_reattaches_on_reanchor_not_lease_change() {
         board(),
         state_rx,
         cfg_rx,
-        reconfig_rx,
         SectionTag::Nat4,
         SectionKind::Nat4,
         "wan.link.test.nat",
@@ -563,7 +588,6 @@ async fn nat_requires_a_v4_lease() {
 
     let (link_state, state_rx) = LinkStateHandle::new(None);
     let (_cfg_tx, cfg_rx) = watch::channel(link_config(true));
-    let (_reconfig_tx, reconfig_rx) = broadcast::channel(8);
 
     let starts = Arc::new(AtomicUsize::new(0));
     let handle = tokio::spawn(run_dependent_section(
@@ -571,7 +595,6 @@ async fn nat_requires_a_v4_lease() {
         board(),
         state_rx,
         cfg_rx,
-        reconfig_rx,
         SectionTag::Nat4,
         SectionKind::Nat4,
         "wan.link.test.nat",
@@ -609,7 +632,6 @@ async fn nat6_requires_a_v6_prefix() {
 
     let (link_state, state_rx) = LinkStateHandle::new(None);
     let (_cfg_tx, cfg_rx) = watch::channel(link_config(true));
-    let (_reconfig_tx, reconfig_rx) = broadcast::channel(8);
 
     let starts = Arc::new(AtomicUsize::new(0));
     let handle = tokio::spawn(run_dependent_section(
@@ -617,7 +639,6 @@ async fn nat6_requires_a_v6_prefix() {
         board(),
         state_rx,
         cfg_rx,
-        reconfig_rx,
         SectionTag::Nat6,
         SectionKind::Nat6,
         "wan.link.test.nat6",
@@ -657,7 +678,6 @@ async fn dead_section_run_is_retried_after_backoff() {
 
     let (link_state, state_rx) = LinkStateHandle::new(None);
     let (_cfg_tx, cfg_rx) = watch::channel(link_config(true));
-    let (_reconfig_tx, reconfig_rx) = broadcast::channel(8);
 
     let attempts = Arc::new(AtomicUsize::new(0));
     let handle = tokio::spawn(run_dependent_section(
@@ -665,7 +685,6 @@ async fn dead_section_run_is_retried_after_backoff() {
         board(),
         state_rx,
         cfg_rx,
-        reconfig_rx,
         SectionTag::Nat4,
         SectionKind::Nat4,
         "wan.link.test.nat",
@@ -698,9 +717,9 @@ async fn health_check_runner_judges_and_cleans_up() {
     use super::health_check;
     use super::probe::{FakeProbe, WanHealthProbe};
 
-    let route_service = landscape_core::route::test_used_ip_route();
+    let (route_service, hub) = landscape_core::route::test_ip_route_with_events();
     let link_id = Uuid::new_v4();
-    let mut events = route_service.subscribe_health_events();
+    let mut events = hub.subscribe_wan_health();
 
     let (link_state, _state_rx) = LinkStateHandle::new(None);
     link_state.session_up(SessionIface::new(1, "eth0", None), Some(lease([10, 0, 0, 2])));
@@ -716,6 +735,7 @@ async fn health_check_runner_judges_and_cleans_up() {
     let link_status = ServiceHandle::new();
     link_status.just_change_status(ServiceStatus::Staring);
     let handle = tokio::spawn(health_check::run(
+        landscape_common::domain::ddns::IpFamily::Ipv4,
         link_id,
         3,
         SessionIface::new(1, "eth0", None),
@@ -751,9 +771,9 @@ async fn health_check_persistently_blind_rounds_fail_the_section() {
     use super::health_check;
     use super::probe::{FakeProbe, ProbeError, WanHealthProbe};
 
-    let route_service = landscape_core::route::test_used_ip_route();
+    let (route_service, hub) = landscape_core::route::test_ip_route_with_events();
     let link_id = Uuid::new_v4();
-    let mut events = route_service.subscribe_health_events();
+    let mut events = hub.subscribe_wan_health();
 
     let (link_state, _state_rx) = LinkStateHandle::new(None);
     link_state.session_up(SessionIface::new(1, "eth0", None), Some(lease([10, 0, 0, 2])));
@@ -766,6 +786,7 @@ async fn health_check_persistently_blind_rounds_fail_the_section() {
     let link_status = ServiceHandle::new();
     link_status.just_change_status(ServiceStatus::Staring);
     let handle = tokio::spawn(health_check::run(
+        landscape_common::domain::ddns::IpFamily::Ipv4,
         link_id,
         3,
         SessionIface::new(1, "eth0", None),
@@ -822,6 +843,7 @@ async fn health_check_local_error_target_carries_no_link_evidence() {
     let link_status = ServiceHandle::new();
     link_status.just_change_status(ServiceStatus::Staring);
     let handle = tokio::spawn(health_check::run(
+        landscape_common::domain::ddns::IpFamily::Ipv4,
         link_id,
         3,
         SessionIface::new(1, "eth0", None),
@@ -877,6 +899,7 @@ async fn health_check_local_error_target_does_not_block_recovery() {
     let link_status = ServiceHandle::new();
     link_status.just_change_status(ServiceStatus::Staring);
     let handle = tokio::spawn(health_check::run(
+        landscape_common::domain::ddns::IpFamily::Ipv4,
         link_id,
         3,
         SessionIface::new(1, "eth0", None),
@@ -936,6 +959,7 @@ async fn health_check_local_error_target_does_not_wedge_full_reliability() {
     let link_status = ServiceHandle::new();
     link_status.just_change_status(ServiceStatus::Staring);
     let handle = tokio::spawn(health_check::run(
+        landscape_common::domain::ddns::IpFamily::Ipv4,
         link_id,
         3,
         SessionIface::new(1, "eth0", None),
@@ -1020,6 +1044,7 @@ async fn health_check_runner_forwards_chain_id_dev_and_src_to_probe() {
     let link_status = ServiceHandle::new();
     link_status.just_change_status(ServiceStatus::Staring);
     let handle = tokio::spawn(health_check::run(
+        landscape_common::domain::ddns::IpFamily::Ipv4,
         link_id,
         chain_id,
         SessionIface::new(37, "enp1s0.101", None),
@@ -1061,7 +1086,7 @@ fn health_config(
     landscape_common::domain::wan::link::RuntimeWanLinkHealthCheckConfig {
         enable: true,
         probe: landscape_common::domain::wan::link::RuntimeWanHealthProbe::Icmp {
-            targets,
+            targets: targets.into_iter().map(Into::into).collect(),
             probe_gateway: false,
         },
         interval_secs: 1,
@@ -1094,4 +1119,149 @@ async fn wait_status(handle: &ServiceHandle, want: ServiceStatus) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     panic!("section status did not reach {want:?} in time");
+}
+
+#[test]
+fn ppp_keeps_ipv4_and_restarts_only_on_master_toggle() {
+    use landscape_common::domain::wan::link::WanLinkV4Model;
+    let native =
+        serde_json::from_value(serde_json::json!({"t":"pppoe_native","requested_mru":1492}))
+            .unwrap();
+    for kind in [pppd_kind("one"), native] {
+        let mut cfg = link_config(true);
+        cfg.session.kind = kind;
+        cfg.session.v4.enable = true;
+        cfg.session.v4.model = WanLinkV4Model::Ipcp { default_router: true };
+        cfg.session.pd.enable = true;
+        let mut changed = cfg.clone();
+        changed.session.v4.model = WanLinkV4Model::Ipcp { default_router: false };
+        changed.session.pd.default_router = true;
+        assert!(config_change_tags(&cfg, &changed).is_empty());
+        assert_eq!(link_default_intents(&changed), (false, true));
+        changed.session.pd.enable = false;
+        assert!(changed.active());
+        assert_eq!(config_change_tags(&cfg, &changed), vec![SectionTag::Nat6, SectionTag::Pd]);
+        changed.session.pd.enable = true;
+        changed.session.v4.enable = false;
+        assert!(!changed.active());
+        assert!(config_change_tags(&cfg, &changed).contains(&SectionTag::Session));
+        assert_eq!(link_default_intents(&changed), (false, false));
+        let runtime =
+            landscape_common::domain::wan::link::RuntimeWanLinkConfig::from_config(&changed);
+        assert!(!runtime.pd.enable);
+        assert!(changed.session.pd.enable);
+        changed.session.v4.enable = true;
+        assert_eq!(link_default_intents(&changed), (false, true));
+        let mut nat = cfg.clone();
+        nat.nat.enable = false;
+        assert_eq!(config_change_tags(&cfg, &nat), vec![SectionTag::Nat4, SectionTag::Nat6]);
+    }
+}
+
+#[test]
+fn health_config_changes_restart_only_affected_families() {
+    use landscape_common::domain::wan::link::WanHealthProbeConfig;
+    let with_targets = |targets: &[&str]| {
+        let mut cfg = link_config(false);
+        cfg.health_check.enable = true;
+        cfg.health_check.probe = WanHealthProbeConfig::Icmp {
+            targets: targets.iter().map(|ip| ip.parse().unwrap()).collect(),
+            probe_gateway: false,
+        };
+        cfg
+    };
+    let v4 = with_targets(&["192.0.2.1"]);
+    let dual = with_targets(&["192.0.2.1", "2001:db8::1"]);
+    assert_eq!(config_change_tags(&v4, &dual), vec![SectionTag::HealthCheckV6]);
+    assert_eq!(config_change_tags(&dual, &v4), vec![SectionTag::HealthCheckV6]);
+
+    let reordered = with_targets(&["2001:db8::1", "192.0.2.1"]);
+    assert!(config_change_tags(&dual, &reordered).is_empty());
+    let changed_v4 = with_targets(&["192.0.2.2", "2001:db8::1"]);
+    assert_eq!(config_change_tags(&dual, &changed_v4), vec![SectionTag::HealthCheck]);
+    let changed_v6 = with_targets(&["192.0.2.1", "2001:db8::2"]);
+    assert_eq!(config_change_tags(&dual, &changed_v6), vec![SectionTag::HealthCheckV6]);
+
+    let mut shared = dual.clone();
+    shared.health_check.timeout_ms = Some(750);
+    assert_eq!(
+        config_change_tags(&dual, &shared),
+        vec![SectionTag::HealthCheck, SectionTag::HealthCheckV6]
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_pending_probe_releases_the_session_immediately() {
+    use super::probe::{ProbeError, WanHealthProbe};
+    use std::net::Ipv4Addr;
+    struct PendingProbe(tokio::sync::Notify);
+    #[async_trait::async_trait]
+    impl WanHealthProbe for PendingProbe {
+        async fn ping_v4(
+            &self,
+            _: &str,
+            _: Ipv4Addr,
+            _: u16,
+            _: Ipv4Addr,
+            _: Duration,
+        ) -> Result<Option<Duration>, ProbeError> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    let (routes, hub) = landscape_core::route::test_ip_route_with_events();
+    let mut events = hub.subscribe_wan_health();
+    let (state, _rx) = LinkStateHandle::new(None);
+    let iface = SessionIface::new(1, "eth0", None);
+    state.session_up(iface.clone(), Some(lease([10, 0, 0, 2])));
+    let status = ServiceHandle::new();
+    status.just_change_status(ServiceStatus::Staring);
+    let probe = Arc::new(PendingProbe(Default::default()));
+    let id = Uuid::new_v4();
+    let run = super::health_check::run(
+        landscape_common::domain::ddns::IpFamily::Ipv4,
+        id,
+        3,
+        iface,
+        state.clone(),
+        health_config(vec![Ipv4Addr::LOCALHOST]),
+        status.clone(),
+        probe.clone(),
+        routes.clone(),
+        runtime_slot(),
+    );
+    let gate = state.snapshot().dependents.read_owned().await;
+    let task = tokio::spawn(async move {
+        let _gate = gate;
+        run.await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), probe.0.notified()).await.unwrap();
+    status.just_change_status(ServiceStatus::Stopping);
+    tokio::time::timeout(Duration::from_secs(1), state.drain_session()).await.unwrap();
+    task.await.unwrap();
+    assert!(events.try_recv().is_err());
+    assert!(routes.get_link_health(id).await.is_none());
+}
+
+#[tokio::test]
+async fn cancelled_supervisor_does_not_reuse_a_ready_carrier() {
+    let stop = tokio_util::sync::CancellationToken::new();
+    stop.cancel();
+    use landscape_common::domain::iface::{DeviceType, SysIface};
+    let (_state, mut rx) = LinkStateHandle::new(Some(SysIface {
+        iface_name: "eth0".into(),
+        index: 1,
+        mac: None,
+        perm_mac: None,
+        dev_type: DeviceType::Ethernet,
+        dev_kind: Default::default(),
+        dev_status: Default::default(),
+        controller_id: None,
+        carrier: true,
+        netns_id: None,
+        peer_link_id: None,
+        vlan_id: None,
+        is_wireless: false,
+    }));
+    assert!(!super::wait_carrier_up(&mut rx, &stop).await);
 }

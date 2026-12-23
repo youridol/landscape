@@ -78,6 +78,10 @@ mod m20261217_030000_learned_feature;
 mod m20261217_040000_acl_l7_rule_enforcement;
 mod m20261217_050000_acl_l7_rule_rate_limit_scope;
 mod m20261217_060000_behavior_terminal;
+mod m20261220_000000_iface_lifecycle;
+mod m20261220_000001_lan_pending_detaches;
+mod m20261221_000000_wan_session;
+mod m20261221_000001_enrolled_device_topology;
 mod m20261222_010000_behavior_runtime_state;
 mod m20261222_020000_behavior_terminal_event;
 mod m20261222_030000_behavior_module_record;
@@ -165,6 +169,10 @@ impl MigratorTrait for Migrator {
             Box::new(m20261217_040000_acl_l7_rule_enforcement::Migration),
             Box::new(m20261217_050000_acl_l7_rule_rate_limit_scope::Migration),
             Box::new(m20261217_060000_behavior_terminal::Migration),
+            Box::new(m20261220_000000_iface_lifecycle::Migration),
+            Box::new(m20261220_000001_lan_pending_detaches::Migration),
+            Box::new(m20261221_000000_wan_session::Migration),
+            Box::new(m20261221_000001_enrolled_device_topology::Migration),
             Box::new(m20261222_010000_behavior_runtime_state::Migration),
             Box::new(m20261222_020000_behavior_terminal_event::Migration),
             Box::new(m20261222_030000_behavior_module_record::Migration),

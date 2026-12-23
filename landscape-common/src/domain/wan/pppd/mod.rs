@@ -4,25 +4,22 @@ use std::path::PathBuf;
 use std::{fs::OpenOptions, io::Write};
 
 use crate::database::ServiceConfigError;
+use crate::domain::iface::{IFACE_NAME_MAX_LEN, is_valid_port_name};
 use crate::domain::wan::link::WanLinkConfigError;
 
 pub use config::*;
 
-const PPP_IFACE_NAME_MAX_LEN: usize = 15;
-
 pub fn validate_ppp_iface_name(iface_name: &str) -> Result<(), ServiceConfigError> {
-    let trimmed = iface_name.trim();
-    if trimmed.is_empty() {
+    if iface_name.trim().is_empty() {
         return Err(WanLinkConfigError::EmptyPppIface.into());
     }
 
-    if trimmed != iface_name
-        || iface_name.len() > PPP_IFACE_NAME_MAX_LEN
+    if !is_valid_port_name(iface_name)
         || !iface_name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
     {
         return Err(WanLinkConfigError::InvalidPppIface {
             iface_name: iface_name.to_string(),
-            max_len: PPP_IFACE_NAME_MAX_LEN,
+            max_len: IFACE_NAME_MAX_LEN,
         }
         .into());
     }
@@ -78,6 +75,7 @@ impl PPPDConfig {
 # 此文件每次启动 pppd 都会被复写, 所以修改此文件不会有任何效果, 仅作为检查启动配置
 # This file is truncated each time pppd is started, so editing this file has no effect.
 noipdefault
++ipv6
 hide-password
 lcp-echo-interval 30
 lcp-echo-failure 4

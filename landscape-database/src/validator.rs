@@ -16,24 +16,47 @@ pub(crate) fn reject(err: impl Into<ServiceConfigError>) -> DbError {
 
 /// Repository-internal transactional validation and pre-delete hooks.
 ///
-/// All methods run inside [`crate::writer::StoreWriter`]'s `txn_retry_loop!`
+/// Hooks run in a checked write or in a snapshot import
 /// against the active write transaction `txn`, so cross-table/cross-row checks
 /// and cascade deletes share the exact snapshot and atomicity of the write.
 /// Never query `self.db` inside these hooks — always pass `txn` so pooled
 /// single-connection in-memory databases cannot deadlock and WAL snapshot
 /// upgrades retry cleanly.
 #[async_trait::async_trait]
-pub(crate) trait RepoValidator<D>: Send + Sync {
+pub(crate) trait RepoValidator<D: Send + Sync>: Send + Sync {
+    /// Domain-specific error for an update of a deleted or unknown row.
+    fn missing(&self, _config: &D) -> DbError {
+        DbError::Validation(ServiceConfigError::NotFound { service_name: "Config" })
+    }
+
     /// Zone-aware domains delegate to [`check_zone`]; non-zone domains return `Ok(())`.
     async fn check_zone(&self, txn: &DatabaseTransaction, config: &D) -> Result<(), DbError>;
 
-    /// Cross-table / cross-row validation and normalization inside the write txn.
-    /// On retry, `StoreWriter` passes a fresh clone of the caller's input.
+    /// Canonicalize before insertion. During restore only earlier tables (notably
+    /// WAN links) are available here. Check other references in validate_snapshot.
+    async fn normalize(&self, _txn: &DatabaseTransaction, _config: &mut D) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    /// Read-only invariants shared by checked writes and complete snapshots.
+    /// Ignore the candidate's own key, as it is already present during restore.
+    async fn validate_snapshot(
+        &self,
+        _txn: &DatabaseTransaction,
+        _config: &D,
+    ) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    /// Additional rules for a change against an existing database. May perform
+    /// transactional side effects, so this hook never runs during restore.
     async fn validate_cross(
         &self,
-        txn: &DatabaseTransaction,
-        config: &mut D,
-    ) -> Result<(), DbError>;
+        _txn: &DatabaseTransaction,
+        _config: &mut D,
+    ) -> Result<(), DbError> {
+        Ok(())
+    }
 
     /// Pre-delete hook inside the delete txn (invoked when the row exists,
     /// before `Entity::delete_by_id`). Can reject deletion (reference checks)
@@ -63,6 +86,19 @@ where
         return Ok(());
     }
 
+    check_managed_zone(db, config).await.map(|_| ())
+}
+
+/// Return the validated row so carrier-specific checks use the same snapshot.
+pub(crate) async fn check_managed_zone<C, D>(
+    db: &C,
+    config: &D,
+) -> Result<NetworkIfaceConfig, DbError>
+where
+    C: ConnectionTrait,
+    D: ZoneAwareConfig,
+{
+    let iface_name = config.iface_name();
     let iface_config: NetworkIfaceConfig = NetIfaceConfigEntity::find_by_id(iface_name.to_string())
         .one(db)
         .await
@@ -71,7 +107,7 @@ where
         .transpose()?
         .ok_or_else(|| reject(IfaceConfigError::NotFound(iface_name.to_string())))?;
 
-    let allowed = match requirement {
+    let allowed = match D::zone_requirement() {
         ZoneRequirement::WanOnly | ZoneRequirement::WanOrPpp => {
             matches!(iface_config.zone_type, IfaceZoneType::Wan)
         }
@@ -82,7 +118,7 @@ where
     };
 
     if allowed {
-        Ok(())
+        Ok(iface_config)
     } else {
         Err(reject(IfaceConfigError::ZoneMismatch {
             service_name: D::service_kind(),
@@ -105,7 +141,7 @@ async fn ppp_iface_is_declared<C: ConnectionTrait>(
         .map(WanLinkConfig::try_from_model)
         .collect::<Result<Vec<_>, _>>()?;
     for link in links {
-        let WanLinkKind::Pppd { ppp_iface_name, .. } = &link.kind else {
+        let WanLinkKind::Pppd { ppp_iface_name, .. } = &link.session.kind else {
             continue;
         };
         if ppp_iface_name != iface_name {
@@ -126,7 +162,7 @@ async fn ppp_iface_is_declared<C: ConnectionTrait>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use landscape_common::database::store::ConfigStore;
+    use landscape_common::database::store::InternalConfigStore;
     use landscape_common::domain::iface::zone::ServiceKind;
     use landscape_common::domain::iface::{CreateDevType, NetworkIfaceConfig, WifiMode};
     use landscape_common::domain::wan::link::{WanLinkConfig, WanLinkKind};
@@ -151,6 +187,7 @@ mod tests {
     fn wan_iface(name: &str) -> NetworkIfaceConfig {
         NetworkIfaceConfig {
             name: name.to_string(),
+            lifecycle: landscape_common::domain::iface::IfaceLifecycle::External,
             create_dev_type: CreateDevType::NoNeedToCreate,
             controller_name: None,
             zone_type: IfaceZoneType::Wan,
@@ -167,16 +204,18 @@ mod tests {
             name: String::new(),
             attach_iface_name: attach.to_string(),
             link_chain_id: 0,
-            kind: WanLinkKind::Pppd {
-                ppp_iface_name: ppp.to_string(),
-                peer_id: "peer".to_string(),
-                password: "pass".to_string(),
-                ac: None,
-                plugin: Default::default(),
+            session: landscape_common::domain::wan::link::WanSessionConfig {
+                kind: WanLinkKind::Pppd {
+                    ppp_iface_name: ppp.to_string(),
+                    peer_id: "peer".to_string(),
+                    password: "pass".to_string(),
+                    ac: None,
+                    plugin: Default::default(),
+                },
+                v4: Default::default(),
+                pd: Default::default(),
             },
             vlan: Default::default(),
-            v4: Default::default(),
-            pd: Default::default(),
             nat: Default::default(),
             firewall: Default::default(),
             mss: Default::default(),
@@ -188,8 +227,12 @@ mod tests {
     #[tokio::test]
     async fn ppp_iface_declared_by_a_wan_link_is_accepted() {
         let provider = LandscapeDBServiceProvider::mem_test_db().await;
-        provider.iface_store().upsert(wan_iface("ens6")).await.unwrap();
-        provider.wan_link_store().upsert(pppd_link("ens6", "ppp-ens6-1i73")).await.unwrap();
+        provider.iface_store().upsert_unchecked(wan_iface("ens6")).await.unwrap();
+        provider
+            .wan_link_store()
+            .upsert_unchecked(pppd_link("ens6", "ppp-ens6-1i73"))
+            .await
+            .unwrap();
 
         let probe = PppProbe("ppp-ens6-1i73".to_string());
         assert!(check_zone(&provider.database(), &probe).await.is_ok());

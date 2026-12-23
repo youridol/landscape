@@ -8,8 +8,14 @@ use super::iface::IfaceObserverAction;
 use super::ipv4::{IPv4AssignEvent, IPv4AssignEventReader};
 use super::ipv6::{IAPrefixEvent, IAPrefixEventReader, IPv6AssignEvent, IPv6AssignEventReader};
 use super::lan_device::{LanDeviceEvent, LanDeviceEventReader};
+use super::route::{
+    AppliedRoutesReader, WanChangeEventReader, WanLinkHealthEventReader, WanRouteEventReader,
+};
 
 pub struct EventHubHandle {
+    applied_routes: AppliedRoutesReader,
+    wan_routes: WanRouteEventReader,
+    wan_health: WanLinkHealthEventReader,
     iface_broadcast_tx: broadcast::Sender<IfaceObserverAction>,
     frontend_broadcast_tx: broadcast::Sender<FrontendEvent>,
     device_broadcast_tx: broadcast::Sender<EnrolledDeviceEvent>,
@@ -34,6 +40,9 @@ pub struct EventHubHandle {
 impl EventHubHandle {
     #[allow(clippy::too_many_arguments)] // 各事件域的广播 channel tx/rx 成对传入，结构清晰
     pub(super) fn new(
+        applied_routes: AppliedRoutesReader,
+        wan_routes: WanRouteEventReader,
+        wan_health: WanLinkHealthEventReader,
         iface_broadcast_tx: broadcast::Sender<IfaceObserverAction>,
         iface_broadcast_rx: broadcast::Receiver<IfaceObserverAction>,
         frontend_broadcast_tx: broadcast::Sender<FrontendEvent>,
@@ -52,6 +61,9 @@ impl EventHubHandle {
         lan_device_broadcast_rx: broadcast::Receiver<LanDeviceEvent>,
     ) -> Self {
         Self {
+            applied_routes,
+            wan_routes,
+            wan_health,
             iface_broadcast_tx,
             frontend_broadcast_tx,
             device_broadcast_tx,
@@ -69,6 +81,24 @@ impl EventHubHandle {
             _discovery_broadcast_rx: discovery_broadcast_rx,
             _lan_device_broadcast_rx: lan_device_broadcast_rx,
         }
+    }
+
+    /// Read the latest synchronized routes before waiting for changes.
+    pub fn subscribe_applied_routes(&self) -> AppliedRoutesReader {
+        self.applied_routes.clone()
+    }
+
+    /// Subscribe to future changes before taking an initial route snapshot.
+    pub fn subscribe_wan_route(&self) -> WanRouteEventReader {
+        self.wan_routes.resubscribe()
+    }
+
+    pub fn subscribe_wan_health(&self) -> WanLinkHealthEventReader {
+        self.wan_health.resubscribe()
+    }
+
+    pub fn subscribe_wan_changes(&self) -> WanChangeEventReader {
+        WanChangeEventReader::new(self.subscribe_wan_route(), self.subscribe_wan_health())
     }
 
     pub fn subscribe_iface(&self) -> IfaceEventReader {

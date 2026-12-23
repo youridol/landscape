@@ -54,13 +54,6 @@ const getTempColor = (temp: number) => {
   if (temp >= 60) return themeVars.value.warningColor;
   return themeVars.value.successColor;
 };
-
-// Format CPU index for display
-const getCpuIndex = (name: string, index: number) => {
-  // Try to extract number from name like "CPU 0", "cpu1", etc.
-  const match = name.match(/\d+/);
-  return match ? match[0] : String(index);
-};
 </script>
 
 <template>
@@ -147,12 +140,9 @@ const getCpuIndex = (name: string, index: number) => {
               :class="{ dense }"
               :style="{ '--cores': Math.min(32, cpuCount) }"
             >
-              <n-tooltip v-for="(cpu, index) in cpus" :key="cpu.name">
+              <n-tooltip v-for="cpu in cpus" :key="cpu.name">
                 <template #trigger>
                   <div class="cpu-core-box">
-                    <span v-if="!dense" class="core-name">{{
-                      getCpuIndex(cpu.name, index)
-                    }}</span>
                     <span class="core-level"
                       ><span
                         :style="{
@@ -160,7 +150,9 @@ const getCpuIndex = (name: string, index: number) => {
                           backgroundColor: getUsageColor(cpu.usage),
                         }"
                     /></span>
-                    <span v-if="!dense">{{ Math.round(cpu.usage) }}%</span>
+                    <span v-if="!dense" class="core-usage"
+                      >{{ Math.round(cpu.usage) }}%</span
+                    >
                     <small
                       v-if="layout === 'expanded' && !dense && cpu.frequency"
                       class="frequency"
@@ -170,7 +162,7 @@ const getCpuIndex = (name: string, index: number) => {
                 </template>
                 {{ cpu.name }} · {{ cpu.usage.toFixed(1) }}% ·
                 {{ cpu.frequency }} MHz
-                <template v-if="cpu.temperature">
+                <template v-if="cpu.temperature != null">
                   · {{ cpu.temperature.toFixed(1) }}°C</template
                 >
               </n-tooltip>
@@ -213,9 +205,14 @@ const getCpuIndex = (name: string, index: number) => {
   line-height: 1.4;
   font-variant-numeric: tabular-nums;
 }
-.core-name {
-  color: v-bind("themeVars.textColor3");
-  font-size: 12px;
+/* Expanded frequency labels use the card width for their font size. */
+.overview-sections:not(.expanded) .cpu-core-box {
+  container-type: inline-size;
+}
+@container (width < 36px) {
+  .core-usage {
+    display: none;
+  }
 }
 .core-level {
   background: v-bind("themeVars.dividerColor");
@@ -228,6 +225,9 @@ const getCpuIndex = (name: string, index: number) => {
 .core-level span {
   width: 100%;
   min-height: 1px;
+}
+.widget-body.standard .core-meters:not(.dense) .core-level {
+  height: clamp(32px, calc(30cqh - 24px), 80px);
 }
 .dense {
   gap: 3px;

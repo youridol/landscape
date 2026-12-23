@@ -73,20 +73,19 @@ impl BehaviorModuleRecordRepository {
         payload: String,
         now_ms: f64,
     ) -> Result<BehaviorModuleRecord, DbError> {
-        if let Some(id) = id {
-            if let Some(model) = record_entity::Entity::find()
+        if let Some(id) = id
+            && let Some(model) = record_entity::Entity::find()
                 .filter(record_entity::Column::Id.eq(id))
                 .filter(record_entity::Column::Module.eq(module))
                 .one(&self.db)
                 .await
                 .map_err(DbError::database)?
-            {
-                let mut active: record_entity::ActiveModel = model.into();
-                active.payload = Set(payload);
-                active.updated_at = Set(now_ms);
-                let saved = active.update(&self.db).await.map_err(DbError::database)?;
-                return Ok(from_model(saved));
-            }
+        {
+            let mut active: record_entity::ActiveModel = model.into();
+            active.payload = Set(payload);
+            active.updated_at = Set(now_ms);
+            let saved = active.update(&self.db).await.map_err(DbError::database)?;
+            return Ok(from_model(saved));
         }
         let active = record_entity::ActiveModel {
             id: Set(DBId::new_v4().to_string()),

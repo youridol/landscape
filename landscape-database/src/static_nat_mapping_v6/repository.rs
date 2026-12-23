@@ -171,6 +171,10 @@ crate::impl_repository!(
 
 #[async_trait::async_trait]
 impl RepoValidator<StaticNatMappingV6Config> for StaticNatMappingV6Repository {
+    fn missing(&self, config: &StaticNatMappingV6Config) -> DbError {
+        reject(StaticNatConfigError::NotFound(config.id))
+    }
+
     async fn check_zone(
         &self,
         _txn: &DatabaseTransaction,
@@ -179,7 +183,7 @@ impl RepoValidator<StaticNatMappingV6Config> for StaticNatMappingV6Repository {
         Ok(())
     }
 
-    async fn validate_cross(
+    async fn normalize(
         &self,
         txn: &DatabaseTransaction,
         config: &mut StaticNatMappingV6Config,
@@ -190,6 +194,14 @@ impl RepoValidator<StaticNatMappingV6Config> for StaticNatMappingV6Repository {
             &mut config.wan_iface_name,
         )
         .await?;
+        Ok(())
+    }
+
+    async fn validate_snapshot(
+        &self,
+        txn: &DatabaseTransaction,
+        config: &StaticNatMappingV6Config,
+    ) -> Result<(), DbError> {
         validate_runtime_target_v6(txn, config).await
     }
 }

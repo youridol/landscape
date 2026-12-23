@@ -1,47 +1,71 @@
 <script lang="ts" setup>
+import ResourceLink from "@/components/common/ResourceLink.vue";
 import { useLanNetworkStore } from "@/stores/network/lan_network";
 import type {
   LanDeviceView,
   EnrolledDevice,
-  LanDeviceIpv6View,
 } from "@landscape-router/types/api/schemas";
 
+import type { LanClient } from "@/lib/network/lan";
+import {
+  addressRow,
+  compareAddresses,
+  formatDeviceName,
+  ipFilter,
+  type IpSort,
+  type IpFamily,
+} from "@/lib/network/lan_device";
 import { useMobileLayout } from "@/composables/useMobileLayout";
+import { useDeviceTagFilter } from "@/composables/useDeviceTagFilter";
 import {
   AddCircleIcon,
   ChevronDownIcon,
   ChevronUpIcon,
   EditIcon,
+  RefreshIcon,
+  SearchIcon,
+  SortIcon,
 } from "@/icons";
 import { computed, nextTick, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import { useLanDeviceFocus } from "@/composables/useLanDeviceFocus";
+import { useListFocus } from "@/composables/useRouteFocus";
+import { useRoute } from "vue-router";
+import { useThemeVars } from "naive-ui";
 import type { CountdownInst, SelectOption } from "naive-ui";
 
 import { useFrontEndStore } from "@/stores/app/front_end_config";
 import { usePreferenceStore } from "@/stores/app/preference";
 import { useEnrolledDeviceStore } from "@/stores/network/enrolled_device";
 import { useLanDeviceStore } from "@/stores/network/lan_device";
+import DeviceIcon from "@/components/network/device/DeviceIcon.vue";
 import EnrolledDeviceEditModal from "@/components/network/device/EnrolledDeviceEditModal.vue";
 import PresenceDots from "@/components/network/lan_device/PresenceDots.vue";
 
 const networks = useLanNetworkStore();
+const route = useRoute();
+const theme = useThemeVars();
 const { t } = useI18n();
 const frontEndStore = useFrontEndStore();
 const prefStore = usePreferenceStore();
 const enrolledDeviceStore = useEnrolledDeviceStore();
 const lanDeviceStore = useLanDeviceStore();
+const { filterTag, loadTags, matchesTag } = useDeviceTagFilter();
 
 const loading = ref(false);
 const mobile = useMobileLayout();
-const expandedDevice = ref<string>();
 
-async function refresh() {
+void networks.load().catch(() => undefined);
+void loadTags();
+
+async function refresh(force = false) {
   loading.value = true;
   try {
     await Promise.all([
       networks.load(),
       lanDeviceStore.UPDATE_INFO(),
-      enrolledDeviceStore.UPDATE_INFO(),
+      enrolledDeviceStore.UPDATE_INFO(force),
+      force && loadTags(),
     ]);
   } finally {
     loading.value = false;
@@ -50,11 +74,30 @@ async function refresh() {
 
 // ── Filters ──
 const iface_filter = ref<string | null>("all");
-const online_filter = ref<string | null>("all");
+const online_filter = ref("online");
+
+const ipSearch = ref("");
+const ipColumns = ["ipv4", "ipv6"] as const;
+const sort = ref<IpSort>();
+
+function toggleSort(family: IpFamily) {
+  if (sort.value?.family !== family)
+    sort.value = { family, order: "ascending" };
+  else if (sort.value.order === "ascending")
+    sort.value = { family, order: "descending" };
+  else sort.value = undefined;
+}
+
+function resetFilters(iface = "all", status = "all") {
+  ipSearch.value = "";
+  iface_filter.value = iface;
+  online_filter.value = status;
+  filterTag.value = null;
+}
 
 const iface_options = computed<SelectOption[]>(() => {
   const names = new Set<string>();
-  for (const device of lanDeviceStore.devices) {
+  for (const device of lanDeviceStore.devicesWithInterfaces) {
     if (device.iface_name) names.add(device.iface_name);
   }
   return [
@@ -71,16 +114,86 @@ const online_options = computed<SelectOption[]>(() => [
   { label: t("lan_device.online_no"), value: "offline" },
 ]);
 
-const show_devices = computed<LanDeviceView[]>(() => {
-  return lanDeviceStore.devices.filter((device) => {
-    if (iface_filter.value && iface_filter.value !== "all") {
-      if ((device.iface_name ?? "") !== iface_filter.value) return false;
-    }
-    if (online_filter.value === "online" && !device.online) return false;
-    if (online_filter.value === "offline" && device.online) return false;
-    return true;
-  });
+const addressRows = computed(() =>
+  lanDeviceStore.devicesWithInterfaces.map(addressRow),
+);
+const show_devices = computed(() => {
+  const search = ipSearch.value.trim();
+  const matchesIp = ipFilter(search);
+  const rows = [];
+  for (const row of addressRows.value) {
+    const { device } = row;
+    if (
+      iface_filter.value &&
+      iface_filter.value !== "all" &&
+      device.iface_name !== iface_filter.value
+    )
+      continue;
+    if (online_filter.value === "online" && !device.online) continue;
+    if (online_filter.value === "offline" && device.online) continue;
+    if (!matchesTag(device)) continue;
+    const matchingV6 =
+      !!search && device.ipv6_addrs.some(({ ip }) => matchesIp(ip));
+    if (search && !matchingV6 && !(device.ipv4 && matchesIp(device.ipv4.ip)))
+      continue;
+    rows.push({ ...row, matchingV6 });
+  }
+  return sort.value ? rows.sort(compareAddresses(sort.value)) : rows;
 });
+
+const ready = ref(false);
+const highlightedEntry = ref<string>();
+const focus = useListFocus(
+  computed(() => lanDeviceStore.devicesWithInterfaces),
+  (device) => device.entry_id,
+  "entry",
+  {
+    focus: useLanDeviceFocus(() => ready.value),
+    ready: () => ready.value,
+    reveal(id) {
+      highlightedEntry.value = id;
+      if (!show_devices.value.some(({ device }) => device.entry_id === id))
+        resetFilters();
+    },
+  },
+);
+const expandedDevice = computed(() =>
+  mobile.value ? focus.selected.value?.entry_id : undefined,
+);
+
+watch(
+  () => route.query.iface,
+  (iface) => {
+    resetFilters(typeof iface === "string" && iface ? iface : "all", "online");
+  },
+  { immediate: true },
+);
+watch(
+  [
+    () => route.query.device_id,
+    () => route.query.entry,
+    () => route.query.iface,
+  ],
+  async ([deviceId, entry, iface], _, onCleanup) => {
+    highlightedEntry.value = undefined;
+    ready.value = false;
+    if (!deviceId && !entry && !iface) return;
+    let cancelled = false;
+    onCleanup(() => {
+      cancelled = true;
+    });
+    try {
+      await Promise.all([
+        !lanDeviceStore.devices.length && lanDeviceStore.UPDATE_INFO(),
+        deviceId && enrolledDeviceStore.UPDATE_INFO(),
+      ]);
+      if (!cancelled) ready.value = true;
+    } catch {
+      // Keep the incoming target until the directory can be loaded.
+    }
+  },
+  { immediate: true, flush: "sync" },
+);
 
 // ── Static-IP mismatch warning (same rule as the retired DHCPv4 table) ──
 function bindingAppliesToIface(
@@ -109,38 +222,12 @@ function getConfiguredIpv4(mac?: string): string | undefined {
   return enrolledDeviceStore.GET_BINDING(mac)?.ipv4;
 }
 
-function device_name(device: LanDeviceView): string {
+function device_name(device: LanClient): string {
+  if (frontEndStore.presentation_mode) return formatDeviceName(device, true);
   return enrolledDeviceStore.GET_NAME_WITH_FALLBACK(
     device.mac,
     device.display_name || device.hostname || device.mac,
   );
-}
-
-// ── IPv6 display: one preferred address, the rest behind a tooltip ──
-// Source priority matches the directory's ownership semantics:
-// Static > DHCPv6 > SLAAC > Link Local.
-function sort_ipv6(addrs: LanDeviceIpv6View[]): LanDeviceIpv6View[] {
-  const rank = (source: string) =>
-    source === "static"
-      ? 0
-      : source === "dhcpv6"
-        ? 1
-        : source === "slaac"
-          ? 2
-          : 3;
-  return [...addrs].sort((a, b) => rank(a.source) - rank(b.source));
-}
-
-function primary_ipv6(device: LanDeviceView): string {
-  return sort_ipv6(device.ipv6_addrs)[0]?.ip ?? "";
-}
-
-function primary_ipv6_source(device: LanDeviceView): string {
-  return sort_ipv6(device.ipv6_addrs)[0]?.source ?? "";
-}
-
-function rest_ipv6(device: LanDeviceView): LanDeviceIpv6View[] {
-  return sort_ipv6(device.ipv6_addrs).slice(1);
 }
 
 // IPv6 'static' means the address is generated from the device's enrolled
@@ -208,6 +295,20 @@ function quickBind(device: LanDeviceView) {
 <template>
   <div class="page-stack" style="overflow: hidden">
     <div class="device-toolbar">
+      <n-input
+        v-model:value="ipSearch"
+        type="text"
+        :placeholder="t('lan_device.search_ip')"
+        :input-props="{
+          'aria-label': t('lan_device.search_ip'),
+          autocomplete: 'off',
+          spellcheck: false,
+        }"
+        size="small"
+        clearable
+      >
+        <template #prefix><n-icon :component="SearchIcon" /></template>
+      </n-input>
       <div class="device-filters">
         <label>
           <span>{{ t("lan_device.filter_iface") }}</span>
@@ -215,7 +316,6 @@ function quickBind(device: LanDeviceView) {
             v-model:value="iface_filter"
             :options="iface_options"
             size="small"
-            style="width: 160px"
           />
         </label>
         <label>
@@ -224,23 +324,59 @@ function quickBind(device: LanDeviceView) {
             v-model:value="online_filter"
             :options="online_options"
             size="small"
-            style="width: 120px"
+          />
+        </label>
+        <label>
+          <span>{{ t("device.tag") }}</span>
+          <n-select
+            v-model:value="filterTag"
+            :options="enrolledDeviceStore.tagOptions"
+            :placeholder="t('lan_device.filter_all')"
+            size="small"
+            filterable
+            clearable
           />
         </label>
       </div>
-      <n-button :loading="loading" @click="refresh">{{
-        t("common.refresh")
-      }}</n-button>
+      <n-button
+        :loading="loading"
+        :size="mobile ? 'small' : 'medium'"
+        :aria-label="t('common.refresh')"
+        @click="refresh(true)"
+      >
+        <template v-if="mobile" #icon><RefreshIcon /></template>
+        <span v-if="!mobile">{{ t("common.refresh") }}</span>
+      </n-button>
     </div>
 
     <n-scrollbar v-if="show_devices.length > 0" class="table-scroll">
       <n-table class="device-table" :bordered="true" striped size="small">
         <thead>
           <tr>
-            <th class="assign-head">{{ t("lan_device.name") }}</th>
+            <th class="assign-head name-head">
+              <span>{{ t("lan_device.name") }}</span>
+            </th>
             <th class="assign-head">{{ t("lan_device.mac_addr") }}</th>
-            <th class="assign-head">{{ t("lan_device.ipv4") }}</th>
-            <th class="assign-head">{{ t("lan_device.ipv6") }}</th>
+            <th
+              v-for="family in ipColumns"
+              :key="family"
+              class="assign-head ip-head"
+              :aria-sort="sort?.family === family ? sort.order : undefined"
+            >
+              <button type="button" @click="toggleSort(family)">
+                {{ t(`lan_device.${family}`) }}
+                <n-icon
+                  aria-hidden="true"
+                  :component="
+                    sort?.family !== family
+                      ? SortIcon
+                      : sort.order === 'ascending'
+                        ? ChevronUpIcon
+                        : ChevronDownIcon
+                  "
+                />
+              </button>
+            </th>
             <th class="assign-head">{{ t("lan_device.iface") }}</th>
             <th class="assign-head">{{ t("lan_device.online") }}</th>
             <th class="assign-head">{{ t("lan_device.last_active") }}</th>
@@ -255,43 +391,70 @@ function quickBind(device: LanDeviceView) {
         </thead>
         <tbody>
           <tr
-            v-for="device in show_devices"
+            v-for="{ device, primary, rest, matchingV6 } in show_devices"
             :key="device.entry_id"
-            :class="{ expanded: expandedDevice === device.entry_id }"
+            v-bind="focus.props(device)"
+            :class="{
+              expanded: expandedDevice === device.entry_id,
+              highlighted: highlightedEntry === device.entry_id,
+            }"
+            @animationend.self="highlightedEntry = undefined"
           >
             <td class="assign-item device-name">
-              <button
-                v-if="mobile"
-                type="button"
-                :aria-expanded="expandedDevice === device.entry_id"
-                @click="
-                  expandedDevice =
-                    expandedDevice === device.entry_id
-                      ? undefined
-                      : device.entry_id
-                "
-              >
-                <n-icon
-                  :component="
-                    expandedDevice === device.entry_id
-                      ? ChevronUpIcon
-                      : ChevronDownIcon
+              <div class="device-identity">
+                <DeviceIcon
+                  v-if="
+                    device.device_id ||
+                    enrolledDeviceStore.GET_BINDING_ID(device.mac)
                   "
+                  :icon="device.icon"
+                  :size="17"
+                  :color="device.online ? theme.primaryColor : theme.textColor3"
                 />
-                {{ device_name(device) || t("common.unnamed") }}
-              </button>
-              <template v-else>{{ device_name(device) }}</template>
+                <button
+                  v-if="mobile"
+                  type="button"
+                  :aria-expanded="expandedDevice === device.entry_id"
+                  @click="
+                    expandedDevice === device.entry_id
+                      ? focus.clear()
+                      : focus.select(device)
+                  "
+                >
+                  <span>{{ device_name(device) || t("common.unnamed") }}</span>
+                  <n-icon
+                    :component="
+                      expandedDevice === device.entry_id
+                        ? ChevronUpIcon
+                        : ChevronDownIcon
+                    "
+                  />
+                </button>
+                <span v-else>{{
+                  device_name(device) || t("common.unnamed")
+                }}</span>
+              </div>
             </td>
             <td class="assign-item" :data-label="t('lan_device.mac_addr')">
               <n-flex justify="center" align="center" size="small">
                 <span>{{ frontEndStore.MASK_INFO(device.mac) }}</span>
                 <n-tag
-                  v-if="device.device_id"
+                  v-if="
+                    device.device_id ||
+                    enrolledDeviceStore.GET_BINDING_ID(device.mac)
+                  "
                   size="tiny"
                   type="primary"
                   :bordered="false"
                 >
-                  {{ t("lan_device.enrolled") }}
+                  <ResourceLink
+                    resource="device"
+                    :resource-id="
+                      device.device_id ||
+                      enrolledDeviceStore.GET_BINDING_ID(device.mac)
+                    "
+                    >{{ t("lan_device.enrolled") }}</ResourceLink
+                  >
                 </n-tag>
               </n-flex>
             </td>
@@ -351,43 +514,44 @@ function quickBind(device: LanDeviceView) {
               </n-flex>
               <span v-else>—</span>
             </td>
-            <td class="assign-item" :data-label="t('lan_device.ipv6')">
+            <td
+              class="assign-item"
+              :class="{
+                'show-ipv6': matchingV6 || (primary && sort?.family === 'ipv6'),
+              }"
+              :data-label="t('lan_device.ipv6')"
+            >
               <n-flex
-                v-if="device.ipv6_addrs.length > 0"
+                v-if="primary"
                 justify="center"
                 align="center"
                 size="small"
               >
-                <span>{{ frontEndStore.MASK_INFO(primary_ipv6(device)) }}</span>
+                <span>{{ frontEndStore.MASK_INFO(primary.ip) }}</span>
                 <n-tag
                   size="tiny"
                   :bordered="false"
                   :type="
-                    ['slaac', 'link_local'].includes(
-                      primary_ipv6_source(device),
-                    )
+                    ['slaac', 'link_local'].includes(primary.source)
                       ? 'default'
                       : 'info'
                   "
                 >
-                  {{ ipv6_source_label(primary_ipv6_source(device)) }}
+                  {{ ipv6_source_label(primary.source) }}
                 </n-tag>
-                <template v-if="mobile">
-                  <span v-for="addr in rest_ipv6(device)" :key="addr.ip"
+                <template v-if="mobile || matchingV6">
+                  <span v-for="addr in rest" :key="addr.ip"
                     >{{ frontEndStore.MASK_INFO(addr.ip) }} ·
                     {{ ipv6_source_label(addr.source) }}</span
                   >
                 </template>
-                <n-tooltip
-                  v-else-if="rest_ipv6(device).length > 0"
-                  trigger="hover"
-                >
+                <n-tooltip v-else-if="rest.length > 0" trigger="hover">
                   <template #trigger>
                     <n-tag size="tiny" :bordered="false"
-                      >+{{ rest_ipv6(device).length }}</n-tag
+                      >+{{ rest.length }}</n-tag
                     >
                   </template>
-                  <div v-for="addr in rest_ipv6(device)" :key="addr.ip">
+                  <div v-for="addr in rest" :key="addr.ip">
                     {{ frontEndStore.MASK_INFO(addr.ip) }} ·
                     {{ ipv6_source_label(addr.source) }}
                   </div>
@@ -500,14 +664,9 @@ function quickBind(device: LanDeviceView) {
       "
     >
       <template v-if="lanDeviceStore.devices.length" #extra>
-        <n-button
-          size="small"
-          @click="
-            iface_filter = 'all';
-            online_filter = 'all';
-          "
-          >{{ t("common.clear_filters") }}</n-button
-        >
+        <n-button size="small" @click="resetFilters()">{{
+          t("common.clear_filters")
+        }}</n-button>
       </template>
     </n-empty>
   </div>
@@ -521,40 +680,81 @@ function quickBind(device: LanDeviceView) {
 </template>
 
 <style scoped>
-.device-toolbar,
-.device-filters,
 .device-filters label {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 8px;
 }
 .device-toolbar {
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: minmax(180px, 260px) minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+}
+.device-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 220px) minmax(0, 180px) minmax(0, 220px);
+  gap: 12px;
+}
+.device-filters label > span {
+  flex-shrink: 0;
+}
+.device-filters .n-select {
+  min-width: 0;
+}
+.ip-head button {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.ip-head[aria-sort] button,
+.ip-head button:hover {
+  color: v-bind("theme.primaryColor");
+}
+@media (max-width: 1000px) {
+  .device-toolbar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+  }
+  .device-filters {
+    grid-area: 2 / 1 / 3 / -1;
+  }
 }
 @media (max-width: 768px) {
   .device-filters {
-    flex: 1;
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
   }
   .device-filters label {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 4px;
-  }
-  .device-filters :deep(.n-select) {
-    width: 100% !important;
-  }
-  .device-toolbar {
-    align-items: end;
   }
   .device-table {
     display: block;
     border: 0;
     background: transparent;
   }
-  .device-table thead {
+  .device-table thead,
+  .device-table thead tr {
+    display: flex;
+  }
+  .device-table thead th:not(.ip-head) {
     display: none;
+  }
+  .device-table thead th.ip-head {
+    padding: 0;
+    background: transparent;
+    border: 0;
+  }
+  .ip-head button {
+    padding: 8px 12px;
   }
   .device-table tbody {
     display: grid;
@@ -583,7 +783,11 @@ function quickBind(device: LanDeviceView) {
   .device-name button {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 6px;
+    padding: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
     min-height: 32px;
     font: inherit;
     font-weight: 600;
@@ -605,6 +809,7 @@ function quickBind(device: LanDeviceView) {
   .device-table td:not(.device-name, .device-online, .device-ipv4) {
     display: none;
   }
+  .device-table tr td.assign-item.show-ipv6,
   .device-table tr.expanded td:not(.device-name, .device-online, .device-ipv4) {
     display: flex;
     grid-column: 1 / -1;
@@ -613,6 +818,7 @@ function quickBind(device: LanDeviceView) {
     gap: 8px;
     padding-block: 5px;
   }
+  .show-ipv6::before,
   .expanded td:not(.device-name, .device-online, .device-ipv4)::before {
     content: attr(data-label);
     flex-shrink: 0;
@@ -620,9 +826,60 @@ function quickBind(device: LanDeviceView) {
   }
 }
 
+@keyframes highlight-device {
+  0%,
+  78% {
+    background-color: color-mix(
+      in srgb,
+      var(--highlight) 18%,
+      var(--n-td-color)
+    );
+  }
+}
+.device-table tr.highlighted {
+  --highlight: v-bind("theme.primaryColor");
+  animation: highlight-device 3s;
+}
+@media (min-width: 769px) {
+  .device-table tr.highlighted td {
+    animation: highlight-device 3s;
+  }
+}
+
 .table-scroll {
   flex: 1;
   min-height: 0;
+}
+.device-table {
+  --icon-size: 17px;
+  --name-gap: 8px;
+}
+.device-table .name-head {
+  text-align: start;
+}
+.name-head span {
+  margin-inline-start: calc(var(--icon-size) + var(--name-gap));
+}
+.device-identity {
+  display: grid;
+  grid-template-columns: var(--icon-size) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--name-gap);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.device-identity > :last-child {
+  grid-column: 2;
+}
+@media (min-width: 769px) {
+  .device-table .name-head,
+  .device-table .device-name {
+    padding-inline-start: 14px;
+  }
+  .device-identity {
+    min-width: 96px;
+    max-width: 240px;
+  }
 }
 .assign-head {
   text-align: center;

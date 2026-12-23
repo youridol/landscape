@@ -279,12 +279,15 @@ mod tests {
                 lan_network_id: None,
                 name: "device".to_string(),
                 fake_name: None,
+                show_in_topology: false,
+                icon: Default::default(),
                 remark: None,
                 hostname: None,
                 mac: MacAddr::new(0x00, 0x11, 0x22, 0x33, 0x44, 0x55),
                 ipv4: None,
                 ipv6: None,
-                tag: vec![],
+                tag_ids: vec![],
+                legacy_tags: vec![],
                 dhcp_custom_options: vec![],
                 dhcp_filter_options: vec![],
             },
@@ -321,7 +324,7 @@ impl RepoValidator<FlowConfig> for FlowConfigRepository {
         Ok(())
     }
 
-    async fn validate_cross(
+    async fn normalize(
         &self,
         txn: &DatabaseTransaction,
         config: &mut FlowConfig,
@@ -343,7 +346,14 @@ impl RepoValidator<FlowConfig> for FlowConfigRepository {
                 }
             }
         }
+        Ok(())
+    }
 
+    async fn validate_snapshot(
+        &self,
+        txn: &DatabaseTransaction,
+        config: &FlowConfig,
+    ) -> Result<(), DbError> {
         let modes: Vec<_> = config.flow_match_rules.iter().map(|r| r.mode.clone()).collect();
 
         validate_modes_resolvable(txn, &modes).await?;
@@ -387,6 +397,7 @@ impl RepoValidator<FlowConfig> for FlowConfigRepository {
 #[cfg(test)]
 mod wan_link_ref_tests {
     use landscape_common::database::store::ConfigStore;
+    use landscape_common::database::store::InternalConfigStore;
     use landscape_common::domain::flow::{FlowTarget, WeightedFlowTarget, config::FlowConfig};
     use landscape_common::domain::wan::link::{WanLinkConfig, WanLinkKind};
     use sea_orm::prelude::Uuid;
@@ -409,10 +420,12 @@ mod wan_link_ref_tests {
             name: String::new(),
             attach_iface_name: attach.to_string(),
             link_chain_id: 0,
-            kind,
+            session: landscape_common::domain::wan::link::WanSessionConfig {
+                kind,
+                v4: Default::default(),
+                pd: Default::default(),
+            },
             vlan: Default::default(),
-            v4: Default::default(),
-            pd: Default::default(),
             nat: Default::default(),
             firewall: Default::default(),
             mss: Default::default(),
@@ -441,20 +454,48 @@ mod wan_link_ref_tests {
     async fn setup() -> (LandscapeDBServiceProvider, Uuid) {
         let provider = LandscapeDBServiceProvider::mem_test_db().await;
         let id = Uuid::new_v4();
-        provider.wan_link_store().upsert(link(id, "eth1", pppd("ppp0"))).await.unwrap();
+        provider.wan_link_store().upsert_unchecked(link(id, "eth1", pppd("ppp0"))).await.unwrap();
         (provider, id)
+    }
+
+    #[tokio::test]
+    async fn referenced_link_blocks_direct_and_zone_deletion() {
+        use landscape_common::domain::iface::{IfaceZoneType, NetworkIfaceConfig};
+        let (provider, id) = setup().await;
+        let mut iface = provider
+            .iface_store()
+            .upsert_unchecked(NetworkIfaceConfig::crate_bridge(
+                "eth1".into(),
+                Some(IfaceZoneType::Wan),
+            ))
+            .await
+            .unwrap()
+            .new;
+        let flows = provider.flow_rule_store();
+        let mut rule = flow_config(id, "ppp0");
+        rule.enable = false;
+        let rule = flows.insert(rule).await.unwrap().new;
+        let links = provider.wan_link_store();
+        assert!(links.ensure_iface_links_deletable("eth1").await.is_err());
+        assert!(links.delete_and_get(id).await.is_err());
+        iface.zone_type = IfaceZoneType::Lan;
+        assert!(provider.iface_ops().change_zone_cascade(iface.clone()).await.is_err());
+        assert_eq!(
+            provider.iface_store().find_by_id("eth1".into()).await.unwrap().unwrap().zone_type,
+            IfaceZoneType::Wan
+        );
+        assert!(links.find_by_id(id).await.unwrap().is_some());
+        flows.delete_and_get(rule.id).await.unwrap();
+        provider.iface_ops().change_zone_cascade(iface).await.unwrap();
+        assert!(links.find_by_id(id).await.unwrap().is_none());
     }
 
     #[tokio::test]
     async fn interface_target_mirror_is_rewritten_from_the_link() {
         let (provider, link_id) = setup().await;
 
-        let saved = provider
-            .flow_rule_store()
-            .checked_upsert(flow_config(link_id, "stale"))
-            .await
-            .unwrap()
-            .new;
+        let saved =
+            provider.flow_rule_store().insert(flow_config(link_id, "stale")).await.unwrap().new;
         match &saved.flow_targets[0].target {
             FlowTarget::Interface { name, .. } => assert_eq!(name, "ppp0"),
             other => panic!("expected interface target, got {other:?}"),
@@ -465,8 +506,7 @@ mod wan_link_ref_tests {
     async fn interface_target_with_unknown_link_id_is_rejected() {
         let (provider, _) = setup().await;
 
-        let result =
-            provider.flow_rule_store().checked_upsert(flow_config(Uuid::new_v4(), "ppp0")).await;
+        let result = provider.flow_rule_store().insert(flow_config(Uuid::new_v4(), "ppp0")).await;
         assert!(result.is_err(), "an unknown link_id must be rejected");
     }
 }
@@ -475,6 +515,7 @@ mod wan_link_ref_tests {
 mod cascade_delete_tests {
     use landscape_common::database::FlowId;
     use landscape_common::database::error::DbError;
+    use landscape_common::database::store::InternalConfigStore;
     use landscape_common::database::store::{ConfigFlowStore, ConfigStore};
     use landscape_common::domain::dns::rule::{DNSRuleConfig, FilterResult};
     use landscape_common::domain::flow::config::FlowConfig;
@@ -536,14 +577,38 @@ mod cascade_delete_tests {
         let provider = LandscapeDBServiceProvider::mem_test_db().await;
         let victim_flow_uuid = Uuid::new_v4();
 
-        provider.flow_rule_store().upsert(flow(victim_flow_uuid, victim_flow_id)).await.unwrap();
-        provider.flow_rule_store().upsert(flow(Uuid::new_v4(), other_flow_id)).await.unwrap();
+        provider
+            .flow_rule_store()
+            .upsert_unchecked(flow(victim_flow_uuid, victim_flow_id))
+            .await
+            .unwrap();
+        provider
+            .flow_rule_store()
+            .upsert_unchecked(flow(Uuid::new_v4(), other_flow_id))
+            .await
+            .unwrap();
 
-        provider.dns_rule_store().upsert(dns_rule(Uuid::new_v4(), victim_flow_id)).await.unwrap();
-        provider.dns_rule_store().upsert(dns_rule(Uuid::new_v4(), other_flow_id)).await.unwrap();
+        provider
+            .dns_rule_store()
+            .upsert_unchecked(dns_rule(Uuid::new_v4(), victim_flow_id))
+            .await
+            .unwrap();
+        provider
+            .dns_rule_store()
+            .upsert_unchecked(dns_rule(Uuid::new_v4(), other_flow_id))
+            .await
+            .unwrap();
 
-        provider.dst_ip_rule_store().upsert(ip_rule(Uuid::new_v4(), victim_flow_id)).await.unwrap();
-        provider.dst_ip_rule_store().upsert(ip_rule(Uuid::new_v4(), other_flow_id)).await.unwrap();
+        provider
+            .dst_ip_rule_store()
+            .upsert_unchecked(ip_rule(Uuid::new_v4(), victim_flow_id))
+            .await
+            .unwrap();
+        provider
+            .dst_ip_rule_store()
+            .upsert_unchecked(ip_rule(Uuid::new_v4(), other_flow_id))
+            .await
+            .unwrap();
 
         (provider, victim_flow_uuid)
     }
@@ -563,10 +628,10 @@ mod cascade_delete_tests {
     }
 
     #[tokio::test]
-    async fn checked_upsert_rejects_reserved_default_flow_id() {
+    async fn insert_rejects_reserved_default_flow_id() {
         let provider = LandscapeDBServiceProvider::mem_test_db().await;
 
-        let result = provider.flow_rule_store().checked_upsert(flow(Uuid::new_v4(), 0)).await;
+        let result = provider.flow_rule_store().insert(flow(Uuid::new_v4(), 0)).await;
 
         assert!(matches!(result, Err(DbError::Validation(_))));
         assert!(provider.flow_rule_store().list().await.unwrap().is_empty());
@@ -593,7 +658,7 @@ mod cascade_delete_tests {
         let mut cfg = flow(id, 5);
         cfg.balance_mode = FlowBalanceMode::FiveTuple;
 
-        provider.flow_rule_store().upsert(cfg).await.unwrap();
+        provider.flow_rule_store().upsert_unchecked(cfg).await.unwrap();
         let loaded = provider.flow_rule_store().find_by_id(id).await.unwrap().unwrap();
         assert_eq!(loaded.balance_mode, FlowBalanceMode::FiveTuple);
 

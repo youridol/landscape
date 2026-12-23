@@ -7,12 +7,12 @@ use landscape_common::{
     domain::flow::{config::FlowConfig, dataplane::FlowRuleDataplane},
     domain::wan::link::WanLinkHealthState,
     event::dns::DnsEvent,
-    event::hub::EnrolledDeviceEventReader,
+    event::hub::{EnrolledDeviceEventReader, WanChangeEvent, WanChangeEventReader},
 };
 use landscape_database::{
     flow_rule::repository::FlowConfigRepository, provider::LandscapeDBServiceProvider,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast::error::RecvError, mpsc};
 use uuid::Uuid;
 
 use crate::sys_service::route::IpRouteService;
@@ -31,16 +31,13 @@ impl FlowRuleService {
         dns_events_tx: mpsc::Sender<DnsEvent>,
         route_service: IpRouteService,
         device_reader: EnrolledDeviceEventReader,
+        mut wan_changes: WanChangeEventReader,
         dataplane: Arc<dyn FlowRuleDataplane>,
     ) -> Self {
         let store = store_provider.flow_rule_store();
         let result = Self { store, dns_events_tx, route_service, dataplane };
-        // Subscribe before the initial sync so no WanRouteEvent or
-        // WanLinkHealthEvent can slip in between the sync and the
-        // subscription; events arriving during the sync only trigger a
-        // redundant, idempotent resync.
-        let wan_route_events = result.route_service.subscribe_wan_route_events();
-        let health_events = result.route_service.subscribe_health_events();
+        // Readers are subscribed before the initial sync. Changes during the
+        // sync trigger a redundant, idempotent refresh.
         result.refresh_flow_matches().await;
         result.sync_all_flow_wan_targets().await;
 
@@ -52,50 +49,25 @@ impl FlowRuleService {
             }
         });
 
-        // Recompute the per-flow WAN target selectors whenever the route service
-        // reports a WAN route change or an Unhealthy health transition; a
-        // single observer serializes both streams against each other.
         let this = result.clone();
         spawn_task(task_label::task::FLOW_WAN_ROUTE_OBSERVER, async move {
-            let mut route_events = wan_route_events;
-            let mut health_events = health_events;
-            let mut route_open = true;
-            let mut health_open = true;
-            while route_open || health_open {
-                let should_sync = tokio::select! {
-                    event = route_events.recv(), if route_open => match event {
-                        Ok(_) => true,
-                        Err(broadcast::error::RecvError::Lagged(missed)) => {
-                            tracing::warn!(
-                                "flow wan route observer missed {missed} route events; resyncing"
-                            );
-                            true
+            loop {
+                match wan_changes.recv().await {
+                    Ok(WanChangeEvent::Route(_)) => {}
+                    Ok(WanChangeEvent::Health(event)) => {
+                        // Only transitions into or out of Unhealthy affect target eligibility.
+                        if event.from != WanLinkHealthState::Unhealthy
+                            && event.to != WanLinkHealthState::Unhealthy
+                        {
+                            continue;
                         }
-                        Err(broadcast::error::RecvError::Closed) => {
-                            route_open = false;
-                            false
-                        }
-                    },
-                    event = health_events.recv(), if health_open => match event {
-                        Ok(ev) => {
-                            ev.from == WanLinkHealthState::Unhealthy
-                                || ev.to == WanLinkHealthState::Unhealthy
-                        }
-                        Err(broadcast::error::RecvError::Lagged(missed)) => {
-                            tracing::warn!(
-                                "flow wan route observer missed {missed} health events; resyncing"
-                            );
-                            true
-                        }
-                        Err(broadcast::error::RecvError::Closed) => {
-                            health_open = false;
-                            false
-                        }
-                    },
-                };
-                if should_sync {
-                    this.sync_all_flow_wan_targets().await;
+                    }
+                    Err(RecvError::Lagged(missed)) => {
+                        tracing::warn!(missed, "flow observer missed WAN changes, resyncing");
+                    }
+                    Err(RecvError::Closed) => break,
                 }
+                this.sync_all_flow_wan_targets().await;
             }
         });
 
@@ -160,13 +132,13 @@ impl ConfigStoreController for FlowRuleService {
 
 #[cfg(test)]
 mod tests {
+    use landscape_common::database::store::InternalConfigStore;
     use std::collections::HashMap;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use landscape_common::database::FlowId;
-    use landscape_common::database::store::ConfigStore;
     use landscape_common::domain::flow::config::{FlowBalanceMode, FlowConfig};
     use landscape_common::domain::flow::dataplane::NoopFlowRuleDataplane;
     use landscape_common::domain::flow::{FlowTarget, WeightedFlowTarget};
@@ -177,7 +149,7 @@ mod tests {
         dataplane::{PublishError, PublishOutcome, WanTargetBatch, WanTargetCandidate},
     };
     use landscape_database::provider::LandscapeDBServiceProvider;
-    use tokio::sync::{broadcast, mpsc};
+    use tokio::sync::mpsc;
     use uuid::Uuid;
 
     use super::*;
@@ -265,7 +237,9 @@ mod tests {
     async fn health_events_drive_zero_redial_ecmp_failover_and_isolated_fail_open() {
         let provider = LandscapeDBServiceProvider::mem_test_db().await;
         let dataplane = Arc::new(RecordingRouteDataplane::default());
-        let route_service = IpRouteService::new(dataplane.clone());
+        let hub = landscape_common::event::hub::EventHub::new();
+        let route_service = IpRouteService::with_events(dataplane.clone(), hub.route_sender());
+        let events = hub.spawn();
 
         let wan1_id = Uuid::new_v4();
         let wan2_id = Uuid::new_v4();
@@ -288,7 +262,7 @@ mod tests {
             (6, FlowBalanceMode::Failover, dual_targets),
         ] {
             flow_store
-                .upsert(FlowConfig {
+                .upsert_unchecked(FlowConfig {
                     id: Uuid::new_v4(),
                     enable: true,
                     flow_id,
@@ -304,12 +278,12 @@ mod tests {
         }
 
         let (dns_tx, _dns_rx) = mpsc::channel(8);
-        let (_dev_tx, dev_rx) = broadcast::channel(8);
         let _flow_service = FlowRuleService::new(
             provider,
             dns_tx,
             route_service.clone(),
-            EnrolledDeviceEventReader::new(dev_rx),
+            events.subscribe_device(),
+            events.subscribe_wan_changes(),
             Arc::new(NoopFlowRuleDataplane),
         )
         .await;
@@ -400,14 +374,40 @@ mod tests {
         assert_eq!(dataplane.target_ifaces_v4(4), isolated_wan2);
         assert_eq!(dataplane.target_ifaces_v6(4), isolated_wan2);
 
-        // A real HC transition away from the preferred link, then automatic failback.
+        // An IPv6-only outage must leave IPv4 weights and its preferred WAN intact.
+        route_service
+            .update_family_health(
+                landscape_common::domain::ddns::IpFamily::Ipv6,
+                health(wan2_id, WanLinkHealthState::Unhealthy),
+            )
+            .await;
+        wait_until(|| {
+            dataplane.target_ifaces_v6(5) == only_wan1_ecmp
+                && dataplane.target_ifaces_v6(6) == vec![(10, 1)]
+        })
+        .await;
+        assert_eq!(dataplane.target_ifaces_v4(5), dual);
+        assert_eq!(dataplane.target_ifaces_v4(6), isolated_wan2);
+
         route_service.update_link_health(health(wan2_id, WanLinkHealthState::Unhealthy)).await;
         wait_until(|| failover_uses(10)).await;
         route_service.update_link_health(health(wan2_id, WanLinkHealthState::Healthy)).await;
+        route_service
+            .update_family_health(
+                landscape_common::domain::ddns::IpFamily::Ipv6,
+                health(wan2_id, WanLinkHealthState::Healthy),
+            )
+            .await;
         wait_until(|| failover_uses(11)).await;
 
         // WAN1 flips Unhealthy: Flow 2 and Flow 5 converge both v4 & v6 to WAN2 in 0s.
         route_service.update_link_health(health(wan1_id, WanLinkHealthState::Unhealthy)).await;
+        route_service
+            .update_family_health(
+                landscape_common::domain::ddns::IpFamily::Ipv6,
+                health(wan1_id, WanLinkHealthState::Unhealthy),
+            )
+            .await;
         wait_until(|| {
             dataplane.target_ifaces_v4(5) == only_wan2_ecmp
                 && dataplane.target_ifaces_v6(5) == only_wan2_ecmp
@@ -420,6 +420,12 @@ mod tests {
 
         // Both WAN1 & WAN2 Unhealthy: Flow 2 & Flow 5 fail-open back to both targets; Flow 4 stays WAN2.
         route_service.update_link_health(health(wan2_id, WanLinkHealthState::Unhealthy)).await;
+        route_service
+            .update_family_health(
+                landscape_common::domain::ddns::IpFamily::Ipv6,
+                health(wan2_id, WanLinkHealthState::Unhealthy),
+            )
+            .await;
         wait_until(|| {
             dataplane.target_ifaces_v4(5) == dual
                 && dataplane.target_ifaces_v6(5) == dual
@@ -432,6 +438,12 @@ mod tests {
         // WAN1 recovers Healthy while WAN2 stays Unhealthy: Flow 2 & Flow 5 converge to WAN1,
         // while isolated Flow 4 MUST remain pinned to WAN2 (never leak to WAN1).
         route_service.update_link_health(health(wan1_id, WanLinkHealthState::Healthy)).await;
+        route_service
+            .update_family_health(
+                landscape_common::domain::ddns::IpFamily::Ipv6,
+                health(wan1_id, WanLinkHealthState::Healthy),
+            )
+            .await;
         wait_until(|| {
             dataplane.target_ifaces_v4(5) == only_wan1_ecmp
                 && dataplane.target_ifaces_v6(5) == only_wan1_ecmp
@@ -445,6 +457,12 @@ mod tests {
 
         // WAN2 recovers Healthy: Flow 2 & Flow 5 restore 2:3 dual-stack ECMP.
         route_service.update_link_health(health(wan2_id, WanLinkHealthState::Healthy)).await;
+        route_service
+            .update_family_health(
+                landscape_common::domain::ddns::IpFamily::Ipv6,
+                health(wan2_id, WanLinkHealthState::Healthy),
+            )
+            .await;
         wait_until(|| {
             dataplane.target_ifaces_v4(5) == dual
                 && dataplane.target_ifaces_v6(5) == dual
@@ -457,13 +475,26 @@ mod tests {
         // Stopping HC clears a previous Unhealthy verdict. An unmonitored WAN2
         // is just as eligible as the verified Healthy WAN1, so its priority wins.
         route_service.update_link_health(health(wan2_id, WanLinkHealthState::Unhealthy)).await;
+        route_service
+            .update_family_health(
+                landscape_common::domain::ddns::IpFamily::Ipv6,
+                health(wan2_id, WanLinkHealthState::Unhealthy),
+            )
+            .await;
         wait_until(|| failover_uses(10)).await;
         route_service.clear_link_health(wan2_id).await;
+        route_service
+            .clear_family_health(landscape_common::domain::ddns::IpFamily::Ipv6, wan2_id)
+            .await;
         wait_until(|| failover_uses(11)).await;
 
-        // Losing just the IPv4 route moves both families to WAN1 for failover only.
+        // Losing just the IPv4 route moves only IPv4 to WAN1 for failover only.
         route_service.remove_ipv4_link_route(wan2_id).await;
-        wait_until(|| failover_uses(10)).await;
+        wait_until(|| {
+            dataplane.target_ifaces_v4(6) == vec![(10, 1)]
+                && dataplane.target_ifaces_v6(6) == vec![(11, 1)]
+        })
+        .await;
         assert_eq!(dataplane.target_ifaces_v4(5), only_wan1_ecmp);
         assert_eq!(dataplane.target_ifaces_v6(5), dual);
     }

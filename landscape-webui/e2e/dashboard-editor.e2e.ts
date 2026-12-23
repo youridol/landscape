@@ -1,4 +1,5 @@
 import { expect, test } from "./fixtures";
+import webuiPackage from "../package.json" with { type: "json" };
 import type { DashboardLayout } from "@landscape-router/types/api/schemas";
 import type { Page } from "@playwright/test";
 
@@ -37,10 +38,10 @@ test("1080p dashboard fits the viewport and saves only committed grid changes", 
 }) => {
   await page.goto("/");
   const cpu = page.locator('[data-widget="cpu"]');
-  await expect(page.locator(".topology-flow")).toBeVisible();
+  await expect(page.locator(".logical-flow")).toBeVisible();
   await expect(page.locator(".topology-widget > .n-divider")).toHaveCount(0);
   const radius = await page
-    .locator(".topology-flow")
+    .locator(".logical-flow")
     .evaluate((el) => getComputedStyle(el).borderRadius);
   await expect(cpu.locator(".n-card")).toHaveCSS("border-radius", radius);
   expect(
@@ -52,7 +53,9 @@ test("1080p dashboard fits the viewport and saves only committed grid changes", 
       ]),
   ).toEqual([0, 0]);
   await button(page, "Edit dashboard").click();
-  await expect(page.locator(".topology-minimap")).toBeInViewport({ ratio: 1 });
+  await expect(page.locator(".logical-flow .is-router")).toBeInViewport({
+    ratio: 0.999999,
+  });
   await button(page, "Remove widget Network topology").click();
   async function drag(selector: string, dx: number, dy: number) {
     const box = (await cpu.locator(selector).boundingBox())!;
@@ -78,9 +81,9 @@ test("1080p dashboard fits the viewport and saves only committed grid changes", 
   await cpu.click({ button: "right" });
   await page.getByText("Edit dashboard", { exact: true }).click();
   await button(page, "Restore defaults").click();
-  await expect(page.locator(".topology-flow")).toBeVisible();
+  await expect(page.locator(".logical-flow")).toBeVisible();
   await button(page, "Cancel").click();
-  await expect(page.locator(".topology-flow")).toHaveCount(0);
+  await expect(page.locator(".logical-flow")).toHaveCount(0);
   await expect(cpu).toHaveAttribute("gs-w", "5");
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(button(page, "Show details")).toBeVisible();
@@ -198,7 +201,7 @@ async function mockOverview(page: Page) {
           host_name: "landscape",
           system_name: "Linux",
           kernel_version: "6.12",
-          landscape_version: "0.28.3",
+          landscape_version: webuiPackage.version,
           start_at: 1,
         },
       },
@@ -307,7 +310,12 @@ test("browser chrome and scaled desktops leave the default dashboard fully visib
 }) => {
   await mockOverview(page);
   await page.goto("/");
-  await expect(page.locator(".cpu-core-box")).toHaveCount(8);
+  const cores = page.locator(".cpu-core-box");
+  await expect(cores).toHaveCount(8);
+  await expect(cores.first()).toHaveText(/^100%(?:\s*2450 MHz)?$/);
+  await cores.first().hover();
+  await expect(page.getByText("CPU 0 · 100.0% · 2450 MHz")).toBeVisible();
+  await page.mouse.move(0, 0);
   await expect(
     page.locator(".dns-status-card .n-statistic").first(),
   ).toBeVisible();
@@ -320,7 +328,7 @@ test("browser chrome and scaled desktops leave the default dashboard fully visib
     [1366, 680],
   ]) {
     await page.setViewportSize({ width, height });
-    const map = page.locator(".topology-flow");
+    const map = page.locator(".logical-flow");
     await expect
       .poll(async () =>
         Math.round(
@@ -328,11 +336,15 @@ test("browser chrome and scaled desktops leave the default dashboard fully visib
         ),
       )
       .toBe(height - 12);
-    await expect(page.locator(".topology-minimap")).toBeInViewport({
-      ratio: 1,
+    await expect(page.locator(".logical-flow .is-router")).toBeInViewport({
+      ratio: 0.999999,
     });
     if (height >= 760) {
       await expect(page.locator(".cpu-stats")).toBeVisible();
+      await expect(cores.locator(".core-level").first()).toBeVisible();
+      await expect(cores.locator(".core-usage").first()).toBeVisible({
+        visible: width === 1920,
+      });
       const dividers = page.locator(".overview-sections > .n-divider");
       await expect(dividers).toHaveCount(4);
       const positions = await dividers.evaluateAll((lines) =>
@@ -449,4 +461,52 @@ test("failed reads allow retry and a conflicting save keeps the draft until canc
   await button(page, "Cancel").click();
   await expect(page.getByText("No widgets on this dashboard")).toBeVisible();
   await expect(page.locator("[data-widget]")).toHaveCount(0);
+});
+
+test("temperature widget is optional and keeps non-CPU readings separate", async ({
+  page,
+}) => {
+  let sensors = [
+    {
+      id: "hwmon1_1",
+      label: "nvme Composite",
+      kind: "nvme",
+      temperature: 72,
+      max: 81,
+      critical: 70,
+    },
+    {
+      id: "hwmon2_1",
+      label: "acpitz temp1",
+      kind: "other",
+      temperature: 0,
+      max: 30,
+      critical: null,
+    },
+  ];
+  await page.route("**/api/v1/system/info/interval", (route) =>
+    route.fulfill({ json: { data: { temperature_sensors: sensors } } }),
+  );
+  await page.goto("/");
+  const card = page.locator('[data-widget="temperature"]');
+  await expect(card).toHaveCount(0);
+  await button(page, "Edit dashboard").click();
+  await button(page, "Remove widget Network topology").click();
+  await button(page, "Add widget").click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Temperatures" })
+    .click();
+  await button(page, "Save").click();
+  await page.reload();
+  await expect(page.locator('[data-widget="cpu"]')).toContainText("N/A");
+  const nvme = card.getByRole("row").filter({ hasText: "nvme Composite" });
+  await expect(nvme).toContainText("72.0°C");
+  await expect(nvme).toContainText("81.0°C");
+  await expect(nvme).toContainText("70.0°C");
+  await expect(nvme).toContainText("Critical temperature reached");
+  await expect(card).toContainText("0.0°C");
+  sensors = [];
+  await page.reload();
+  await expect(card).toContainText("No sensor data");
 });

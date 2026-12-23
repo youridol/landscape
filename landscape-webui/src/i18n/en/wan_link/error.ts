@@ -2,15 +2,23 @@ export default {
   "wan_link.not_found": "WAN link not found (ID: {0})",
   "wan_link.runtime_status_not_found":
     "WAN link runtime status not found (ID: {0})",
+  "wan_link.in_use":
+    "WAN link “{link}” is still in use. Reassign or remove these references first: {references}.",
   "wan_link.unknown_reference":
     "Referenced WAN link '{link_id}' does not exist",
   "wan_link.empty_attach_iface": "Attach interface name must not be empty",
+  "wan_link.invalid_attach_iface":
+    "WAN interface name '{iface_name}' is invalid or reserved",
+  "wan_link.gateway_equals_address":
+    "Static WAN IPv4 address {ip} must differ from its gateway",
+  "wan_link.lan_address_conflict":
+    "Static WAN IPv4 address {ip} is already assigned to a LAN",
   "wan_link.attach_iface_missing": "Attach interface '{iface_name}' not found",
   "wan_link.invalid_chain_id":
     "link_chain_id ({chain_id}) must be 0 (unassigned) or between {min} and {max}",
   "wan_link.empty_ppp_iface": "PPPoE interface name must not be empty",
   "wan_link.invalid_ppp_iface":
-    "Invalid PPPoE interface name '{iface_name}' (1..={max_len} ASCII letters, digits, '-' or '_', without surrounding whitespace)",
+    "Invalid or reserved PPPoE interface name '{iface_name}' (1..={max_len} ASCII letters, digits, '-' or '_', without surrounding whitespace)",
   "wan_link.ppp_same_as_attach":
     "PPPoE interface name '{iface_name}' cannot be the same as its attached interface",
   "wan_link.empty_ppp_field": "PPPoE field '{field}' must not be empty",
@@ -22,8 +30,6 @@ export default {
     "expected_pd_len ({len}) must be between 56 and 64",
   "wan_link.invalid_mss_clamp_size":
     "clamp_size ({clamp_size}) must be between 536 and 1500",
-  "wan_link.health_check.ipv6_unsupported":
-    "Health check ICMP targets must be IPv4 addresses",
   "wan_link.health_check.nothing_to_probe":
     "Health check is enabled without probe targets or gateway probing",
   "wan_link.health_check.too_many_targets":
@@ -55,6 +61,8 @@ export default {
   "wan_link.vlan.invalid_pcp": "VLAN {field} ({pcp}) must be between 0 and 7",
   "wan_link.vlan.invalid_tpid":
     "QinQ outer_tpid ({tpid}) must be 0x88a8 (802.1ad) or 0x8100 (802.1Q)",
+  "wan_link.vlan.nested":
+    "VLAN interface '{iface_name}' already handles tagging. Use a WAN link without additional VLAN tags.",
   "wan_link.vlan.unsupported_for_pppd":
     "Native VLAN on WAN link is not supported in PPPD mode; attach PPPD to a kernel VLAN interface instead",
   "wan_link.delete_enabled_pppd":

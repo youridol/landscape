@@ -2,7 +2,9 @@ use axum::extract::{Path, State};
 use landscape_common::api_response::LandscapeApiResp as CommonApiResp;
 use landscape_common::database::ConfigId;
 use landscape_common::database::controller::ConfigStoreController;
-use landscape_common::domain::device::{EnrolledDevice, ValidateIpPayload};
+use landscape_common::domain::device::{
+    CreateDeviceTag, DeviceTag, EnrolledDevice, ValidateIpPayload,
+};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -12,6 +14,8 @@ use crate::{LandscapeApp, api::LandscapeApiResp, error::LandscapeApiResult};
 pub fn get_enrolled_device_config_paths() -> OpenApiRouter<LandscapeApp> {
     OpenApiRouter::new()
         .routes(routes!(list_enrolled_devices, push_enrolled_device))
+        .routes(routes!(list_device_tags, create_device_tag))
+        .routes(routes!(get_device_tag, update_device_tag, delete_device_tag))
         .routes(routes!(handle_validate_ip))
         .routes(routes!(get_enrolled_device, update_enrolled_device, delete_enrolled_device))
         .routes(routes!(check_iface_validity))
@@ -107,7 +111,7 @@ async fn push_enrolled_device(
     State(app): State<LandscapeApp>,
     JsonBody(payload): JsonBody<EnrolledDevice>,
 ) -> LandscapeApiResult<()> {
-    app.managed.enrolled_device_service.checked_set(payload).await?;
+    app.managed.enrolled_device_service.insert(payload).await?;
     LandscapeApiResp::success(())
 }
 
@@ -125,7 +129,7 @@ async fn update_enrolled_device(
     JsonBody(mut payload): JsonBody<EnrolledDevice>,
 ) -> LandscapeApiResult<()> {
     payload.id = id;
-    app.managed.enrolled_device_service.checked_set(payload).await?;
+    app.managed.enrolled_device_service.update(payload).await?;
     LandscapeApiResp::success(())
 }
 
@@ -141,5 +145,67 @@ async fn delete_enrolled_device(
     Path(id): Path<ConfigId>,
 ) -> LandscapeApiResult<()> {
     app.managed.enrolled_device_service.delete(id).await?;
+    LandscapeApiResp::success(())
+}
+
+#[utoipa::path(
+    get, path = "/tags", tag = "Enrolled Devices",
+    responses((status = 200, description = "Device tags", body = CommonApiResp<Vec<DeviceTag>>))
+)]
+async fn list_device_tags(State(app): State<LandscapeApp>) -> LandscapeApiResult<Vec<DeviceTag>> {
+    LandscapeApiResp::success(app.managed.enrolled_device_service.list_tags().await?)
+}
+
+#[utoipa::path(
+    post, path = "/tags", tag = "Enrolled Devices", request_body = CreateDeviceTag,
+    responses((status = 200, description = "Created tag", body = CommonApiResp<DeviceTag>))
+)]
+async fn create_device_tag(
+    State(app): State<LandscapeApp>,
+    JsonBody(input): JsonBody<CreateDeviceTag>,
+) -> LandscapeApiResult<DeviceTag> {
+    let tag = DeviceTag::new(input.name, input.color);
+    LandscapeApiResp::success(app.managed.enrolled_device_service.create_tag(tag).await?)
+}
+
+#[utoipa::path(
+    get, path = "/tags/{id}", tag = "Enrolled Devices",
+    params(("id" = Uuid, Path, description = "Tag ID")),
+    responses(
+        (status = 200, description = "Device tag", body = CommonApiResp<DeviceTag>),
+        (status = 404, description = "Tag not found")
+    )
+)]
+async fn get_device_tag(
+    State(app): State<LandscapeApp>,
+    Path(id): Path<ConfigId>,
+) -> LandscapeApiResult<DeviceTag> {
+    LandscapeApiResp::success(app.managed.enrolled_device_service.get_tag(id).await?)
+}
+
+#[utoipa::path(
+    put, path = "/tags/{id}", tag = "Enrolled Devices", request_body = DeviceTag,
+    params(("id" = Uuid, Path, description = "Tag ID")),
+    responses((status = 200, description = "Updated tag", body = CommonApiResp<DeviceTag>))
+)]
+async fn update_device_tag(
+    State(app): State<LandscapeApp>,
+    Path(id): Path<ConfigId>,
+    JsonBody(mut tag): JsonBody<DeviceTag>,
+) -> LandscapeApiResult<DeviceTag> {
+    tag.id = id;
+    LandscapeApiResp::success(app.managed.enrolled_device_service.update_tag(tag).await?)
+}
+
+#[utoipa::path(
+    delete, path = "/tags/{id}", tag = "Enrolled Devices",
+    params(("id" = Uuid, Path, description = "Tag ID")),
+    responses((status = 200, description = "Tag removed from all devices"))
+)]
+async fn delete_device_tag(
+    State(app): State<LandscapeApp>,
+    Path(id): Path<ConfigId>,
+) -> LandscapeApiResult<()> {
+    app.managed.enrolled_device_service.delete_tag(id).await?;
     LandscapeApiResp::success(())
 }

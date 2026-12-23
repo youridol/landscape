@@ -1,10 +1,22 @@
-import { lanIface, lanVid } from "./lan";
-import type { NetDev } from "@/lib/network/dev";
-import type { WanLink } from "@/lib/network/wan/wan_link";
+import type { ServiceEditorKey } from "./services";
+import {
+  wanConnectionState,
+  wanIssues,
+  type LogicalWanState,
+  type LoadState,
+  type WanIssue,
+} from "./logical_wan";
+import { lanIface, lanVid, type LanClient } from "./lan";
+import { isDockerBridge, type NetDev } from "@/lib/network/dev";
+import {
+  healthFamilies,
+  wanLinkName,
+  type WanLink,
+} from "@/lib/network/wan/wan_link";
 import {
   type IfaceRealtimeStat,
   type IpRealtimeStat,
-  type LanDeviceView,
+  type LanNetworkMode,
   type LanTopology,
   type LanSviStatus,
   type RouteStatusView,
@@ -17,6 +29,7 @@ export type LogicalNodeKind =
   "wan_link" | "router" | "lan_network" | "lan_client" | "lan_clients";
 
 export interface LogicalServiceBadge {
+  editor: ServiceEditorKey;
   key: string;
   label: string;
   status?: ServiceStatus;
@@ -28,6 +41,10 @@ export interface LogicalWanLinkData {
   link: WanLink;
   manageIfaceName: string;
   isPppd: boolean;
+  sharedPort?: boolean;
+  state: LogicalWanState;
+  issues: WanIssue[];
+  wr?: ServiceStatus;
   online: boolean;
   missing?: boolean;
   defaultRoute: boolean;
@@ -55,6 +72,9 @@ export interface LogicalRouterData {
 export interface LogicalLanNetworkData {
   kind: "lan_network";
   networkId: string;
+  mode:
+    "vlan" | "bridge" | "direct_iface" | "existing_bridge" | "docker_bridge";
+  ifaceName?: string;
   vid?: number;
   title: string;
   online: boolean;
@@ -76,15 +96,15 @@ export interface ClientSpeed {
 
 export interface LogicalLanClientData {
   kind: "lan_client";
-  title: string;
   parentLanName: string;
   online: boolean;
   speed?: ClientSpeed;
-  device: LanDeviceView;
+  device: LanClient;
 }
 
 export interface LogicalLanClientsData {
   kind: "lan_clients";
+  ifaceName: string;
   title: string;
   parentLanName: string;
   onlineCount: number;
@@ -93,7 +113,7 @@ export interface LogicalLanClientsData {
   ingressBps: number;
   activeConns: number;
   speedByEntryId: Record<string, ClientSpeed>;
-  devices: LanDeviceView[];
+  devices: LanClient[];
 }
 
 export type LogicalNodeData =
@@ -126,15 +146,21 @@ export interface LogicalGraphInput {
   svis?: LanSviStatus[];
   devs: NetDev[];
   wanLinks: WanLink[];
+  deviceLoadState?: LoadState;
+  statusLoadState?: LoadState;
+  wrLoadState?: LoadState;
+  wrStatuses?: Map<string, ServiceStatus>;
   wanStatuses: Map<string, WanLinkStatus>;
   wanHealths: Map<string, WanLinkHealthState>;
   routeStatus?: RouteStatusView;
   ifaceStats: IfaceRealtimeStat[];
   srcIpStats?: IpRealtimeStat[];
-  lanDevices: LanDeviceView[];
+  lanDevices: LanClient[];
   dhcpV4StatusOf: (ifaceName: string) => ServiceStatus | undefined;
   lanIpv6StatusOf: (ifaceName: string) => ServiceStatus | undefined;
   showClientSummary?: boolean;
+  visibleClientIds?: ReadonlySet<string>;
+  hideInactiveNetworks?: boolean;
   clientAggregateThreshold?: number;
 }
 
@@ -184,19 +210,8 @@ function hasTraffic(metric?: IfaceRealtimeStat): boolean {
   );
 }
 
-export function formatDeviceName(device: LanDeviceView): string {
-  return (
-    device.display_name?.trim() ||
-    device.hostname?.trim() ||
-    device.ipv4?.ip ||
-    device.ipv6_addrs[0]?.ip ||
-    device.mac ||
-    ""
-  );
-}
-
 function computeDeviceSpeed(
-  device: LanDeviceView,
+  device: LanClient,
   statByIp: Map<string, IpRealtimeStat>,
 ): ClientSpeed | undefined {
   let egressBps = 0;
@@ -223,6 +238,19 @@ function computeDeviceSpeed(
     return undefined;
   }
   return { egressBps, ingressBps, activeConns };
+}
+
+// A LAN can bind an existing bridge without managing it or its ports.
+function logicalLanMode(
+  mode: LanNetworkMode,
+  dev?: NetDev,
+): LogicalLanNetworkData["mode"] {
+  if (mode.t === "vlan_filtering") return "vlan";
+  if (mode.create_bridge) return "bridge";
+  if (isDockerBridge(mode.iface_name)) return "docker_bridge";
+  if (dev?.dev_kind === "bridge" || dev?.create_dev_type?.t === "bridge")
+    return "existing_bridge";
+  return "direct_iface";
 }
 
 export function buildLogicalTopology(input: LogicalGraphInput): {
@@ -264,9 +292,14 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
   });
 
   const wanNodes: LogicalGraphNode[] = [];
+  const linksByPort = new Map<string, number>();
+  for (const link of sortedLinks) {
+    const port = link.section_iface_name();
+    linksByPort.set(port, (linksByPort.get(port) ?? 0) + 1);
+  }
 
   for (const link of sortedLinks) {
-    const isPppd = link.kind.t === "pppd";
+    const isPppd = link.session.kind.t === "pppd";
     const ifaceName = link.ppp_iface_name ?? link.attach_iface_name;
     const liveDev = devByName.get(ifaceName);
     const attachDev = devByName.get(link.attach_iface_name);
@@ -276,39 +309,47 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
       ? link.attach_iface_name
       : (liveDev?.name ?? link.attach_iface_name);
     const status = input.wanStatuses.get(link.id);
-    const health = link.health_check.enable
-      ? (input.wanHealths.get(link.id) ?? "unknown")
-      : undefined;
+    const health =
+      healthFamilies(link).length > 0
+        ? (input.wanHealths.get(link.id) ?? "unknown")
+        : undefined;
 
-    const v4Route = input.routeStatus?.ipv4_wan.find(
-      (entry) =>
-        ("Link" in entry.owner && entry.owner.Link === link.id) ||
-        entry.info.iface_name === ifaceName,
-    );
-    const v6Route = input.routeStatus?.ipv6_wan.find(
-      (entry) =>
-        ("Link" in entry.owner && entry.owner.Link === link.id) ||
-        entry.info.iface_name === ifaceName,
-    );
+    const sharedPort = (linksByPort.get(ifaceName) ?? 0) > 1;
+    // Netns routes and sibling links can share an interface name.
+    const ownsRoute = (entry: RouteStatusView["ipv4_wan"][number]) =>
+      "Link" in entry.owner && entry.owner.Link === link.id;
+    const v4Route = input.routeStatus?.ipv4_wan?.find(ownsRoute);
+    const v6Route = input.routeStatus?.ipv6_wan?.find(ownsRoute);
 
     const services: LogicalServiceBadge[] = [];
-    if (link.nat.enable) {
+    if (link.nat.enable && link.session.v4.enable) {
       services.push({
         key: "nat4",
+        editor: "nat",
         label: "NAT4",
         status: sectionStatus(link.nat.enable, status?.nat4),
       });
     }
-    if (link.pd.enable) {
+    if (link.nat.enable && link.session.pd.enable) {
+      services.push({
+        key: "nat6",
+        editor: "nat",
+        label: "NAT6",
+        status: sectionStatus(link.nat.enable, status?.nat6),
+      });
+    }
+    if (link.session.pd.enable) {
       services.push({
         key: "pd",
-        label: "PD",
-        status: sectionStatus(link.pd.enable, status?.pd),
+        editor: "ipv6pd",
+        label: "IPv6-PD",
+        status: sectionStatus(link.session.pd.enable, status?.pd),
       });
     }
     if (link.firewall.enable) {
       services.push({
         key: "fw",
+        editor: "firewall",
         label: "FW",
         status: sectionStatus(link.firewall.enable, status?.firewall),
       });
@@ -316,18 +357,50 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
     if (link.mss.enable) {
       services.push({
         key: "mss",
+        editor: "mss_clamp",
         label: "MSS",
         status: sectionStatus(link.mss.enable, status?.mss),
       });
     }
 
     const metric = metricForIface(ifaceName);
-    const missing = !liveDev?.present && !attachDev?.present;
-    const online =
-      !missing &&
-      (status?.session?.t === "running" ||
-        (Boolean(liveDev?.present) && liveDev?.dev_status.t === "up"));
-    const title = link.name?.trim() || `WAN ${wanNodes.length + 1}`;
+    const state = wanConnectionState(
+      link,
+      attachDev,
+      status,
+      Boolean(v4Route || v6Route),
+      input.deviceLoadState,
+      input.statusLoadState,
+    );
+    const online = state === "connected";
+    const wr =
+      input.wrLoadState === "ready" && liveDev?.present
+        ? input.wrStatuses?.get(link.section_iface_name())
+        : undefined;
+    const issues = wanIssues(
+      link,
+      state,
+      status,
+      Boolean(liveDev?.present),
+      wr,
+      input.wrLoadState ?? "pending",
+      {
+        IPv4: v4Route?.health ?? undefined,
+        IPv6: v6Route?.health ?? undefined,
+      },
+    );
+    if (online) {
+      for (const svc of services) {
+        if (svc.key !== "pd" && svc.status?.t === "failed")
+          issues.push({
+            key: "service",
+            editor: svc.editor,
+            tone: "warning",
+            params: { service: svc.label },
+          });
+      }
+    }
+    const title = wanLinkName(link);
 
     const node: LogicalGraphNode = {
       id: `wan:${link.id}`,
@@ -340,8 +413,12 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
         link,
         manageIfaceName,
         isPppd,
+        sharedPort,
         online,
-        missing,
+        state,
+        issues,
+        wr,
+        missing: state === "missing",
         defaultRoute: Boolean(
           v4Route?.info.default_route || v6Route?.info.default_route,
         ),
@@ -356,10 +433,8 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
     wanNodes.push(node);
   }
 
-  nodes.push(...wanNodes);
-
   // Only configured networks define nodes. Interfaces supply runtime state.
-  const devicesByIface = new Map<string, LanDeviceView[]>();
+  const devicesByIface = new Map<string, LanClient[]>();
   for (const device of input.lanDevices) {
     if (!device.iface_name) continue;
     const list = devicesByIface.get(device.iface_name) ?? [];
@@ -370,6 +445,9 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
   const lanNodes: LogicalGraphNode[] = [];
   const downstreamNodes: LogicalGraphNode[] = [];
 
+  let lanCount = 0;
+  let onlineClientTotal = 0;
+  let clientTotal = 0;
   for (const network of input.topology.networks) {
     if (!network.id) continue;
     const name = lanIface(network);
@@ -379,6 +457,14 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
       vid === undefined ? undefined : input.svis?.find((s) => s.vid === vid);
     const index = dev?.present ? dev.index : svi?.ifindex;
     const lanOnline = svi?.up ?? (!!dev?.present && dev.dev_status.t === "up");
+    // Dashboard filters change the graph, but the router summarizes all networks.
+    const lanDevicesForIface = devicesByIface.get(name) ?? [];
+    const onlineCount = lanDevicesForIface.filter((d) => d.online).length;
+    lanCount++;
+    onlineClientTotal += onlineCount;
+    clientTotal += lanDevicesForIface.length;
+    if (input.hideInactiveNetworks && !lanOnline) continue;
+
     const lanMetric =
       index === undefined ? undefined : statByIfindex.get(index);
     const lanNodeId = `lan:${network.id}`;
@@ -388,9 +474,7 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
         ? `LAN · VID ${vid}`
         : name === "docker0"
           ? "Docker LAN"
-          : `LAN ${lanNodes.length + 1}`);
-    const lanDevicesForIface = devicesByIface.get(name) ?? [];
-    const onlineDevices = lanDevicesForIface.filter((d) => d.online);
+          : `LAN ${lanCount}`);
 
     const subnetsV4 = (input.routeStatus?.ipv4_lan ?? [])
       .filter((entry) => entry.info.iface_name === name)
@@ -409,6 +493,9 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
         kind: "lan_network",
         title,
         networkId: network.id,
+        mode: logicalLanMode(network.mode, dev),
+        ifaceName:
+          network.mode.t === "interface" ? network.mode.iface_name : undefined,
         vid,
         online: lanOnline,
         missing: index === undefined,
@@ -416,7 +503,7 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
         subnetsV6,
         dhcpV4Status: input.dhcpV4StatusOf(name),
         lanIpv6Status: input.lanIpv6StatusOf(name),
-        onlineClientCount: onlineDevices.length,
+        onlineClientCount: onlineCount,
         totalClientCount: lanDevicesForIface.length,
         metric: lanMetric,
       },
@@ -433,7 +520,11 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
 
     // ── Column 3: LAN Clients ────────────────────────────────────────────
     if (showClientSummary && lanDevicesForIface.length > 0) {
-      const sortedDevices = [...lanDevicesForIface].sort((a, b) => {
+      const visibleIds = input.visibleClientIds;
+      const sortedDevices = visibleIds
+        ? lanDevicesForIface.filter((device) => visibleIds.has(device.entry_id))
+        : [...lanDevicesForIface];
+      sortedDevices.sort((a, b) => {
         if (a.online !== b.online) return a.online ? -1 : 1;
         return (b.last_active || 0) - (a.last_active || 0);
       });
@@ -455,7 +546,6 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
               : DEFAULT_NODE_HEIGHTS.lan_client,
             data: {
               kind: "lan_client",
-              title: formatDeviceName(dev),
               parentLanName: title,
               online: dev.online,
               speed,
@@ -475,10 +565,12 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
       } else {
         const clientsId = `clients:${network.id}`;
         const speedByEntryId: Record<string, ClientSpeed> = {};
+        let clusterOnline = 0;
         let clusterEgress = 0;
         let clusterIngress = 0;
         let clusterConns = 0;
         for (const dev of sortedDevices) {
+          if (dev.online) clusterOnline++;
           const speed = computeDeviceSpeed(dev, statByIp);
           if (speed) {
             speedByEntryId[dev.entry_id] = speed;
@@ -489,11 +581,11 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
         }
         const hasClusterTraffic =
           clusterEgress > 0 || clusterIngress > 0 || clusterConns > 0;
-        // Estimate cluster height from circle grid (8 circles per row × 28px).
-        const rows = Math.ceil(sortedDevices.length / 8);
+        // Estimate cluster height from circle grid (7 icons per row × 32px).
+        const rows = Math.ceil(sortedDevices.length / 7);
         const estimatedHeight = Math.max(
           DEFAULT_NODE_HEIGHTS.lan_clients,
-          68 + rows * 28 + (hasClusterTraffic ? 28 : 0),
+          68 + rows * 32 + (hasClusterTraffic ? 28 : 0),
         );
 
         downstreamNodes.push({
@@ -504,9 +596,10 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
           height: estimatedHeight,
           data: {
             kind: "lan_clients",
+            ifaceName: name,
             title,
             parentLanName: title,
-            onlineCount: onlineDevices.length,
+            onlineCount: clusterOnline,
             totalCount: sortedDevices.length,
             egressBps: clusterEgress,
             ingressBps: clusterIngress,
@@ -520,7 +613,7 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
           id: `${lanNodeId}->${clientsId}`,
           source: lanNodeId,
           target: clientsId,
-          active: onlineDevices.length > 0 || hasClusterTraffic,
+          active: clusterOnline > 0 || hasClusterTraffic,
           animated: hasClusterTraffic,
           tone: "client",
         });
@@ -533,33 +626,35 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
   let totalIngress = 0;
   let totalConns = 0;
   let wanOnlineCount = 0;
+  const countedPorts = new Set<number>();
 
   for (const wan of wanNodes) {
     const data = wan.data as LogicalWanLinkData;
     if (data.online) wanOnlineCount += 1;
-    if (data.metric) {
+    if (data.metric && !countedPorts.has(data.metric.ifindex)) {
+      countedPorts.add(data.metric.ifindex);
       totalEgress += data.metric.stats.egress_bps || 0;
       totalIngress += data.metric.stats.ingress_bps || 0;
       totalConns += data.metric.stats.active_conns || 0;
     }
 
+    // Keep failed links visible so a connectivity problem can't look like a removed link.
+    if (
+      input.hideInactiveNetworks &&
+      (data.state === "disabled" ||
+        data.state === "stopped" ||
+        data.state === "stopping")
+    )
+      continue;
+    nodes.push(wan);
     edges.push({
       id: `${wan.id}->router-core`,
       source: wan.id,
       target: "router-core",
       active: data.online,
-      animated: data.online && hasTraffic(data.metric),
+      animated: data.online && !data.sharedPort && hasTraffic(data.metric),
       tone: "wan",
     });
-  }
-
-  let onlineClientTotal = 0;
-  let clientTotal = 0;
-  for (const { data } of lanNodes) {
-    if (data.kind === "lan_network") {
-      onlineClientTotal += data.onlineClientCount;
-      clientTotal += data.totalClientCount;
-    }
   }
 
   const routerNode: LogicalGraphNode = {
@@ -572,7 +667,7 @@ export function buildLogicalTopology(input: LogicalGraphInput): {
       title: "Landscape Router",
       wanCount: wanNodes.length,
       wanOnlineCount,
-      lanCount: lanNodes.length,
+      lanCount,
       onlineClientCount: onlineClientTotal,
       totalClientCount: clientTotal,
       egressBps: totalEgress,

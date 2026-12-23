@@ -3,8 +3,8 @@ use std::net::IpAddr;
 
 use futures::stream::TryStreamExt;
 use landscape_common::concurrency::{spawn_task, task_label};
+use landscape_common::domain::iface::SysIface;
 use landscape_common::domain::iface::{CreateDevType, IfaceZoneType, NetworkIfaceConfig, WifiMode};
-use landscape_common::domain::iface::{DevState, SysIface};
 use tracing::error;
 
 pub mod boot;
@@ -84,7 +84,7 @@ pub fn gen_default_config(interface_map: &HashMap<String, SysIface>) -> Vec<Netw
 }
 
 // 初始化配置
-pub async fn init_devs(network_config: Vec<NetworkIfaceConfig>) {
+pub async fn init_devs(mut network_config: Vec<NetworkIfaceConfig>) {
     let handle = match netlink::handle::create_handle() {
         Ok(h) => h,
         Err(e) => {
@@ -107,6 +107,8 @@ pub async fn init_devs(network_config: Vec<NetworkIfaceConfig>) {
         let (dev_tx, mut dev_rx) =
             tokio::sync::mpsc::unbounded_channel::<(u8, NetworkIfaceConfig)>();
 
+        // An enabled VLAN can only come up after its physical parent.
+        network_config.sort_by_key(|dev| matches!(dev.create_dev_type, CreateDevType::Vlan { .. }));
         for config in network_config.iter() {
             // 检查 wifi 类型
             let _ = using_iw_change_wifi_mode(&config.name, &config.wifi_mode);
@@ -132,6 +134,9 @@ pub async fn init_devs(network_config: Vec<NetworkIfaceConfig>) {
             {
                 current_iface
             } else {
+                if ifconfig.lifecycle == landscape_common::domain::iface::IfaceLifecycle::External {
+                    continue;
+                }
                 match &ifconfig.create_dev_type {
                     CreateDevType::Bridge => {
                         use rtnetlink::LinkBridge;
@@ -146,22 +151,19 @@ pub async fn init_devs(network_config: Vec<NetworkIfaceConfig>) {
                     }
                     CreateDevType::Vlan { parent_iface_name, vlan_id } => {
                         if let Some(parent_iface) = get_iface_by_name(parent_iface_name).await {
-                            use rtnetlink::LinkVlan;
-                            if let Err(e) = handle
-                                .link()
-                                .add(
-                                    LinkVlan::new(&ifconfig.name, parent_iface.index, *vlan_id)
-                                        .build(),
+                            if let Err(err) =
+                                config_service::iface_service::validate_live_vlan_parent(
+                                    &parent_iface,
                                 )
-                                .execute()
                                 .await
                             {
-                                tracing::error!(
-                                    "create vlan '{}' on '{}' (id={}) error: {e:?}",
-                                    ifconfig.name,
-                                    parent_iface_name,
-                                    vlan_id
-                                );
+                                tracing::warn!("cannot restore VLAN '{}': {err}", ifconfig.name);
+                                continue;
+                            }
+                            if !create_vlan(ifconfig.name.clone(), parent_iface.index, *vlan_id)
+                                .await
+                            {
+                                continue;
                             }
                         } else {
                             dev_tx.send((time + 1, ifconfig)).unwrap();
@@ -171,27 +173,20 @@ pub async fn init_devs(network_config: Vec<NetworkIfaceConfig>) {
                     CreateDevType::NoNeedToCreate => {}
                 }
                 // 创建后重新进行获取, 如果获取不到 进行下一轮
-                let Some(mut current_iface) = get_iface_by_name(&ifconfig.name).await else {
+                let Some(current_iface) = get_iface_by_name(&ifconfig.name).await else {
                     dev_tx.send((time + 1, ifconfig)).unwrap();
                     continue;
                 };
-                // 启动刚刚创建的 bridge
-                {
-                    use netlink_packet_route::link::{LinkFlags, LinkMessage};
-                    let mut msg = LinkMessage::default();
-                    msg.header.index = current_iface.index;
-                    msg.header.flags = LinkFlags::Up;
-                    msg.header.change_mask = LinkFlags::Up;
-                    if handle.link().change(msg).execute().await.is_ok() {
-                        current_iface.dev_status = DevState::Up;
-                    }
-                }
                 current_iface
             };
 
             // 先检查是否有 master 且 master 是否已经初始化
             if let Some(master_ifac_name) = ifconfig.controller_name.as_ref() {
                 if let Some(master_iface) = get_iface_by_name(master_ifac_name).await {
+                    if current_iface.controller_id.is_some_and(|id| id != master_iface.index) {
+                        tracing::warn!("{} already belongs to another controller", ifconfig.name);
+                        continue;
+                    }
                     use netlink_packet_route::link::{LinkAttribute, LinkMessage};
                     let mut msg = LinkMessage::default();
                     msg.header.index = current_iface.index;

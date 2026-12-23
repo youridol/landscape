@@ -1,6 +1,15 @@
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
-import type { EnrolledDevice } from "@landscape-router/types/api/schemas";
+import {
+  listDeviceTags,
+  createDeviceTag,
+  updateDeviceTag,
+  deleteDeviceTag,
+} from "@landscape-router/types/api/enrolled-devices/enrolled-devices";
+import type {
+  DeviceTag,
+  EnrolledDevice,
+} from "@landscape-router/types/api/schemas";
 import { get_enrolled_devices } from "@/api/network/enrolled_device";
 import { is_ipv4, is_mac, mask_string } from "@/lib/common";
 import { useFrontEndStore } from "@/stores/app/front_end_config";
@@ -87,7 +96,78 @@ function normalizeLookupKey(key: string): string {
 export const useEnrolledDeviceStore = defineStore("enrolled_device", () => {
   const frontEndStore = useFrontEndStore();
   const bindings = ref<EnrolledDevice[]>([]);
+  const tags = ref<DeviceTag[]>([]);
+  const tagsById = computed(
+    () => new Map(tags.value.map((tag) => [tag.id, tag])),
+  );
+  const tagOptions = computed(() =>
+    tags.value.map((tag) => ({ label: tag.name, value: tag.id })),
+  );
+
+  const tagColors = [
+    "#2080f0",
+    "#18a058",
+    "#d97706",
+    "#8b5cf6",
+    "#0891b2",
+    "#e05279",
+    "#6366f1",
+    "#64748b",
+  ];
+  let tagRevision = 0;
+  let tagRequest: Promise<void> | undefined;
+  function byName(a: DeviceTag, b: DeviceTag) {
+    return a.name.localeCompare(b.name);
+  }
+
+  async function readTags() {
+    // If a write overtakes the snapshot, fetch the full catalog again. This
+    // also keeps unrelated tags when the initial page load was still pending.
+    for (;;) {
+      const revision = tagRevision;
+      const snapshot = await listDeviceTags();
+      if (tagRevision !== revision) continue;
+      tags.value = snapshot.sort(byName);
+      return;
+    }
+  }
+
+  function loadTags() {
+    tagRequest ??= readTags().finally(() => {
+      tagRequest = undefined;
+    });
+    return tagRequest;
+  }
+
+  function applyTag(tag: DeviceTag) {
+    tagRevision++;
+    tags.value = [...tags.value.filter((item) => item.id !== tag.id), tag].sort(
+      byName,
+    );
+    return tag;
+  }
+
+  async function createTag(
+    name: string,
+    color = tagColors[tags.value.length % tagColors.length],
+  ) {
+    return applyTag(await createDeviceTag({ name: name.trim(), color }));
+  }
+
+  async function updateTag(tag: DeviceTag) {
+    return applyTag(await updateDeviceTag(tag.id, tag));
+  }
+
+  async function deleteTag(id: string) {
+    await deleteDeviceTag(id);
+    tagRevision++;
+    tags.value = tags.value.filter((item) => item.id !== id);
+    await UPDATE_INFO(true);
+  }
+
   const loading = ref(false);
+  const cacheLifetimeMs = 30_000;
+  let validUntil = 0;
   let updatePromise: Promise<void> | null = null;
 
   // 建立 MAC 地址索引 Map
@@ -138,23 +218,32 @@ export const useEnrolledDeviceStore = defineStore("enrolled_device", () => {
     return binding?.lan_network_id ? binding : undefined;
   }
 
-  function UPDATE_INFO(): Promise<void> {
-    if (updatePromise) return updatePromise;
+  // Route changes share the list (including uploaded icons). A write or manual
+  // refresh starts a new read even if a pre-write request is still in flight.
+  function UPDATE_INFO(force = false): Promise<void> {
+    if (!force) {
+      if (updatePromise) return updatePromise;
+      if (Date.now() < validUntil) return Promise.resolve();
+    }
 
+    validUntil = 0;
     loading.value = true;
-    updatePromise = (async () => {
-      try {
-        const data = await get_enrolled_devices();
+    const request: Promise<void> = get_enrolled_devices()
+      .then((data) => {
+        if (request !== updatePromise) return;
         bindings.value = data;
-      } catch (error) {
+        validUntil = Date.now() + cacheLifetimeMs;
+      })
+      .catch((error) => {
         console.error("Failed to fetch enrolled devices:", error);
-      } finally {
+      })
+      .finally(() => {
+        if (request !== updatePromise) return;
         loading.value = false;
         updatePromise = null;
-      }
-    })();
-
-    return updatePromise;
+      });
+    updatePromise = request;
+    return request;
   }
 
   /**
@@ -227,6 +316,13 @@ export const useEnrolledDeviceStore = defineStore("enrolled_device", () => {
 
   return {
     bindings,
+    tags,
+    tagsById,
+    tagOptions,
+    loadTags,
+    createTag,
+    updateTag,
+    deleteTag,
     loading,
     UPDATE_INFO,
     GET_BINDING,

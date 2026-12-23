@@ -50,7 +50,7 @@ mod tests {
     use super::*;
     use crate::provider::LandscapeDBServiceProvider;
     use landscape_common::behavior::{AclL7Action, MatchSet};
-    use landscape_common::database::store::ConfigStore;
+    use landscape_common::database::store::{ConfigStore, WriteMode};
 
     fn rule(name: &str, prio: u32) -> AclL7Rule {
         AclL7Rule {
@@ -83,7 +83,7 @@ mod tests {
         let repo = provider.acl_l7_rule_store();
         assert!(repo.list().await.unwrap().is_empty());
 
-        let created = repo.checked_upsert(rule("视频网站", 10)).await.unwrap().new;
+        let created = repo.insert(rule("视频网站", 10)).await.unwrap().new;
         assert_eq!(created.name, "视频网站");
         assert_eq!(created.action, AclL7Action::Block);
         assert_eq!(created.match_set.custom, vec!["example.com".to_string()]);
@@ -91,7 +91,7 @@ mod tests {
         let mut changed = created.clone();
         changed.prio = 99;
         changed.name = "视频网站-改".to_string();
-        let updated = repo.checked_upsert(changed).await.unwrap().new;
+        let updated = repo.update(changed).await.unwrap().new;
         assert_eq!(updated.prio, 99);
         assert_eq!(repo.list().await.unwrap().len(), 1);
 
@@ -105,7 +105,7 @@ mod tests {
     async fn acl_l7_rule_empty_name_is_rejected() {
         let provider = LandscapeDBServiceProvider::mem_test_db().await;
         let repo = provider.acl_l7_rule_store();
-        assert!(repo.checked_upsert(rule("", 1)).await.is_err());
+        assert!(repo.insert(rule("", 1)).await.is_err());
         assert!(repo.list().await.unwrap().is_empty());
     }
 
@@ -122,7 +122,7 @@ mod tests {
             end_minute: 18 * 60,
         }];
         item.valid_until = Some(1234.0);
-        let created = repo.checked_upsert(item).await.unwrap().new;
+        let created = repo.insert(item).await.unwrap().new;
 
         let loaded = repo.find_by_id(created.id).await.unwrap().unwrap();
         assert_eq!(loaded.schedule.len(), 1);
@@ -132,14 +132,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn checked_upsert_many_is_all_or_nothing() {
+    async fn write_many_is_all_or_nothing() {
         let provider = LandscapeDBServiceProvider::mem_test_db().await;
         let repo = provider.acl_l7_rule_store();
-        let first = repo.checked_upsert(rule("first", 1)).await.unwrap().new;
+        let first = repo.insert(rule("first", 1)).await.unwrap().new;
         let mut bad = rule("bad", 2);
         bad.name = String::new();
 
-        assert!(repo.checked_upsert_many(vec![first.clone(), bad]).await.is_err());
+        assert!(repo.write_many(vec![first.clone(), bad], WriteMode::Update).await.is_err());
         assert_eq!(repo.list().await.unwrap().len(), 1);
         assert_eq!(repo.find_by_id(first.id).await.unwrap().unwrap().name, "first");
     }
@@ -148,8 +148,8 @@ mod tests {
     async fn delete_many_atomic_deletes_only_the_requested_ids() {
         let provider = LandscapeDBServiceProvider::mem_test_db().await;
         let repo = provider.acl_l7_rule_store();
-        let first = repo.checked_upsert(rule("first", 1)).await.unwrap().new;
-        let second = repo.checked_upsert(rule("second", 2)).await.unwrap().new;
+        let first = repo.insert(rule("first", 1)).await.unwrap().new;
+        let second = repo.insert(rule("second", 2)).await.unwrap().new;
 
         assert_eq!(repo.delete_many_atomic(&[first.id]).await.unwrap(), 1);
         assert!(repo.find_by_id(first.id).await.unwrap().is_none());
@@ -164,7 +164,7 @@ mod tests {
         item.protocols = vec!["p.video.short".into()];
         item.protocol_names = vec!["短视频".into()];
 
-        let created = repo.checked_upsert(item).await.unwrap().new;
+        let created = repo.insert(item).await.unwrap().new;
         assert_eq!(created.protocols, vec!["p.video.short".to_string()]);
         assert!(created.protocol_names.is_empty());
 

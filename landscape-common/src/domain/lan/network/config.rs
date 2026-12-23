@@ -53,13 +53,7 @@ pub fn svi_name(vid: u16) -> String {
     format!("{LAN_BRIDGE_NAME}.{vid}")
 }
 
-pub fn is_valid_member_name(name: &str) -> bool {
-    !matches!(name, "" | "." | ".." | "lo")
-        && !is_switch_iface(name)
-        && name.len() <= 15
-        && !name.contains(['/', ':', '\0'])
-        && !name.chars().any(char::is_whitespace)
-}
+pub use crate::domain::iface::is_valid_port_name as is_valid_member_name;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -141,7 +135,7 @@ impl LanNetworkMemberConfig {
     pub fn validate_iface(&self, iface: &NetworkIfaceConfig) -> Result<(), LanNetworkConfigError> {
         if self.iface_name != iface.name
             || iface.create_dev_type == CreateDevType::Bridge
-            || !matches!(iface.zone_type, IfaceZoneType::Lan | IfaceZoneType::Undefined)
+            || iface.zone_type != IfaceZoneType::Lan
             || iface.controller_name.is_some()
         {
             return Err(LanNetworkConfigError::InvalidMember {
@@ -195,7 +189,10 @@ impl ValidatableConfig for LanNetworkConfig {
         }
         match &self.mode {
             LanNetworkMode::Interface { iface_name, create_bridge } => {
-                if !is_valid_member_name(iface_name) {
+                if !is_valid_member_name(iface_name)
+                    || (*create_bridge
+                        && crate::domain::iface::requires_external_lifecycle(iface_name))
+                {
                     return Err(LanNetworkConfigError::InvalidIfaceName {
                         iface_name: iface_name.clone(),
                     }

@@ -10,13 +10,15 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+base64 = { workspace = true }
+png = { workspace = true }
 subtle = { workspace = true }
 http = { workspace = true }
 landscape-behavior = { path = "../landscape-behavior", features = ["openapi"] }
 landscape-macro = { path = "../landscape-macro" }
 
 anyhow = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 clap = { workspace = true }
 serde_json = { workspace = true }
 regex = { workspace = true }

@@ -1,9 +1,7 @@
 export default {
   title: "LAN Networks",
+  edit: "Edit LAN",
   add: "Add LAN",
-  create_network: "Create LAN network",
-  external_bridge_hint:
-    "Creating a LAN links this bridge without taking over the bridge or its ports.",
   docker_hint:
     "Enable LAN services on this bridge while Docker manages the bridge and its ports.",
   remove: "Remove LAN",
@@ -22,13 +20,35 @@ export default {
   from_list: "Select from list",
   linked: "Linked LAN",
   routing_state: "LAN routing",
+  forwarding_status: "Forwarding status",
+  vlan_routing_hint:
+    "Member interfaces route traffic for this VID when enabled. Expand the network to check forwarding on each port.",
+  field_help: "Help for {label}",
+  bridge_hint:
+    "Create a bridge managed by Landscape. Its member interfaces are dedicated to this bridge.",
+  direct_hint:
+    "Use an existing interface or bridge for this LAN without creating a new bridge.",
+  vid_hint:
+    "The VLAN ID identifies the network. Choose an unused ID from 1 to 4094.",
+  pcp_hint:
+    "The VLAN priority field ranges from 0 to 7. This setting is currently stored only. Leave it at 0.",
+  create_vlan: "Create VLAN network",
+  vlan: "VLAN network",
+  vlan_hint:
+    "VLAN IDs separate networks on a shared bridge. One interface can carry multiple VLANs.",
+  pcp: "Priority (PCP)",
   create_bridge: "Create bridge",
   bridge: "Managed bridge",
+  direct_iface: "Direct interface",
+  existing_bridge: "Existing bridge",
+  docker_bridge: "Docker bridge",
   direct: "Use existing interface",
   routing: "Enable LAN routing",
   load_failed: "Could not load the topology or interfaces.",
   stale: "This LAN has changed. Discard your edits to reload it.",
   pending: "Configuration saved. Landscape will retry the kernel update.",
+  unsupported_iface:
+    "The LAN on {iface} is unavailable. It requires an Ethernet interface with a valid unicast MAC address. Your settings have been kept.",
   empty: "No LANs yet. Create one to assign interfaces.",
   name: "Network name",
   name_placeholder: "e.g. Office or Guest",
@@ -41,12 +61,25 @@ export default {
   manage_networks: "Manage networks",
   native: "Native network",
   tagged: "Tagged networks",
+  native_mode: "Native",
+  tagged_mode: "Tagged",
+  native_tip: "For untagged traffic from devices like computers or TVs.",
+  tagged_tip: "Set VLAN {vid} on the connected switch or access point too.",
+  native_taken: "This interface already has a native network.",
+  tagged_limit:
+    "This interface has reached the limit of {max} tagged networks.",
+  native_short: "Native",
+  tagged_short: "Tagged",
+  membership: "{mode} {vid}",
+  native_hint:
+    "Native carries untagged traffic from devices like PCs or TVs. Choose one native network per interface.",
+  tagged_hint:
+    "Tagged connects to a switch or AP with the same VLAN ID. One interface can carry multiple tagged networks.",
   none: "None",
   exclusive: "A managed bridge uses this interface exclusively.",
   no_networks: "No networks available. Create a LAN first.",
   membership_conflict:
     "Memberships have changed. Close this dialog and reopen it to review the latest assignments.",
-  no_members: "No member interfaces yet",
   add_member: "Add interface",
   edit_member: "Change mode",
   remove_member: "Remove from LAN",
@@ -59,12 +92,15 @@ export default {
   native_only: "Native only",
   unknown: "Status unknown",
   absent: "Not bridged",
-  no_tc: "TC detached",
+  vid_inactive: "Forwarding inactive for VID {vid}",
+  no_tc: "TC not attached",
   manage: "Manage LAN",
   unassigned: "No LAN assigned",
   issue: {
     already_exists:
       "Adapter {iface} already exists. Select “Use existing interface” to link it.",
+    container_bridge:
+      "This name is reserved for container networks. Choose a different bridge name.",
     docker_bridge: "Docker manages docker0. Select “Use existing interface”.",
     iface: "Enter a valid interface name.",
     unavailable:

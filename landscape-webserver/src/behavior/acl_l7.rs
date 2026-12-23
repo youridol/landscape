@@ -5,7 +5,7 @@ use landscape_common::behavior::{
     ConflictCandidate, ObjectRefStatus, ObjectRefStatusEntry, ProtocolRefStatus,
     ProtocolRefStatusEntry, ProtocolTree, ReferenceCatalog, conflict_ids, detect_acl_l7_conflicts,
 };
-use landscape_common::database::store::ConfigStore;
+use landscape_common::database::store::{ConfigStore, WriteMode};
 use utoipa::IntoParams;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -151,7 +151,12 @@ async fn add_acl_l7_rule(
     JsonBody(mut rule): JsonBody<AclL7Rule>,
 ) -> LandscapeApiResult<AclL7Rule> {
     rule.protocol_names = Vec::new();
-    let saved = state.managed.acl_l7_rule_store.checked_upsert(rule).await?;
+    let mode = if state.managed.acl_l7_rule_store.find_by_id(rule.id).await?.is_some() {
+        WriteMode::Update
+    } else {
+        WriteMode::Insert
+    };
+    let saved = state.managed.acl_l7_rule_store.write(rule, mode).await?;
     crate::behavior::decision::recompile_and_apply(&state).await?;
     LandscapeApiResp::success(with_protocol_names(saved.new))
 }
@@ -243,7 +248,7 @@ async fn batch_enable_acl_l7_rules(
     let targets: Vec<AclL7Rule> =
         hypothetical.into_iter().filter(|rule| selected.contains(&rule.id)).collect();
     let changed = targets.len() as u32;
-    state.managed.acl_l7_rule_store.checked_upsert_many(targets).await?;
+    state.managed.acl_l7_rule_store.write_many(targets, WriteMode::Update).await?;
     crate::behavior::decision::recompile_and_apply(&state).await?;
     LandscapeApiResp::success(AclL7BatchResult { ok: true, changed, conflict_ids: vec![] })
 }
@@ -275,7 +280,7 @@ async fn batch_disable_acl_l7_rules(
     for rule in &mut targets {
         rule.enable = false;
     }
-    state.managed.acl_l7_rule_store.checked_upsert_many(targets).await?;
+    state.managed.acl_l7_rule_store.write_many(targets, WriteMode::Update).await?;
     crate::behavior::decision::recompile_and_apply(&state).await?;
     LandscapeApiResp::success(AclL7BatchResult { ok: true, changed, conflict_ids: vec![] })
 }

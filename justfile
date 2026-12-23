@@ -35,7 +35,7 @@ fmt *args:
     ./fmt.sh "$@"
 
 # Run all Containerlab cases in sequence
-e2e: e2e-lan e2e-wan-gateway-arp e2e-wan-gateway-ns e2e-wan-dhcp-client e2e-wan-dhcp-vlan e2e-wan-dhcp-qinq e2e-wan-pd-vlan e2e-wan-shaper e2e-wan-flow-failover e2e-gateway e2e-acme e2e-pppoe e2e-dns-negative-cache
+e2e: e2e-lan e2e-wan-gateway-arp e2e-wan-gateway-ns e2e-wan-dhcp-client e2e-wan-dhcp-vlan e2e-wan-dhcp-qinq e2e-wan-pd-vlan e2e-wan-pd-vlan-boot e2e-wan-shaper e2e-wan-flow-failover e2e-gateway e2e-acme e2e-pppoe e2e-dns-negative-cache
 
 # Check active gateway ARP and forwarded IPv4 Ethernet headers on the WAN
 e2e-wan-gateway-arp:
@@ -60,6 +60,10 @@ e2e-wan-dhcp-qinq:
 e2e-wan-pd-vlan:
     ./tests/e2e/containerlab/cases/wan/pd-vlan/run.sh
 
+# Boot from CLI settings and advertise a delegated prefix on a tagged LAN
+e2e-wan-pd-vlan-boot:
+    ./tests/e2e/containerlab/cases/wan/pd-vlan/run.sh --boot
+
 # Verify WAN egress CAKE shaper (HTB+cake tree, rate cap, hot teardown on link delete)
 e2e-wan-shaper:
     ./tests/e2e/containerlab/cases/wan/shaper/run.sh
@@ -69,11 +73,22 @@ e2e-wan-flow-failover:
     ./tests/e2e/containerlab/cases/wan/flow-failover/run.sh
 
 # Run LAN forwarding, DHCP, IPv6 and multi-LAN cases
-e2e-lan: e2e-lan-static e2e-lan-dhcp e2e-lan-dhcp-renew e2e-lan-ipv6 e2e-lan-multi
+e2e-lan: e2e-lan-static e2e-lan-vlan-parent e2e-lan-single-arm e2e-lan-dhcp e2e-lan-dhcp-renew e2e-lan-ipv6 e2e-lan-multi
 
 # Check IPv4 forwarding and NAT with a static client address
 e2e-lan-static:
     ./tests/e2e/containerlab/cases/lan/static-forward/run.sh
+
+# Route native and tagged LANs through a WAN VLAN on the same port
+e2e-lan-single-arm:
+    ./tests/e2e/containerlab/cases/lan/single-arm/run.sh
+
+e2e-lan-single-arm-xdp:
+    E2E_LAN_XDP=1 ./tests/e2e/containerlab/cases/lan/single-arm/run.sh
+
+# Check standalone VLAN ownership and unchanged forwarding after rejected API writes
+e2e-lan-vlan-parent:
+    ./tests/e2e/containerlab/cases/lan/vlan-parent/run.sh
 
 # Acquire a DHCPv4 lease and reach the WAN
 e2e-lan-dhcp:
@@ -101,7 +116,23 @@ e2e-dns-negative-cache:
     ./tests/e2e/containerlab/cases/dns/negative-cache/run.sh
 
 # Run all PPPoE cases
-e2e-pppoe: e2e-pppoe-redial-udp e2e-pppoe-vlan
+e2e-pppoe: e2e-pppoe-xdp e2e-pppoe-native-multi (e2e-pppoe-native-multi "--xdp") (e2e-pppoe-native-multi "--vlan") e2e-pppoe-redial-udp e2e-pppoe-vlan e2e-pppoe-pppd-default-route (e2e-pppoe-pppd-default-route "--address-cycle") (e2e-pppoe-pppd-default-route "--drop-default")
+
+# Check real HTTP/2 DoH connection reuse across a PPPoE mode switch or redial
+e2e-pppoe-mode-switch-dns *args:
+    ./tests/e2e/containerlab/cases/pppoe/mode-switch-dns/run.sh "$@"
+
+# Check the pppd kernel default and DNS after redial, address loss or a kernel route flush
+e2e-pppoe-pppd-default-route *args:
+    ./tests/e2e/containerlab/cases/pppoe/pppd-default-route/run.sh "$@"
+
+# Verify native PPPoE sessions sharing a carrier survive independent redials
+e2e-pppoe-native-multi *args:
+    ./tests/e2e/containerlab/cases/pppoe/native-multi/run.sh "$@"
+
+# Verify dual-stack native PPPoE XDP and cold LAN neighbour forwarding
+e2e-pppoe-xdp:
+    ./tests/e2e/containerlab/cases/pppoe/xdp/run.sh
 
 # Verify an existing UDP socket recovers after a forced PPPoE redial
 e2e-pppoe-redial-udp:

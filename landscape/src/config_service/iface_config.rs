@@ -11,23 +11,11 @@ pub fn from_phy_dev(iface: &SysIface) -> NetworkIfaceConfig {
     from_phy_dev_with_wifi_info(iface, &None)
 }
 
-/// Build a persistable config from a live interface, filling in the
-/// relationships that `from_phy_dev` intentionally leaves empty:
-/// the bridge controller name and the VLAN parent/ID.
-///
-/// Any code path that turns a live interface into a stored config must use
-/// this. Otherwise a VLAN can be persisted as `NoNeedToCreate` (and therefore
-/// never recreated on boot), and adopting a bridged interface drops its
-/// controller membership.
+/// Preserve device identity on adoption. A live bridge relationship belongs
+/// to its original owner until membership is explicitly configured.
 pub fn from_live_iface(iface: &SysIface, all_devs: &[SysIface]) -> NetworkIfaceConfig {
     let mut config = from_phy_dev(iface);
     let by_index = |idx: u32| all_devs.iter().find(|dev| dev.index == idx);
-
-    if let Some(controller_id) = iface.controller_id
-        && let Some(master) = by_index(controller_id)
-    {
-        config.controller_name = Some(master.iface_name.clone());
-    }
 
     if matches!(iface.dev_kind, DeviceKind::Vlan)
         && let (Some(vlan_id), Some(parent_idx)) = (iface.vlan_id, iface.peer_link_id)
@@ -61,6 +49,7 @@ pub fn from_phy_dev_with_wifi_info(
     };
     NetworkIfaceConfig {
         name: iface.iface_name.clone(),
+        lifecycle: landscape_common::domain::iface::IfaceLifecycle::External,
         create_dev_type: create_from(iface),
         controller_name: None,
         enable_in_boot: matches!(iface.dev_status, DevState::Up),
@@ -83,29 +72,36 @@ pub fn create_from(iface: &SysIface) -> CreateDevType {
 }
 
 #[cfg(test)]
+pub(super) fn test_iface(
+    name: &str,
+    index: u32,
+    dev_kind: DeviceKind,
+    dev_type: DeviceType,
+) -> SysIface {
+    SysIface {
+        iface_name: name.to_string(),
+        index,
+        mac: None,
+        perm_mac: None,
+        dev_type,
+        dev_kind,
+        dev_status: DevState::Up,
+        controller_id: None,
+        carrier: true,
+        netns_id: None,
+        peer_link_id: None,
+        vlan_id: None,
+        is_wireless: false,
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_iface as iface;
     use super::*;
 
-    fn iface(name: &str, index: u32, dev_kind: DeviceKind, dev_type: DeviceType) -> SysIface {
-        SysIface {
-            iface_name: name.to_string(),
-            index,
-            mac: None,
-            perm_mac: None,
-            dev_type,
-            dev_kind,
-            dev_status: DevState::Up,
-            controller_id: None,
-            carrier: true,
-            netns_id: None,
-            peer_link_id: None,
-            vlan_id: None,
-            is_wireless: false,
-        }
-    }
-
     #[test]
-    fn from_live_iface_fills_vlan_parent_and_bridge_controller() {
+    fn from_live_iface_preserves_vlan_identity_without_adopting_its_controller() {
         let physical = iface("eth0", 2, DeviceKind::UnKnow, DeviceType::Ethernet);
         let bridge = iface("br0", 3, DeviceKind::Bridge, DeviceType::Ethernet);
         let mut vlan = iface("eth0.100", 10, DeviceKind::Vlan, DeviceType::Ethernet);
@@ -118,7 +114,7 @@ mod tests {
             config.create_dev_type,
             CreateDevType::Vlan { parent_iface_name: "eth0".into(), vlan_id: 100 }
         );
-        assert_eq!(config.controller_name.as_deref(), Some("br0"));
+        assert!(config.controller_name.is_none());
     }
 
     #[test]
@@ -130,6 +126,6 @@ mod tests {
 
         let config = from_live_iface(&bridged, &[physical, bridge]);
         assert_eq!(config.create_dev_type, CreateDevType::NoNeedToCreate);
-        assert_eq!(config.controller_name.as_deref(), Some("br0"));
+        assert!(config.controller_name.is_none());
     }
 }

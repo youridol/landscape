@@ -24,7 +24,6 @@ import { useIfaceNodeStore } from "@/stores/network/iface_node";
 import { useWanLinkStore } from "@/stores/network/wan_link";
 import { useEnrolledDeviceStore } from "@/stores/network/enrolled_device";
 import type { NetDev } from "@/lib/network/dev";
-import { isBridge } from "@/lib/network/physical_topology";
 import {
   availableVid,
   checkNetwork,
@@ -60,6 +59,7 @@ export function provideLanEditor(refresh: () => void) {
   );
   const active = ref<LanNetworkConfig>();
   const original = ref<LanNetworkConfig>();
+  const editing = ref(false);
   const busy = ref(false);
   const conflict = ref(false);
   const dirty = computed(
@@ -85,19 +85,18 @@ export function provideLanEditor(refresh: () => void) {
     }
     return networks;
   });
+  function hasVlanChildren(dev: NetDev) {
+    return ifaceStore.net_devs.some(
+      (child) =>
+        child.vlan_parent_name === dev.name ||
+        (child.dev_kind === "vlan" && child.peer_link_id === dev.index),
+    );
+  }
   function isLanBridge(name: string) {
     const mode = directByIface.value.get(name)?.mode;
     return mode?.t === "interface" && mode.create_bridge;
   }
   const canAdd = computed(() => !!base.value && !busy.value && !store.failed);
-  function canCreateBridgeLan(dev: NetDev) {
-    return (
-      !!base.value &&
-      dev.present &&
-      isBridge(dev) &&
-      directIfaces.value.some((o) => o.value === dev.name && !o.disabled)
-    );
-  }
   const issues = computed(() => {
     if (!active.value || !dirty.value) return [];
     const issues = checkNetwork(active.value, topology.value, reserved.value);
@@ -133,16 +132,8 @@ export function provideLanEditor(refresh: () => void) {
         a.name.localeCompare(b.name, undefined, { numeric: true }),
       ),
   );
-  const members = computed(() =>
-    topology.value.members
-      .filter((m) => m.lan_network_id === active.value?.id)
-      .map((m) => ({
-        ...m,
-        dev: ifaceStore.net_devs.find((d) => d.name === m.iface_name),
-      })),
-  );
-
-  function reset(network?: LanNetworkConfig) {
+  function reset(network?: LanNetworkConfig, keepEditing = false) {
+    if (!keepEditing) editing.value = false;
     conflict.value = false;
     original.value = network;
     active.value = network ? JSON.parse(JSON.stringify(network)) : undefined;
@@ -158,10 +149,20 @@ export function provideLanEditor(refresh: () => void) {
     },
   });
   watch(base, () => {
-    if (!busy.value && !dirty.value) reset(saved.value);
+    if (!busy.value && !dirty.value) reset(saved.value, true);
   });
   onBeforeRouteLeave(canLeave);
-  onBeforeRouteUpdate((to, from) => to.path === from.path || canLeave());
+  onBeforeRouteUpdate((to, from) => {
+    if (to.path !== from.path) return canLeave();
+    if (!active.value || to.query.lan === selected.value) return true;
+    if (
+      ["lan", "link", "iface"].every((key) => to.query[key] === from.query[key])
+    )
+      return true;
+    if (!canLeave()) return false;
+    if (dirty.value) reset(saved.value);
+    return true;
+  });
   function warnUnload(e: BeforeUnloadEvent) {
     if (dirty.value) {
       e.preventDefault();
@@ -171,16 +172,16 @@ export function provideLanEditor(refresh: () => void) {
   onMounted(() => window.addEventListener("beforeunload", warnUnload));
   onUnmounted(() => window.removeEventListener("beforeunload", warnUnload));
 
-  function add(existingIface?: string) {
+  function add() {
     if (!canAdd.value || !canLeave()) return;
     reset();
+    editing.value = true;
     active.value = {
       id: newLanId(),
-      name: existingIface ?? "",
+      name: "",
       enable_routing: true,
-      mode: existingIface
-        ? { t: "interface", iface_name: existingIface, create_bridge: false }
-        : nextVid.value === undefined
+      mode:
+        nextVid.value === undefined
           ? { t: "interface", iface_name: "", create_bridge: true }
           : { t: "vlan_filtering", vid: nextVid.value, pcp: 0 },
     };
@@ -235,7 +236,7 @@ export function provideLanEditor(refresh: () => void) {
       await deleteLanNetwork(id);
       return undefined;
     });
-    await devices.UPDATE_INFO();
+    await devices.UPDATE_INFO(true);
   }
   // Submit the versions seen when the dialog opened, even if the store refreshed.
   async function saveMemberships(
@@ -261,6 +262,7 @@ export function provideLanEditor(refresh: () => void) {
     base,
     topology,
     selected,
+    editing,
     busy,
     active,
     original,
@@ -274,11 +276,10 @@ export function provideLanEditor(refresh: () => void) {
     directIfaces,
     directByIface,
     isLanBridge,
+    hasVlanChildren,
     canAdd,
-    canCreateBridgeLan,
     add,
     remove,
-    members,
     saveMemberships,
     submit,
     discard,

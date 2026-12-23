@@ -1,3 +1,4 @@
+use landscape_common::database::store::InternalConfigStore;
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -18,6 +19,7 @@ use landscape::boot::{
 use landscape_common::{
     VERSION,
     cli::web::{DbAction, LAND_ARGS, LAND_HOME_PATH, LandscapeAction},
+    cli::{ConfigCliArgs, ConfigCliError},
     concurrency::{runtime_thread_name_fn, spawn_task, task_label, thread_name},
     database::error::DbError,
     database::store::ConfigStore,
@@ -168,7 +170,6 @@ async fn run_system(
         bootstrap::build_app(home_path, &config, db_store_provider, time_service).await?;
     let landscape_app_status = bootstrap.app;
     let auth_share = bootstrap.auth;
-    let ebpf_paths = bootstrap.ebpf_paths;
 
     spawn_task("behavior_audit_retention", behavior::audit_tasks::retention_loop());
     spawn_task(
@@ -224,13 +225,6 @@ async fn run_system(
     let (gateway_router, _) = openapi::build_gateway_openapi_router().split_for_parts();
     let openapi = openapi::build_full_openapi_spec();
 
-    // /system combines two routers with different state types:
-    // - system_router (LandscapeApp state): /config/...
-    // - sysinfo (shared status snapshot state): /info/...
-    let system_combined = system_router
-        .with_state(landscape_app_status.clone())
-        .merge(system::info::get_sys_info_route(ebpf_paths.clone()));
-
     // /api/v1 — all authenticated HTTP routes (Bearer token)
     let v1_route = Router::new()
         .nest("/interfaces", interfaces_router)
@@ -250,8 +244,8 @@ async fn run_system(
         .nest("/metrics", metrics_router)
         .nest("/self-monitor", self_monitor_router)
         .nest("/gateway", gateway_router)
+        .nest("/system", system_router)
         .with_state(landscape_app_status.clone())
-        .nest("/system", system_combined)
         .route_layer(axum::middleware::from_fn_with_state(auth_share.clone(), auth::auth_handler));
 
     // /api/ws — WebSocket routes (query string token auth)
@@ -368,22 +362,19 @@ fn main() -> Result<(), StartupError> {
     runtime.block_on(async_main())
 }
 
+async fn run_config_cli(args: &ConfigCliArgs) -> Result<(), ConfigCliError> {
+    let candidate = args.build_init_config()?;
+    let prepared = prepare_init_config_import(candidate).await?;
+    args.write_output(&prepared)
+}
+
 async fn async_main() -> Result<(), StartupError> {
-    let home_path = LAND_HOME_PATH.clone();
-
-    let lock_exists = home_path.join(landscape_common::INIT_LOCK_FILE_NAME).exists();
-    let init_exists = home_path.join(landscape_common::INIT_FILE_NAME).exists();
-    let db_exists = home_path.join(landscape_common::LANDSCAPE_DB_SQLITE_NAME).exists();
-
     let args = (*LAND_ARGS).clone();
 
-    // The `config` subcommand only generates a landscape_init.toml. It does not
-    // touch the database, eBPF or the running system, so handle it before any
-    // logging / time-sync side effects.
+    // Import preflight uses only in-memory SQLite. Keep config generation
+    // independent of the live database, initialization lock and logging.
     if let Some(LandscapeAction::Config(config_args)) = &args.action {
-        landscape_common::cli::config::run_config_cli(config_args)
-            .map_err(|e| StartupError::Config(e.to_string()))?;
-        return Ok(());
+        return run_config_cli(config_args).await.map_err(|e| StartupError::Config(e.to_string()));
     }
 
     // Geo pipeline commands are pure file-to-file stages: they must not touch
@@ -399,6 +390,10 @@ async fn async_main() -> Result<(), StartupError> {
         };
     }
 
+    let home_path = LAND_HOME_PATH.clone();
+    let lock_exists = home_path.join(landscape_common::INIT_LOCK_FILE_NAME).exists();
+    let init_exists = home_path.join(landscape_common::INIT_FILE_NAME).exists();
+    let db_exists = home_path.join(landscape_common::LANDSCAPE_DB_SQLITE_NAME).exists();
     let init_config_to_import = if args.action.is_none() { boot_check(&home_path)? } else { None };
     let config = RuntimeConfig::new_with_file_config(
         args.clone(),
@@ -499,11 +494,11 @@ async fn do_auto_init(home_path: &PathBuf, config: &RuntimeConfig) -> Result<(),
     let name = landscape_common::LANDSCAPE_DEFAULT_LAN_NAME.to_string();
     let store = db_store_provider.iface_store();
     for cfg in &default_configs {
-        store.upsert(cfg.clone()).await?;
+        store.upsert_unchecked(cfg.clone()).await?;
     }
     db_store_provider
         .lan_network_store()
-        .checked_upsert(LanNetworkConfig {
+        .insert(LanNetworkConfig {
             id: lan_network_id,
             name: name.clone(),
             mode: landscape_common::domain::lan::network::LanNetworkMode::Interface {
@@ -524,10 +519,10 @@ async fn do_auto_init(home_path: &PathBuf, config: &RuntimeConfig) -> Result<(),
             update_at: now,
         })
         .collect();
-    db_store_provider.lan_network_member_store().checked_upsert_many(members).await?;
+    db_store_provider.lan_network_member_store().insert_many(members).await?;
     db_store_provider
         .dhcp_v4_server_store()
-        .checked_upsert(DHCPv4ServiceConfig::new(lan_network_id))
+        .insert(DHCPv4ServiceConfig::new(lan_network_id))
         .await?;
     write_init_lock(home_path)?;
 

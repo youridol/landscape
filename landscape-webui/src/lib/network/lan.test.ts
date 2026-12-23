@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import {
   availableVid,
+  canHostVlan,
   checkNetwork,
   directIfaceOptions,
   membershipOptions,
@@ -15,6 +16,7 @@ import type { LanTopology } from "@landscape-router/types/api/schemas";
 
 const dev = new NetDev({
   name: "eth0",
+  mac: "02:00:00:00:00:01",
   index: 2,
   dev_status: { t: "up" },
   dev_type: "ethernet",
@@ -38,6 +40,27 @@ const topology: LanTopology = {
     { iface_name: "eth0", lan_network_id: "b", tagged: true },
   ],
 };
+
+it("allows standalone VLANs only on free ports or VLAN-filtering members", () => {
+  const attached = new NetDev({ ...dev, controller_id: 8 });
+  const bridge: LanTopology = {
+    networks: [
+      {
+        id: "a",
+        mode: { t: "interface", iface_name: "office", create_bridge: true },
+      },
+    ],
+    members: [topology.members[0]],
+  };
+  expect(canHostVlan(attached, topology)).toBe(true);
+  expect(canHostVlan(attached, bridge)).toBe(false);
+  expect(canHostVlan(dev, bridge)).toBe(false);
+  expect(canHostVlan(attached, { networks: [], members: [] })).toBe(false);
+  expect(canHostVlan(dev, { networks: [], members: [] })).toBe(true);
+  expect(canHostVlan(new NetDev({ ...dev, zone_type: "wan" }), topology)).toBe(
+    false,
+  );
+});
 
 it("reserves Linux VLAN, WAN and QinQ VIDs for the LAN editor", () => {
   const used = wireVids(
@@ -126,6 +149,40 @@ it("offers external bridges and free adapters before busy LAN devices", () => {
     ["veth0", true],
     ["wan0", true],
   ]);
+});
+
+it("checks Ethernet capability for present direct LAN interfaces only", () => {
+  const disabled = (d: NetDev) =>
+    directIfaceOptions([d], { networks: [], members: [] })[0]?.disabled;
+  expect(disabled(new NetDev({ ...dev, dev_type: "tunnel" }))).toBe(true);
+  for (const mac of [undefined, "00:00:00:00:00:00", "01:00:00:00:00:01"])
+    expect(disabled(new NetDev({ ...dev, mac }))).toBe(true);
+  expect(disabled(new NetDev({ ...dev, present: false, mac: undefined }))).toBe(
+    false,
+  );
+});
+
+it("keeps an unassigned interface out of both LAN selection modes", () => {
+  const port = new NetDev({ ...dev, name: "trunk", zone_type: "undefined" });
+  expect(isLanIface(port)).toBe(false);
+  expect(directIfaceOptions([port], topology)[0]?.disabled).toBe(true);
+});
+
+it("checks the parent of an external VLAN before offering direct LAN binding", () => {
+  const external = new NetDev({
+    ...vlan,
+    dev_kind: "vlan",
+    peer_link_id: dev.index,
+    managed: false,
+    zone_type: "undefined",
+  });
+  const disabled = (parent: NetDev) =>
+    directIfaceOptions([parent, external], topology).find(
+      (o) => o.value === external.name,
+    )?.disabled;
+  expect(disabled(dev)).toBe(false);
+  expect(disabled(new NetDev({ ...dev, zone_type: "wan" }))).toBe(true);
+  expect(disabled(new NetDev({ ...dev, dev_kind: "vlan" }))).toBe(true);
 });
 
 it("checks membership against the saved owners", () => {

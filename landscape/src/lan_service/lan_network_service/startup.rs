@@ -34,16 +34,23 @@ impl LanNetworkService {
         let topology = self.topology().await?;
         let plan = build_plan(&topology, mac)?;
         crate::init_devs(self.ifaces.list().await?).await;
-        let update =
-            self.apply_plan(&plan, &topology, &self.networks.legacy_bridges().await?).await?;
+        let legacy = self.networks.pending_legacy_bridges().await?;
+        let update = self.apply_plan(&plan, &topology, &legacy).await?;
+        if !legacy.is_empty() {
+            self.networks.finish_legacy_adoption().await?;
+        }
         if update.state.bridge.index == 0
             && update.state.ports.is_empty()
+            && update.state.unsupported_ifaces.is_empty()
             && update.missing_ifaces.is_empty()
         {
             return Ok(None);
         }
         if !update.missing_ifaces.is_empty() {
             tracing::warn!(ifaces = ?update.missing_ifaces, "waiting for LAN members");
+        }
+        if !update.state.unsupported_ifaces.is_empty() {
+            tracing::warn!(ifaces = ?update.state.unsupported_ifaces, "skipping LAN interfaces without a valid Ethernet MAC");
         }
         Ok(Some(update))
     }
@@ -54,12 +61,25 @@ impl LanNetworkService {
         for port in ports {
             if (topology.members.iter().any(|m| m.iface_name == port.name)
                 || topology.networks.iter().any(|n| n.iface_name() == port.name))
+                && port.lifecycle == landscape_common::domain::iface::IfaceLifecycle::Landscape
                 && let CreateDevType::Vlan { parent_iface_name, vlan_id } = &port.create_dev_type
                 && crate::get_iface_by_name(&port.name).await.is_none()
                 && let Some(parent) = crate::get_iface_by_name(parent_iface_name).await
             {
+                if let Err(err) =
+                    crate::config_service::iface_service::validate_live_vlan_parent(&parent).await
+                {
+                    tracing::warn!("cannot restore VLAN '{}': {err}", port.name);
+                    continue;
+                }
                 ensure!(
-                    crate::create_vlan(port.name.clone(), parent.index, *vlan_id).await
+                    crate::netlink::link::create_vlan_with_state(
+                        &port.name,
+                        parent.index,
+                        *vlan_id,
+                        port.enable_in_boot
+                    )
+                    .await
                         || crate::get_iface_by_name(&port.name).await.is_some(),
                     "could not restore {}",
                     port.name

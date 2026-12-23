@@ -74,14 +74,8 @@ export class ServiceExhibitSwitch {
   zone_type: boolean;
   pppd: boolean;
   ip_config: boolean;
-  nat_config: boolean;
-  mark_config: boolean;
-  ipv6pd: boolean;
-  firewall: boolean;
   wifi: boolean;
   station: boolean;
-  mss_clamp: boolean;
-  health_check: boolean;
   route_wan: boolean;
 
   constructor(dev: NetDev) {
@@ -90,17 +84,16 @@ export class ServiceExhibitSwitch {
     this.zone_type = true;
     this.pppd = false;
     this.ip_config = false;
-    this.nat_config = false;
-    this.mark_config = false;
-    this.ipv6pd = false;
-    this.firewall = false;
     this.wifi = false;
     this.station = false;
-    this.mss_clamp = false;
-    this.health_check = false;
 
     this.route_wan = false;
 
+    if (!dev.managed && dev.dev_type !== "ppp") {
+      this.enable_in_boot = false;
+      this.zone_type = false;
+      return;
+    }
     if (dev.wifi_info !== undefined) {
       if (dev.wifi_info.wifi_type.t == "Station") {
         this.station = true;
@@ -126,15 +119,8 @@ export class ServiceExhibitSwitch {
       this.enable_in_boot = false;
       this.ip_config = false;
       this.zone_type = false;
-      this.nat_config = true;
-      this.mark_config = true;
-      this.ipv6pd = true;
-      this.firewall = true;
-      this.mss_clamp = true;
-      this.health_check = true;
       this.route_wan = true;
-    } else if (dev.name === "docker0") {
-      this.zone_type = false;
+    } else if (dev.docker_bridge) {
       this.ip_config = false;
     } else if (dev.zone_type === IfaceZoneType.lan) {
       // The LAN network editor owns all three SVI services.
@@ -142,13 +128,17 @@ export class ServiceExhibitSwitch {
     } else if (dev.zone_type === IfaceZoneType.wan) {
       this.pppd = true;
       this.ip_config = true;
-      this.nat_config = true;
-      this.mark_config = true;
-      this.ipv6pd = true;
-      this.firewall = true;
-      this.mss_clamp = true;
-      this.health_check = true;
       this.route_wan = true;
     }
   }
 }
+
+export type ServiceEditorKey =
+  | "ip_config"
+  | "ipv6pd"
+  | "health_check"
+  | "mss_clamp"
+  | "nat"
+  | "firewall"
+  | "route_wan"
+  | "wifi";

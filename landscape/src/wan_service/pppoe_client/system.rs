@@ -1,95 +1,238 @@
-use std::net::IpAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
 
+use landscape_common::domain::iface::get_interface_index_by_name;
 use landscape_common::domain::wan::chain::dataplane::PppoeEgressTmpl;
 use landscape_common::ebpf::DataplaneGuard;
 use landscape_common::net::MacAddr;
-use landscape_common::route::{LanRouteInfo, LanRouteMode, RouteTargetInfo, WanRouteTarget};
-use std::sync::Arc;
 
+use landscape_ebpf::chain::wan_ctrl::VlanKey;
 use landscape_ebpf::chain::wan_link::WanLinkDataplane;
 
 use uuid::Uuid;
 
 use crate::get_existing_linklocal;
-use crate::sys_service::route::IpRouteService;
 
 use super::PPPoEClientConfig;
 use super::error::PppoeError;
-use super::lcp::LcpPhaseResult;
-use super::negotiation::NegotiationResult;
+use super::link::SessionCtx;
+use super::ppp::{NegotiatedSession, NetworkConfig};
+
+/// Native sessions share kernel addresses and neighbours on a carrier, even
+/// across VLANs. Keep ownership local to this WAN service and network namespace.
+#[derive(Clone, Default)]
+pub struct NativeSessions(Arc<Mutex<HashMap<u32, Carrier>>>);
+
+#[derive(Default)]
+struct Carrier {
+    sessions: HashMap<Uuid, Peer>,
+    previous_linklocal: Option<Ipv6Addr>,
+}
+
+struct Peer {
+    vlan: VlanKey,
+    sid: u16,
+    client: Ipv4Addr,
+    gateway: Ipv4Addr,
+    mac: MacAddr,
+    neighbours: Vec<IpAddr>,
+    linklocal: Option<Ipv6Addr>,
+}
+
+struct KernelLease {
+    sessions: NativeSessions,
+    link: Uuid,
+    index: u32,
+    iface: String,
+}
+
+fn set_neighbour(iface: &str, addr: IpAddr, mac: MacAddr) {
+    let result = Command::new("ip")
+        .args(["neigh", "replace", &addr.to_string(), "lladdr", &mac.to_string(), "dev", iface])
+        .output();
+    if !result.as_ref().is_ok_and(|out| out.status.success()) {
+        tracing::warn!(iface, %addr, ?result, "failed to install PPPoE neighbour");
+    }
+}
+
+fn set_address(iface: &str, client: Ipv4Addr, gateway: Ipv4Addr) -> Result<(), PppoeError> {
+    let result = Command::new("ip")
+        .args([
+            "addr",
+            "replace",
+            &client.to_string(),
+            "peer",
+            &format!("{gateway}/32"),
+            "dev",
+            iface,
+        ])
+        .output()
+        .map_err(|e| PppoeError::SessionSetupFailed(format!("{iface}: {e}")))?;
+    if !result.status.success() {
+        return Err(PppoeError::SessionSetupFailed(format!(
+            "{iface}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        )));
+    }
+    Ok(())
+}
+
+impl NativeSessions {
+    fn install(
+        &self,
+        config: &PPPoEClientConfig,
+        ctx: &SessionCtx,
+        nego: &NetworkConfig,
+        vlan: VlanKey,
+    ) -> Result<(KernelLease, Option<Ipv6Addr>), PppoeError> {
+        let iface = &config.iface_name;
+        let mut carriers = self.0.lock().unwrap();
+        if get_interface_index_by_name(iface) != Some(config.index) {
+            return Err(PppoeError::IfaceNotFound(iface.clone()));
+        }
+        let carrier = carriers.entry(config.index).or_default();
+        // Do not overwrite a live session's ingress key or IP address binding.
+        if carrier.sessions.contains_key(&config.link_id)
+            || carrier
+                .sessions
+                .values()
+                .any(|p| (p.vlan == vlan && p.sid == ctx.session_id) || p.client == nego.client_ip)
+        {
+            return Err(PppoeError::SessionSetupFailed(format!(
+                "duplicate native PPPoE session or address on {iface}"
+            )));
+        }
+        set_address(iface, nego.client_ip, nego.server_ip)?;
+        let mac = MacAddr::new(
+            ctx.server_mac[0],
+            ctx.server_mac[1],
+            ctx.server_mac[2],
+            ctx.server_mac[3],
+            ctx.server_mac[4],
+            ctx.server_mac[5],
+        );
+        let mut neighbours =
+            vec![IpAddr::V4(nego.server_ip), IpAddr::V6(eui64_linklocal_from_mac(&ctx.server_mac))];
+        if let Some(id) = nego.ipv6cp_server_id.as_ref() {
+            let remote = IpAddr::V6(iface_id_linklocal(id));
+            if !neighbours.contains(&remote) {
+                neighbours.push(remote);
+            }
+        }
+        for &addr in &neighbours {
+            set_neighbour(iface, addr, mac);
+        }
+
+        let linklocal = nego.ipv6cp_client_id.as_ref().and_then(|id| {
+            let addr = iface_id_linklocal(id);
+            if carrier.sessions.values().any(|p| p.linklocal == Some(addr)) {
+                return Some(addr);
+            }
+            if carrier.sessions.values().any(|p| p.linklocal.is_some()) {
+                // Never flush a sibling's negotiated link-local address.
+                return install_linklocal(iface, addr);
+            }
+            let (prev, new) = setup_linklocal(iface, Some(id));
+            carrier.previous_linklocal = prev;
+            new
+        });
+        carrier.sessions.insert(
+            config.link_id,
+            Peer {
+                vlan,
+                sid: ctx.session_id,
+                client: nego.client_ip,
+                gateway: nego.server_ip,
+                mac,
+                neighbours,
+                linklocal,
+            },
+        );
+        let lease = KernelLease {
+            sessions: self.clone(),
+            link: config.link_id,
+            index: config.index,
+            iface: iface.clone(),
+        };
+        Ok((lease, linklocal))
+    }
+}
+
+impl Drop for KernelLease {
+    fn drop(&mut self) {
+        let mut carriers = self.sessions.0.lock().unwrap();
+        let Some(carrier) = carriers.get_mut(&self.index) else { return };
+        let Some(peer) = carrier.sessions.remove(&self.link) else { return };
+        let iface = &self.iface;
+        // A replacement NIC can already have the old carrier's name.
+        if get_interface_index_by_name(iface) != Some(self.index) {
+            if carrier.sessions.is_empty() {
+                carriers.remove(&self.index);
+            }
+            return;
+        }
+        let _ = Command::new("ip")
+            .args([
+                "addr",
+                "del",
+                &peer.client.to_string(),
+                "peer",
+                &format!("{}/32", peer.gateway),
+                "dev",
+                iface,
+            ])
+            .output();
+        // Linux may withdraw secondary addresses with the same peer when
+        // promote_secondaries is off. Restore only addresses we still own.
+        for other in carrier.sessions.values().filter(|p| p.gateway == peer.gateway) {
+            if let Err(e) = set_address(iface, other.client, other.gateway) {
+                tracing::warn!(iface, %e, "failed to restore native PPPoE address");
+            }
+        }
+        for addr in peer.neighbours {
+            if let Some(other) = carrier.sessions.values().find(|p| p.neighbours.contains(&addr)) {
+                if other.mac != peer.mac {
+                    set_neighbour(iface, addr, other.mac);
+                }
+            } else {
+                let _ = Command::new("ip")
+                    .args(["neigh", "del", &addr.to_string(), "dev", iface])
+                    .output();
+            }
+        }
+        if let Some(addr) = peer.linklocal
+            && !carrier.sessions.values().any(|p| p.linklocal == Some(addr))
+        {
+            let _ = Command::new("ip")
+                .args(["-6", "addr", "del", &format!("{addr}/64"), "dev", iface])
+                .output();
+        }
+        if !carrier.sessions.values().any(|p| p.linklocal.is_some())
+            && let Some(prev) = carrier.previous_linklocal.take()
+        {
+            install_linklocal(iface, prev);
+        }
+        if carrier.sessions.is_empty() {
+            carriers.remove(&self.index);
+        }
+    }
+}
 
 pub(crate) struct SessionHandle {
     _session_guard: Box<dyn DataplaneGuard>,
-    link_id: Uuid,
-    client_ip: std::net::Ipv4Addr,
-    server_ip: std::net::Ipv4Addr,
-    server_mac: Vec<u8>,
-    ipv6cp_server_id: Option<Vec<u8>>,
-    pub(crate) ipv6cp_client_linklocal: Option<std::net::Ipv6Addr>,
+    kernel: KernelLease,
+    pub(crate) ipv6cp_client_linklocal: Option<Ipv6Addr>,
     pub(crate) mtu: u16,
-    prev_ipv6_linklocal: Option<std::net::Ipv6Addr>,
-    iface_name: String,
     connected_at: std::time::Instant,
 }
 
 impl SessionHandle {
-    pub(crate) async fn shutdown(
-        self,
-        route_service: &IpRouteService,
-        dataplane: &Arc<WanLinkDataplane>,
-    ) {
-        let _ = std::process::Command::new("ip")
-            .args([
-                "addr",
-                "del",
-                &format!("{}", self.client_ip),
-                "peer",
-                &format!("{}/32", self.server_ip),
-                "dev",
-                &self.iface_name,
-            ])
-            .output();
-
-        let _ = std::process::Command::new("ip")
-            .args(["neigh", "del", &format!("{}", self.server_ip), "dev", &self.iface_name])
-            .output();
-
-        let server_linklocal = eui64_linklocal_from_mac(&self.server_mac);
-        let _ = std::process::Command::new("ip")
-            .args(["neigh", "del", &format!("{}", server_linklocal), "dev", &self.iface_name])
-            .output();
-
-        if let Some(ref iface_id) = self.ipv6cp_server_id
-            && iface_id.len() == 8
-        {
-            let iface_linklocal = iface_id_linklocal(iface_id);
-            let _ = std::process::Command::new("ip")
-                .args(["neigh", "del", &format!("{}", iface_linklocal), "dev", &self.iface_name])
-                .output();
-        }
-
-        if let Some(ref linklocal) = self.ipv6cp_client_linklocal {
-            let _ = std::process::Command::new("ip")
-                .args(["-6", "addr", "del", &format!("{}/64", linklocal), "dev", &self.iface_name])
-                .output();
-        }
-
-        if let Some(ref prev) = self.prev_ipv6_linklocal {
-            let _ = std::process::Command::new("ip")
-                .args(["-6", "addr", "add", &format!("{}/64", prev), "dev", &self.iface_name])
-                .output();
-        }
-
-        route_service.remove_ipv4_link_route(self.link_id).await;
-        route_service.remove_ipv4_lan_route(&self.iface_name).await;
-        dataplane.unbind_wan_ipv4();
-
-        // Withdraw the session key and detach the per-link stages.
-        drop(self._session_guard);
-
+    pub(crate) fn shutdown(self) {
         tracing::info!(
-            iface = %self.iface_name,
-            %self.link_id,
+            iface = %self.kernel.iface,
+            link_id = %self.kernel.link,
             connected_secs = self.connected_at.elapsed().as_secs(),
             "PPPoE system state cleaned up"
         );
@@ -98,15 +241,13 @@ impl SessionHandle {
 
 pub(crate) async fn create_session(
     config: &PPPoEClientConfig,
-    lcp: &LcpPhaseResult,
-    nego: &NegotiationResult,
-    route_service: &IpRouteService,
+    ctx: &SessionCtx,
+    negotiated: &NegotiatedSession,
     dataplane: &Arc<WanLinkDataplane>,
+    sessions: &NativeSessions,
 ) -> Result<SessionHandle, PppoeError> {
-    let mut mru = lcp.mru.min(config.requested_mru);
-    if lcp.peer_mru > 0 {
-        mru = mru.min(lcp.peer_mru);
-    }
+    let mru = negotiated.lcp.mtu();
+    let nego = &negotiated.network;
     let client_ip = nego.client_ip;
     let server_ip = nego.server_ip;
     let iface_name = &config.iface_name;
@@ -119,185 +260,36 @@ pub(crate) async fn create_session(
         client_ip,
         server_ip,
         mru,
-        lcp.session_id
+        ctx.session_id
     );
 
-    dataplane.bind_pppoe_ipv4(index, client_ip, server_ip, iface_mac);
-
-    if let Err(e) = std::process::Command::new("ip")
-        .args([
-            "addr",
-            "add",
-            &format!("{}", client_ip),
-            "peer",
-            &format!("{}/32", server_ip),
-            "dev",
-            iface_name,
-        ])
-        .output()
-    {
-        tracing::error!("failed to add PPPoE peer address on iface {}: {e:?}", iface_name);
-    }
-
-    let lan_info = LanRouteInfo {
-        vid: None,
-        ifindex: index,
-        iface_name: iface_name.clone(),
-        iface_ip: IpAddr::V4(client_ip),
-        mac: Some(iface_mac),
-        prefix: 32,
-        mode: LanRouteMode::WanReachable,
-    };
-    route_service.insert_ipv4_lan_route(iface_name, lan_info).await;
-    route_service
-        .insert_ipv4_link_route(
-            config.link_id,
-            WanRouteTarget::link(
-                config.chain_id,
-                RouteTargetInfo::new_gateway_v4(
-                    index,
-                    iface_name,
-                    Some(iface_mac),
-                    client_ip,
-                    server_ip,
-                    config.default_router,
-                )
-                .with_mtu(Some(mru)),
-            ),
-        )
-        .await;
-
-    let server_mac_str = format!(
-        "{}",
-        MacAddr::new(
-            lcp.server_mac[0],
-            lcp.server_mac[1],
-            lcp.server_mac[2],
-            lcp.server_mac[3],
-            lcp.server_mac[4],
-            lcp.server_mac[5],
-        )
-    );
-    let neigh_result = std::process::Command::new("ip")
-        .args([
-            "neigh",
-            "replace",
-            &format!("{}", server_ip),
-            "lladdr",
-            &server_mac_str,
-            "dev",
-            iface_name,
-        ])
-        .output();
-    match neigh_result {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::error!(
-                "add neigh failed for {} on {}: {}",
-                server_ip,
-                iface_name,
-                stderr.trim()
-            );
-        }
-        Err(e) => {
-            tracing::error!("add neigh error: {e:?}");
-        }
-    }
-
-    let server_linklocal = eui64_linklocal_from_mac(&lcp.server_mac);
-    let v6_result = std::process::Command::new("ip")
-        .args([
-            "neigh",
-            "replace",
-            &format!("{}", server_linklocal),
-            "lladdr",
-            &server_mac_str,
-            "dev",
-            iface_name,
-        ])
-        .output();
-    match v6_result {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::error!(
-                "add IPv6 neigh failed for {} on {}: {}",
-                server_linklocal,
-                iface_name,
-                stderr.trim()
-            );
-        }
-        Err(e) => {
-            tracing::error!("add IPv6 neigh error: {e:?}");
-        }
-    }
-
-    if let Some(ref server_iface_id) = nego.ipv6cp_server_id
-        && server_iface_id.len() == 8
-    {
-        let iface_linklocal = iface_id_linklocal(server_iface_id);
-        let v6_result = std::process::Command::new("ip")
-            .args([
-                "neigh",
-                "replace",
-                &format!("{}", iface_linklocal),
-                "lladdr",
-                &server_mac_str,
-                "dev",
-                iface_name,
-            ])
-            .output();
-        match v6_result {
-            Ok(output) if output.status.success() => {}
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                tracing::error!(
-                    "add IPv6 iface-id neigh failed for {} on {}: {}",
-                    iface_linklocal,
-                    iface_name,
-                    stderr.trim()
-                );
-            }
-            Err(e) => {
-                tracing::error!("add IPv6 iface-id neigh error: {e:?}");
-            }
-        }
-    }
-
-    let (prev_linklocal_v6, client_linklocal_v6) =
-        setup_linklocal(iface_name, nego.ipv6cp_client_id.as_deref());
-
-    let dmac: [u8; 6] = lcp.server_mac[..6].try_into().expect("server MAC must be 6 bytes");
+    // Install encapsulation before publishing a route that can redirect LAN traffic.
+    let dmac: [u8; 6] = ctx.server_mac[..6].try_into().expect("server MAC must be 6 bytes");
     let tmpl = PppoeEgressTmpl {
         dmac,
         smac: iface_mac.octets(),
         eth_proto: (0x8864u16).to_be(),
         ver_type: 0x11,
         code: 0x00,
-        session_id: lcp.session_id.to_be(),
+        session_id: ctx.session_id.to_be(),
         ..Default::default()
     };
+    let (kernel, client_linklocal_v6) =
+        sessions.install(config, ctx, nego, dataplane.vlan_key(index))?;
     let session_guard =
         dataplane.attach_pppoe_session(index, tmpl, mru).map_err(PppoeError::EbpfInitFailed)?;
 
     tracing::info!(
         "native PPPoE eBPF TC enabled for iface={} session_id={}",
         iface_name,
-        lcp.session_id
+        ctx.session_id
     );
 
     Ok(SessionHandle {
         _session_guard: session_guard,
-        link_id: config.link_id,
-        client_ip,
-        server_ip,
-        server_mac: lcp.server_mac.clone(),
-        ipv6cp_server_id: nego.ipv6cp_server_id.clone(),
+        kernel,
         ipv6cp_client_linklocal: client_linklocal_v6,
         mtu: mru,
-        prev_ipv6_linklocal: prev_linklocal_v6,
-        iface_name: iface_name.clone(),
         connected_at: std::time::Instant::now(),
     })
 }
@@ -318,35 +310,28 @@ fn setup_linklocal(
             .args(["-6", "addr", "flush", "dev", iface_name, "scope", "link"])
             .output();
 
-        // `replace` (idempotent) + read-back: publish ⟺ the address is
-        // really on the iface — the kernel sources the v6 control plane
-        // from it.
-        let result = std::process::Command::new("ip")
-            .args(["-6", "addr", "replace", &format!("{}/64", addr), "dev", iface_name])
-            .output();
-        if let Ok(output) = &result
-            && !output.status.success()
-        {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::warn!("replace IPv6 link-local {} on {}: {}", addr, iface_name, stderr.trim());
-        }
-        match get_existing_linklocal(iface_name) {
-            Some(current) if current == addr => {
-                tracing::info!(iface = %iface_name, linklocal = %addr, "IPv6 link-local address set from IPv6CP");
-                new = Some(addr);
-            }
-            current => {
-                tracing::error!(
-                    iface = %iface_name,
-                    expected = %addr,
-                    found = ?current,
-                    "IPv6 link-local missing after replace; session control-plane identity not established"
-                );
-            }
-        }
+        new = install_linklocal(iface_name, addr);
     }
 
     (prev, new)
+}
+
+fn install_linklocal(iface: &str, addr: Ipv6Addr) -> Option<Ipv6Addr> {
+    let result = Command::new("ip")
+        .args(["-6", "addr", "replace", &format!("{addr}/64"), "dev", iface])
+        .output();
+    if !result.as_ref().is_ok_and(|out| out.status.success()) {
+        tracing::warn!(iface, %addr, ?result, "failed to install IPv6CP address");
+        return None;
+    }
+    // IPv6CP can add more than one link-local on a shared interface.
+    // Publish only the address the kernel actually installed for this session.
+    let index = get_interface_index_by_name(iface)?;
+    if !crate::arp::interface_ipv6_addrs(index).is_ok_and(|addrs| addrs.contains(&addr)) {
+        tracing::error!(iface, %addr, "IPv6CP link-local missing after replace");
+        return None;
+    }
+    Some(addr)
 }
 
 fn eui64_linklocal_from_mac(mac: &[u8]) -> std::net::Ipv6Addr {
@@ -446,6 +431,66 @@ mod tests {
 
     fn teardown(iface: &str) {
         let _ = std::process::Command::new("ip").args(["link", "del", iface]).output();
+    }
+
+    #[test]
+    #[ignore = "requires CAP_NET_ADMIN in an isolated network namespace"]
+    fn native_sessions_release_only_their_own_kernel_state() {
+        let iface = "dum_native";
+        assert!(can_create_dummy(iface));
+        assert!(setup_with_addr(iface, old_addr()));
+        let index = get_interface_index_by_name(iface).unwrap();
+        let sessions = NativeSessions::default();
+        let dial = |sid, client, id: [u8; 8]| {
+            let config = PPPoEClientConfig::new(
+                Uuid::new_v4(),
+                index,
+                iface.into(),
+                MacAddr::new(2, 0, 0, 0, 0, 1),
+                "user".into(),
+                "pass".into(),
+                1492,
+                None,
+            );
+            let ctx = SessionCtx {
+                session_id: sid,
+                server_mac: vec![2, 0, 0, 0, 0, 2],
+            };
+            let nego = NetworkConfig {
+                client_ip: Ipv4Addr::new(192, 0, 2, client),
+                server_ip: Ipv4Addr::new(192, 0, 2, 1),
+                primary_dns: None,
+                secondary_dns: None,
+                ipv6cp_client_id: Some(id),
+                ipv6cp_server_id: None,
+            };
+            sessions.install(&config, &ctx, &nego, VlanKey::untagged(index))
+        };
+        let show = |kind| {
+            let out = Command::new("ip").args([kind, "show", "dev", iface]).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let (first, _) = dial(1, 2, NEW_ID).unwrap();
+        assert!(dial(1, 3, NEW_ID).is_err());
+        assert!(dial(2, 2, NEW_ID).is_err());
+        let (second, _) = dial(2, 3, NEW_ID).unwrap();
+        let mut third_id = NEW_ID;
+        third_id[7] += 1;
+        let (third, _) = dial(3, 4, third_id).unwrap();
+        drop(first);
+        let addresses = show("addr");
+        assert!(!addresses.contains("192.0.2.2 "));
+        assert!(addresses.contains("192.0.2.3 "));
+        assert!(addresses.contains(&new_addr().to_string()));
+        assert!(addresses.contains(&iface_id_linklocal(&third_id).to_string()));
+        assert!(show("neigh").contains("192.0.2.1 "));
+        drop(second);
+        assert!(!show("addr").contains(&new_addr().to_string()));
+        drop(third);
+        assert!(show("addr").contains(&old_addr().to_string()));
+        assert!(!show("neigh").contains("192.0.2.1 "));
+        teardown(iface);
     }
 
     #[test]

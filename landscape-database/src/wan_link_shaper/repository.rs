@@ -30,6 +30,10 @@ crate::impl_repository!(
 
 #[async_trait::async_trait]
 impl RepoValidator<WanLinkShaperConfig> for WanLinkShaperRepository {
+    fn missing(&self, config: &WanLinkShaperConfig) -> DbError {
+        reject(WanShaperConfigError::NotFound(config.id))
+    }
+
     async fn check_zone(
         &self,
         _txn: &DatabaseTransaction,
@@ -39,10 +43,10 @@ impl RepoValidator<WanLinkShaperConfig> for WanLinkShaperRepository {
     }
 
     /// The shaper references its WAN link by uuid; the link must exist.
-    async fn validate_cross(
+    async fn validate_snapshot(
         &self,
         txn: &DatabaseTransaction,
-        config: &mut WanLinkShaperConfig,
+        config: &WanLinkShaperConfig,
     ) -> Result<(), DbError> {
         let links = net_iface_map(txn).await?;
         if !links.contains_key(&config.link_id) {
@@ -69,6 +73,7 @@ impl RepoValidator<WanLinkShaperConfig> for WanLinkShaperRepository {
 mod tests {
     use landscape_common::database::ServiceConfigError;
     use landscape_common::database::store::ConfigStore;
+    use landscape_common::database::store::InternalConfigStore;
     use landscape_common::domain::iface::{IfaceZoneType, NetworkIfaceConfig};
     use landscape_common::domain::wan::link::{WanLinkConfig, WanLinkKind};
     use landscape_common::domain::wan::shaper::WanLinkShaperConfig;
@@ -88,10 +93,12 @@ mod tests {
             name: String::new(),
             attach_iface_name: attach.to_string(),
             link_chain_id: 0,
-            kind: WanLinkKind::Ethernet,
+            session: landscape_common::domain::wan::link::WanSessionConfig {
+                kind: WanLinkKind::Ethernet,
+                v4: Default::default(),
+                pd: Default::default(),
+            },
             vlan: Default::default(),
-            v4: Default::default(),
-            pd: Default::default(),
             nat: Default::default(),
             firewall: Default::default(),
             mss: Default::default(),
@@ -119,26 +126,26 @@ mod tests {
 
     async fn setup() -> (LandscapeDBServiceProvider, DBId) {
         let provider = LandscapeDBServiceProvider::mem_test_db().await;
-        provider.iface_store().upsert(iface("eth0")).await.unwrap();
+        provider.iface_store().upsert_unchecked(iface("eth0")).await.unwrap();
         let link_id = Uuid::new_v4();
-        provider.wan_link_store().upsert(link(link_id, "eth0")).await.unwrap();
+        provider.wan_link_store().upsert_unchecked(link(link_id, "eth0")).await.unwrap();
         (provider, link_id)
     }
 
     #[tokio::test]
     async fn shaper_for_existing_link_inserts() {
         let (provider, link_id) = setup().await;
-        provider.wan_link_shaper_store().checked_upsert(shaper(link_id)).await.unwrap();
+        provider.wan_link_shaper_store().insert(shaper(link_id)).await.unwrap();
     }
 
     #[tokio::test]
     async fn second_shaper_on_same_link_rejected() {
         let (provider, link_id) = setup().await;
-        provider.wan_link_shaper_store().checked_upsert(shaper(link_id)).await.unwrap();
+        provider.wan_link_shaper_store().insert(shaper(link_id)).await.unwrap();
 
         let err = provider
             .wan_link_shaper_store()
-            .checked_upsert(shaper(link_id))
+            .insert(shaper(link_id))
             .await
             .expect_err("one shaper per link");
         assert!(
@@ -157,7 +164,7 @@ mod tests {
         let (provider, _) = setup().await;
         let err = provider
             .wan_link_shaper_store()
-            .checked_upsert(shaper(Uuid::new_v4()))
+            .insert(shaper(Uuid::new_v4()))
             .await
             .expect_err("unknown link must be rejected");
         assert!(

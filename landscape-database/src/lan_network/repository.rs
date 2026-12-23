@@ -6,7 +6,7 @@ use landscape_common::domain::lan::network::{
     LanNetworkConfig, LanNetworkMemberConfig, LanNetworkMode,
     error::LanNetworkConfigError as Error, svi_name, validate_iface_modes,
 };
-use landscape_common::domain::wan::link::WanLinkVlanConfig;
+use landscape_common::domain::wan::link::{WanLinkConfigError, WanLinkKind, WanLinkVlanConfig};
 use sea_orm::{
     ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
 };
@@ -109,6 +109,35 @@ pub(crate) async fn check_lan_vid(
     Ok(())
 }
 
+/// Traditional LAN bridges own their ports even when the kernel master is offline.
+/// The VLAN-filtering switch handles independent tags on its ports.
+pub(crate) async fn check_vlan_parent_bridge(
+    db: &impl sea_orm::ConnectionTrait,
+    name: &str,
+) -> Result<(), DbError> {
+    use sea_orm::{Condition, QueryTrait};
+    let memberships = member::Entity::find()
+        .select_only()
+        .column(member::Column::LanNetworkId)
+        .filter(member::Column::IfaceName.eq(name))
+        .into_query();
+    if network::Entity::find()
+        .filter(network::Column::CreateBridge.eq(true))
+        .filter(
+            Condition::any()
+                .add(network::Column::IfaceName.eq(name))
+                .add(network::Column::Id.in_subquery(memberships)),
+        )
+        .one(db)
+        .await
+        .map_err(DbError::database)?
+        .is_some()
+    {
+        return Err(reject(IfaceConfigError::VlanParentZone { name: name.into() }));
+    }
+    Ok(())
+}
+
 pub(crate) async fn check_iface_memberships(
     txn: &DatabaseTransaction,
     config: &NetworkIfaceConfig,
@@ -136,12 +165,19 @@ pub(crate) async fn check_iface_delete(
     txn: &impl sea_orm::ConnectionTrait,
     name: &str,
 ) -> Result<(), DbError> {
-    if network::Entity::find()
-        .filter(network::Column::IfaceName.eq(name))
-        .one(txn)
-        .await
-        .map_err(DbError::database)?
-        .is_some()
+    check_iface_release(txn, name, false).await
+}
+
+pub(crate) async fn check_iface_release(
+    txn: &impl sea_orm::ConnectionTrait,
+    name: &str,
+    keep_direct: bool,
+) -> Result<(), DbError> {
+    let mut owners = network::Entity::find().filter(network::Column::IfaceName.eq(name));
+    if keep_direct {
+        owners = owners.filter(network::Column::CreateBridge.eq(true));
+    }
+    if owners.one(txn).await.map_err(DbError::database)?.is_some()
         || member::Entity::find()
             .filter(member::Column::IfaceName.eq(name))
             .one(txn)
@@ -156,6 +192,10 @@ pub(crate) async fn check_iface_delete(
 
 #[async_trait::async_trait]
 impl RepoValidator<LanNetworkConfig> for LanNetworkRepository {
+    fn missing(&self, config: &LanNetworkConfig) -> DbError {
+        reject(Error::UnknownNetwork { id: config.id })
+    }
+
     async fn check_zone(
         &self,
         _: &DatabaseTransaction,
@@ -175,9 +215,12 @@ impl RepoValidator<LanNetworkConfig> for LanNetworkRepository {
         }
         check_interface(txn, config).await?;
         let mut topology = super::topology::read_topology(txn).await?;
+        if let Some(old) = topology.networks.iter().find(|n| n.id == config.id) {
+            super::detach::retire(txn, old, Some(&config.mode)).await?;
+        }
         topology.networks.retain(|n| n.id != config.id);
         topology.networks.push(config.clone());
-        validate_ownership(&topology)
+        validate_ownership(txn, &topology).await
     }
 
     async fn before_delete(
@@ -221,6 +264,19 @@ pub(super) async fn check_member(
 
 #[async_trait::async_trait]
 impl RepoValidator<LanNetworkMemberConfig> for LanNetworkMemberRepository {
+    // Membership PUT uses a version as a precondition. A removal invalidates it.
+    fn missing(&self, _: &LanNetworkMemberConfig) -> DbError {
+        DbError::Conflict
+    }
+
+    async fn before_delete(
+        &self,
+        txn: &DatabaseTransaction,
+        old: &LanNetworkMemberConfig,
+    ) -> Result<(), DbError> {
+        super::detach::remove_member(txn, old).await
+    }
+
     async fn check_zone(
         &self,
         txn: &DatabaseTransaction,
@@ -239,14 +295,14 @@ impl RepoValidator<LanNetworkMemberConfig> for LanNetworkMemberRepository {
             m.iface_name != config.iface_name || m.lan_network_id != config.lan_network_id
         });
         topology.members.push(config.clone());
-        validate_ownership(&topology)
+        validate_ownership(txn, &topology).await
     }
 }
 
 fn check_direct_iface(iface: &NetworkIfaceConfig, bridge: bool) -> Result<(), DbError> {
     if bridge
         || iface.controller_name.is_some()
-        || iface.zone_type == landscape_common::domain::iface::IfaceZoneType::Wan
+        || iface.zone_type != landscape_common::domain::iface::IfaceZoneType::Lan
     {
         return Err(reject(Error::IfaceInUse { iface_name: iface.name.clone() }));
     }
@@ -268,16 +324,23 @@ async fn check_interface(
 
 // Only VLAN-filtering members can share an interface. Direct bindings own the
 // interface name, including when the external interface is currently offline.
-pub(super) fn validate_ownership(topology: &LanTopology) -> Result<(), DbError> {
+pub(super) async fn validate_ownership(
+    txn: &DatabaseTransaction,
+    topology: &LanTopology,
+) -> Result<(), DbError> {
+    let mut bridge_ports = HashSet::new();
     let mut exclusive = HashSet::new();
     let mut networks = HashMap::new();
     let mut modes = HashMap::<&str, Vec<bool>>::new();
     for network in &topology.networks {
         networks.insert(network.id, &network.mode);
-        if let LanNetworkMode::Interface { iface_name, .. } = &network.mode
-            && !exclusive.insert(iface_name.as_str())
-        {
-            return Err(reject(Error::IfaceInUse { iface_name: iface_name.clone() }));
+        if let LanNetworkMode::Interface { iface_name, create_bridge } = &network.mode {
+            if !exclusive.insert(iface_name.as_str()) {
+                return Err(reject(Error::IfaceInUse { iface_name: iface_name.clone() }));
+            }
+            if *create_bridge {
+                bridge_ports.insert(iface_name.as_str());
+            }
         }
     }
     for m in &topology.members {
@@ -295,13 +358,51 @@ pub(super) fn validate_ownership(topology: &LanTopology) -> Result<(), DbError> 
                 return Err(reject(Error::IfaceInUse { iface_name: name.into() }));
             }
             exclusive.insert(name);
+            bridge_ports.insert(name);
         }
         modes.entry(name).or_default().push(m.tagged);
+    }
+    // A PPP device may have no managed iface row while disconnected.
+    for session in crate::wan_link::repository::sessions(txn).await? {
+        if let WanLinkKind::Pppd { ppp_iface_name, .. } = session.kind
+            && (exclusive.contains(ppp_iface_name.as_str())
+                || modes.contains_key(ppp_iface_name.as_str()))
+        {
+            return Err(reject(WanLinkConfigError::PppIfaceConflictsWithExisting {
+                ppp_iface_name,
+            }));
+        }
+    }
+    if !bridge_ports.is_empty() {
+        crate::iface::repository::check_no_vlan_children(txn, |name| bridge_ports.contains(name))
+            .await?;
     }
     for (name, modes) in modes {
         validate_iface_modes(name, modes).map_err(reject)?;
     }
     Ok(())
+}
+
+/// Older snapshots kept some LAN ports unassigned. Only recover explicit
+/// bindings that do not conflict with WAN services.
+pub(crate) fn restore_legacy_lan_zones(cfg: &mut landscape_common::domain::init::InitConfig) {
+    use landscape_common::domain::iface::IfaceZoneType;
+    let mut ports: HashSet<_> =
+        cfg.lan_network_members.iter().map(|m| m.iface_name.as_str()).collect();
+    for lan in &cfg.lan_networks {
+        if let LanNetworkMode::Interface { iface_name, create_bridge: false } = &lan.mode {
+            ports.insert(iface_name);
+        }
+    }
+    for iface in &mut cfg.ifaces {
+        if iface.zone_type == IfaceZoneType::Undefined
+            && ports.contains(iface.name.as_str())
+            && !cfg.wan_links.iter().any(|l| l.attach_iface_name == iface.name)
+            && !cfg.route_wans.iter().any(|r| r.iface_name == iface.name)
+        {
+            iface.zone_type = IfaceZoneType::Lan;
+        }
+    }
 }
 
 /// Snapshot imports insert rows directly. Check the final topology before commit.
@@ -357,7 +458,7 @@ pub(super) async fn validate_topology(
     txn: &DatabaseTransaction,
     topology: &LanTopology,
 ) -> Result<(), DbError> {
-    validate_ownership(topology)?;
+    validate_ownership(txn, topology).await?;
     let mut ids = HashSet::new();
     let mut vids = HashMap::new();
     if !topology.networks.is_empty() {
@@ -432,16 +533,55 @@ impl From<network::Model> for LanInterface {
     }
 }
 
+/// A LAN can consume the same PD parent in several prefix groups. Report it once,
+/// including disabled services, and use the UUID even if its network is missing.
+pub(crate) async fn pd_parent_references(
+    db: &impl sea_orm::ConnectionTrait,
+    link: DBId,
+) -> Result<Vec<String>, DbError> {
+    use landscape_common::domain::lan::ipv6::{LanIPv6ServiceConfigV2, PrefixParentSource};
+
+    let mut ids = Vec::new();
+    for row in ipv6::Entity::find().all(db).await.map_err(DbError::database)? {
+        let service = LanIPv6ServiceConfigV2::try_from_model(row)?;
+        if service.config.prefix_groups.iter().any(|group| {
+            matches!(group.parent, PrefixParentSource::Pd { link_id, .. } if link_id == link)
+        }) {
+            ids.push(service.lan_network_id);
+        }
+    }
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names: HashMap<_, _> = network::Entity::find()
+        .filter(network::Column::Id.is_in(ids.iter().copied()))
+        .all(db)
+        .await
+        .map_err(DbError::database)?
+        .into_iter()
+        .map(LanInterface::from)
+        .map(|lan| (lan.id, if lan.name.is_empty() { lan.iface_name } else { lan.name }))
+        .collect();
+    Ok(ids
+        .into_iter()
+        .map(|id| {
+            let name = names.get(&id).cloned().unwrap_or_else(|| id.to_string());
+            format!("LAN IPv6 PD {name}")
+        })
+        .collect())
+}
+
 impl LanNetworkRepository {
     /// Only the original managed bridges may be adopted without a Linux link group.
-    pub async fn legacy_bridges(&self) -> Result<HashMap<DBId, String>, DbError> {
+    pub async fn pending_legacy_bridges(&self) -> Result<HashMap<DBId, String>, DbError> {
         use sea_orm::{
             ConnectionTrait,
-            sea_query::{Alias, Query},
+            sea_query::{Alias, Expr, Query},
         };
         let query = Query::select()
             .columns(["id", "iface_name"].map(Alias::new))
             .from(Alias::new("lan_legacy_bridges"))
+            .and_where(Expr::col(Alias::new("adoption_pending")).eq(true))
             .to_owned();
         self.db
             .query_all(self.db.get_database_backend().build(&query))
@@ -457,9 +597,38 @@ impl LanNetworkRepository {
             .collect()
     }
 
+    /// The migration is the sole producer. A successful startup also retires
+    /// unused grants for networks removed or replaced by a snapshot.
+    pub async fn finish_legacy_adoption(&self) -> Result<(), DbError> {
+        use sea_orm::{
+            ConnectionTrait,
+            sea_query::{Alias, Expr, Query},
+        };
+        let query = Query::update()
+            .table(Alias::new("lan_legacy_bridges"))
+            .value(Alias::new("adoption_pending"), false)
+            .and_where(Expr::col(Alias::new("adoption_pending")).eq(true))
+            .to_owned();
+        self.db
+            .execute(self.db.get_database_backend().build(&query))
+            .await
+            .map_err(DbError::database)?;
+        Ok(())
+    }
+
     /// Preflight before removing a kernel device. The write transaction repeats this check.
     pub async fn ensure_iface_deletable(&self, name: &str) -> Result<(), DbError> {
         check_iface_delete(&self.db, name).await
+    }
+
+    pub async fn has_direct_binding(&self, name: &str) -> Result<bool, DbError> {
+        Ok(network::Entity::find()
+            .filter(network::Column::IfaceName.eq(name))
+            .filter(network::Column::CreateBridge.eq(false))
+            .one(&self.db)
+            .await
+            .map_err(DbError::database)?
+            .is_some())
     }
 
     pub async fn interfaces(&self) -> Result<Vec<LanInterface>, DbError> {

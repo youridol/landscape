@@ -4,6 +4,7 @@ mod task_registry;
 #[cfg(test)]
 mod tests;
 
+use landscape_common::database::store::WriteMode;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -15,7 +16,8 @@ use landscape_common::domain::ddns::{
     DdnsConfigError, DdnsError, DdnsJob, DdnsJobRuntime, DdnsServiceError, DdnsTaskProgress,
 };
 use landscape_common::event::hub::{
-    IAPrefixEvent, IAPrefixEventReader, LanDeviceChange, LanDeviceEventReader,
+    IAPrefixEvent, IAPrefixEventReader, LanDeviceChange, LanDeviceEventReader, WanRouteEvent,
+    WanRouteEventReader,
 };
 use landscape_common::memtrack::{TaggedFuture, subsystem_from_task_label};
 use landscape_common::{
@@ -41,7 +43,7 @@ use runtime_state::{
 use task_registry::{DdnsTaskFinish, DdnsTaskRegistry, DdnsTaskStart};
 
 use crate::cert::dns_provider::{build_record_updater, validate_provider_zone_access};
-use crate::sys_service::route::{IpRouteService, WanRouteEvent};
+use crate::sys_service::route::IpRouteService;
 
 const DDNS_SYNC_INTERVAL_SECS: u64 = 60;
 const DDNS_RETRY_INTERVAL_SECS: u64 = 5;
@@ -70,6 +72,7 @@ impl DdnsService {
         directory: Arc<LanDeviceDirectory>,
         lan_device_reader: LanDeviceEventReader,
         prefix_reader: IAPrefixEventReader,
+        wan_routes: WanRouteEventReader,
     ) -> Self {
         let service = Self {
             store: store.ddns_job_store(),
@@ -85,7 +88,7 @@ impl DdnsService {
         service.refresh_runtime_from_store().await;
         service.spawn_sync_loop();
         service.spawn_retry_loop();
-        service.spawn_wan_update_loop();
+        service.spawn_wan_update_loop(wan_routes);
         service.spawn_lan_device_loop(lan_device_reader);
         service.spawn_pd_prefix_loop(prefix_reader);
         service
@@ -190,9 +193,8 @@ impl DdnsService {
         });
     }
 
-    fn spawn_wan_update_loop(&self) {
+    fn spawn_wan_update_loop(&self, mut events: WanRouteEventReader) {
         let service = self.clone();
-        let mut events = self.route_service.subscribe_wan_route_events();
         let token = self.stop_token.clone();
         self.spawn_tracked(task_label::task::DNS_DDNS_JOB, async move {
             loop {
@@ -327,7 +329,11 @@ impl DdnsService {
         }
     }
 
-    pub async fn checked_set_job(&self, mut config: DdnsJob) -> Result<DdnsJob, DdnsError> {
+    pub async fn write_job(
+        &self,
+        mode: WriteMode,
+        mut config: DdnsJob,
+    ) -> Result<DdnsJob, DdnsError> {
         if self.tasks.has_task(config.id) {
             return Err(DdnsServiceError::TaskInProgress(config.id).into());
         }
@@ -352,7 +358,7 @@ impl DdnsService {
             _ => None,
         };
 
-        let saved = self.checked_set(config).await?;
+        let saved = self.write(config, mode).await?;
         if saved.enable {
             self.sync_enabled_job_now(&saved).await;
         } else {
@@ -534,7 +540,7 @@ impl ConfigStoreController for DdnsService {
     }
 
     // Remote cleanup on disable/delete is triggered by the API layer
-    // (checked_set_job/checked_delete), not here; notify only rebuilds state.
+    // (write_job/checked_delete), not here; notify only rebuilds state.
     async fn notify_changed(&self, changes: Vec<Change<Self::Config>>) {
         let jobs: Vec<DdnsJob> = changes.iter().map(|c| c.new.clone()).collect();
         self.apply_changes_to_runtime(&changes).await;

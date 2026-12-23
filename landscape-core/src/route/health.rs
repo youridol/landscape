@@ -3,26 +3,15 @@
 
 use std::collections::HashMap;
 
+use landscape_common::domain::ddns::IpFamily;
+use landscape_common::event::hub::WanLinkHealthEvent;
 use landscape_common::{
     domain::wan::link::{WanLinkHealthInfo, WanLinkHealthState},
     route::RouteOwner,
 };
-use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use super::{IpRouteService, clone_locked_state};
-
-/// Published when a link's debounced health state flips. `to: Unknown`
-/// only ever means the entry was cleared: a verdict never falls back to
-/// `Unknown` on its own.
-#[derive(Debug, Clone, PartialEq)]
-pub struct WanLinkHealthEvent {
-    pub link_id: Uuid,
-    pub from: WanLinkHealthState,
-    pub to: WanLinkHealthState,
-    /// Snapshot at the moment of the transition.
-    pub info: WanLinkHealthInfo,
-}
 
 pub type LinkHealths = HashMap<Uuid, WanLinkHealthInfo>;
 
@@ -56,6 +45,17 @@ pub(crate) fn is_owner_verified_healthy(healths: &LinkHealths, owner: &RouteOwne
 }
 
 impl IpRouteService {
+    fn family_healths(&self, family: IpFamily) -> &tokio::sync::RwLock<LinkHealths> {
+        match family {
+            IpFamily::Ipv4 => &self.link_healths,
+            IpFamily::Ipv6 => &self.link_healths_v6,
+        }
+    }
+
+    pub async fn get_ipv6_link_healths(&self) -> LinkHealths {
+        clone_locked_state(&self.link_healths_v6).await
+    }
+
     pub(crate) async fn clone_link_healths(&self) -> LinkHealths {
         clone_locked_state(&self.link_healths).await
     }
@@ -63,16 +63,26 @@ impl IpRouteService {
     /// Upsert a link's health snapshot; refreshes Flow 0 default routing and
     /// broadcasts only on state flips.
     pub async fn update_link_health(&self, info: WanLinkHealthInfo) {
+        self.update_family_health(IpFamily::Ipv4, info).await;
+    }
+
+    pub async fn update_family_health(&self, family: IpFamily, info: WanLinkHealthInfo) {
         let flip = {
-            let mut lock = self.link_healths.write().await;
+            let mut lock = self.family_healths(family).write().await;
             let from = lock.get(&info.link_id).map_or(WanLinkHealthState::Unknown, |old| old.state);
             let to = info.state;
             lock.insert(info.link_id, info.clone());
-            (from != to).then_some(WanLinkHealthEvent { link_id: info.link_id, from, to, info })
+            (from != to).then(|| {
+                self.default_inputs_changed(
+                    family,
+                    from == WanLinkHealthState::Unhealthy || to == WanLinkHealthState::Unhealthy,
+                );
+                WanLinkHealthEvent { family, link_id: info.link_id, from, to, info }
+            })
         };
         if let Some(event) = flip {
             self.refresh_default_router().await;
-            let _ = self.health_events.send(event);
+            self.route_events.send_health(event);
         }
     }
 
@@ -81,10 +91,16 @@ impl IpRouteService {
     pub(crate) async fn clear_link_health_inner(
         &self,
         link_id: Uuid,
+        family: IpFamily,
     ) -> Option<WanLinkHealthEvent> {
-        let removed = self.link_healths.write().await.remove(&link_id);
-        removed.and_then(|old| {
-            (old.state != WanLinkHealthState::Unknown).then_some(WanLinkHealthEvent {
+        let mut healths = self.family_healths(family).write().await;
+        healths.remove(&link_id).and_then(|old| {
+            if old.state == WanLinkHealthState::Unknown {
+                return None;
+            }
+            self.default_inputs_changed(family, old.state == WanLinkHealthState::Unhealthy);
+            Some(WanLinkHealthEvent {
+                family,
                 link_id,
                 from: old.state,
                 to: WanLinkHealthState::Unknown,
@@ -97,9 +113,13 @@ impl IpRouteService {
     /// and broadcasting the removal as a flip to `Unknown`; silent when nothing
     /// is stored.
     pub async fn clear_link_health(&self, link_id: Uuid) {
-        if let Some(event) = self.clear_link_health_inner(link_id).await {
+        self.clear_family_health(IpFamily::Ipv4, link_id).await;
+    }
+
+    pub async fn clear_family_health(&self, family: IpFamily, link_id: Uuid) {
+        if let Some(event) = self.clear_link_health_inner(link_id, family).await {
             self.refresh_default_router().await;
-            let _ = self.health_events.send(event);
+            self.route_events.send_health(event);
         }
     }
 
@@ -109,10 +129,6 @@ impl IpRouteService {
 
     pub async fn get_link_healths(&self) -> LinkHealths {
         self.clone_link_healths().await
-    }
-
-    pub fn subscribe_health_events(&self) -> broadcast::Receiver<WanLinkHealthEvent> {
-        self.health_events.subscribe()
     }
 }
 
@@ -133,7 +149,7 @@ mod tests {
             state,
             consecutive_failures: 0,
             targets: vec![TargetHealthStat {
-                target: Ipv4Addr::new(1, 1, 1, 1),
+                target: Ipv4Addr::new(1, 1, 1, 1).into(),
                 last_rtt_ms: Some(20),
                 rtt_ewma_ms: Some(20.0),
             }],
@@ -151,9 +167,9 @@ mod tests {
 
     #[tokio::test]
     async fn same_state_upsert_is_silent() {
-        let service = service();
+        let (service, hub) = super::super::test_ip_route_with_events();
         let link = Uuid::new_v4();
-        let mut events = service.subscribe_health_events();
+        let mut events = hub.subscribe_wan_health();
 
         service.update_link_health(info(link, WanLinkHealthState::Unknown)).await;
         service.update_link_health(info(link, WanLinkHealthState::Unknown)).await;
@@ -164,9 +180,9 @@ mod tests {
 
     #[tokio::test]
     async fn state_flips_broadcast_with_snapshot() {
-        let service = service();
+        let (service, hub) = super::super::test_ip_route_with_events();
         let link = Uuid::new_v4();
-        let mut events = service.subscribe_health_events();
+        let mut events = hub.subscribe_wan_health();
 
         service.update_link_health(info(link, WanLinkHealthState::Unknown)).await;
         service.update_link_health(info(link, WanLinkHealthState::Healthy)).await;
@@ -191,9 +207,9 @@ mod tests {
 
     #[tokio::test]
     async fn clear_broadcasts_only_for_real_verdicts() {
-        let service = service();
+        let (service, hub) = super::super::test_ip_route_with_events();
         let link = Uuid::new_v4();
-        let mut events = service.subscribe_health_events();
+        let mut events = hub.subscribe_wan_health();
 
         service.clear_link_health(link).await;
         service.update_link_health(info(link, WanLinkHealthState::Unknown)).await;

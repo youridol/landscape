@@ -35,6 +35,55 @@
 
 业务路由按页面分组放在 `src/router/routes/` 下，在 `src/router/index.ts` 中注册。首页、登录和异常页面由入口文件直接注册。侧栏菜单及其显示顺序由 `navigation.ts` 定义，功能可用性检查由 `guards.ts` 处理。
 
+#### 通过 URL 定位记录和节点
+
+打开带定位参数的链接会高亮目标，部分页面还会展开详情。例如，`/domains/ddns?job=j31` 会打开任务详情，`/topology/physical?link=fiber` 会选中对应的 WAN 链路。页内选择、展开和关闭详情只改变当前界面，不改写定位参数或新增历史记录。刷新时仍按地址栏原有的参数定位。跨页关联链接会携带目标标识。
+
+| 页面路径                                                                 | 定位参数（任选一种）                                                                                         |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| `/domains/ddns`                                                          | `job=<任务 ID>`                                                                                              |
+| `/domains/certs`、`/domains/cert-accounts`、`/domains/dns-providers`     | `id=<记录 ID>`                                                                                               |
+| `/topology/logical`                                                      | `link=<WAN ID>`、`lan=<LAN ID>`、`device_id=<登记设备 UUID>`、`entry=<目录记录 UUID>`、`node=router-core`    |
+| `/topology/physical`                                                     | `iface=<接口名>`、`lan=<LAN ID>`、`link=<WAN ID>`。兼容同时传入 `iface` 和 `link` 的旧链接                   |
+| `/config`                                                                | `tab=general`、`dns`、`monitoring` 或 `maintenance`。`section` 可直接定位卡片，优先于 `tab`                  |
+| `/flow`                                                                  | `flow_id=<数字>`（0 为默认分流）、`shaper=<WAN ID>`                                                          |
+| `/firewall-nat/nat/v4`、`/firewall-nat/nat/v6`、`/firewall-nat/firewall` | `id=<规则 ID>`                                                                                               |
+| `/dns/redirect`、`/dns/upstream`、`/gateway`                             | `id=<记录 ID>`                                                                                               |
+| `/mac-binding`、`/network/lan-devices`                                   | 设备管理用 `id=<登记设备 UUID>`，IP 分配用 `device_id=<登记设备 UUID>` 或 `entry=<目录记录 UUID>`            |
+| `/network/ipv6-pd`                                                       | `link=<WAN ID>`                                                                                              |
+| `/network/routes`                                                        | `wan4` 或 `wan6` 传 WAN ID 或 `netns:<名称>`，`lan4` 传 `owner`，`lan6` 传 `接口名/子网/前缀长度`            |
+| `/container`、`/docker`                                                  | `id=<容器 ID>`，原生容器页还支持 `network=<网络 ID>` 和 `image=<镜像 ID>`                                    |
+| `/metrics/conn/iface`                                                    | `ifindex=<接口索引>`                                                                                         |
+| `/metrics/conn/live`、`/metrics/conn/history`                            | `conn=<cpu_id>:<create_time>`，时间戳保留原始字符串。图表可独立加载，只有当前结果中存在该连接时才定位行      |
+| `/geo/domain`、`/geo/ip`                                                 | `name=<来源>&key=<规则键>&detail=1`。链接也可以用 `detail_name` 和 `detail_key` 指定详情，同时保留原筛选条件 |
+
+系统设置可以用 `/config?section=dns-metric` 打开监控设置中的 DNS 指标。各 Tab 的 `section` 取值如下。
+
+| Tab           | section                                                          |
+| ------------- | ---------------------------------------------------------------- |
+| `general`     | `ui`、`time`                                                     |
+| `dns`         | `dns`、`doh`、`lan-hostname`                                     |
+| `monitoring`  | `connect-metric`、`dns-metric`、`self-monitor`（需要自监控支持） |
+| `maintenance` | `password`、`backup`                                             |
+
+已登记设备优先使用 `device_id` 定位。未登记设备可以通过 `entry` 定位，设备目录重建后该标识可能变化。
+
+新页面可以复用 `src/composables/useRouteFocus.ts` 中的 `useListFocus`。调用 `const focus = useListFocus(items, row => row.id)` 后，在表格上绑定 `:row-props="focus.props"`，或在卡片外层绑定 `v-bind="focus.props(item)"`。默认只响应链接定位。需要点击行查看详情时，给 `useListFocus` 的第四个参数传入 `{ interactive: true }`。列表首次请求完成后应替换整个数组。如果数据来自缓存或多个异步请求，可以传入 `ready` 指明何时检查目标是否存在。
+
+跨页跳转可使用 `<ResourceLink resource="wan" :resource-id="link.id">{{ link.name }}</ResourceLink>`，也可以调用 `router.push(resourceRoute("wan", link.id))`。资源类型和参数映射在 `src/router/resources.ts` 中维护。使用 Vue Router 的 `query` 对象处理编码，只传定位所需的标识，避免把密钥或整条配置写入 URL。
+
+#### 从引导打开创建表单
+
+目前 Flow 支持通过 `/flow?action=create` 打开新建分流弹窗。引导按钮可以直接调用
+
+```ts
+router.push({ name: "routes.flow", query: { action: "create" } });
+```
+
+打开链接或刷新页面都会显示空白表单。只有用户点击保存才会提交。页内点击新建、取消或保存都不会改写 URL。未保存的输入不会写入 URL。
+
+接入新页面时，用 `const show = useRouteAction("create")` 绑定弹窗的 `v-model:show`，只处理页面明确支持的动作。直接打开链接时，弹窗首次渲染就可能处于打开状态，入场动画的 `after-enter` 回调可能不会触发。用 `watch(show, ..., { immediate: true })` 在首次加载和后续打开时初始化表单。
+
 ### 状态、接口和业务逻辑
 
 `src/stores`、`src/api` 和 `src/lib` 按业务查找相关文件。例如，WAN 链路的状态在 `stores/network/wan_link.ts`，接口在 `api/network/services/wan_link.ts`，表单模型在 `lib/network/wan/wan_link.ts`。

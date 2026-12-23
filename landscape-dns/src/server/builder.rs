@@ -10,6 +10,7 @@ use landscape_common::domain::dns::{
     rule::{DNSRuleConfig, DomainConfig, RuleSource},
 };
 use landscape_common::domain::flow::QOS_UNSET;
+use landscape_common::event::hub::AppliedRoutes;
 use landscape_core::geo_cache::SiteMatcherRegistry;
 use uuid::Uuid;
 
@@ -121,7 +122,11 @@ impl EngineBuilder {
         (RedirectEngine::new(redirect_runtimes), ResolveEngine::new(resolve_runtimes), dependencies)
     }
 
-    /// Drops every pooled resolver for the given upstream ids so the next
+    pub(crate) fn apply_routes(&self, routes: AppliedRoutes) -> usize {
+        self.resolvers.apply_routes(routes)
+    }
+
+    /// Invalidates lookup keys for the given upstream ids so the next
     /// flow refresh rebuilds them unconditionally. Called on
     /// `UpstreamsChanged` before the dependent flows are refreshed.
     pub fn invalidate_upstreams(&self, upstream_ids: &HashSet<Uuid>) {
@@ -516,7 +521,7 @@ mod tests {
         }
     }
 
-    fn first_resolver(engine: &ResolveEngine) -> Arc<crate::upstream::LandscapeResolver> {
+    fn first_resolver(engine: &ResolveEngine) -> Arc<crate::upstream::pool::PooledResolver> {
         engine.iter().next().expect("expected a resolve rule").1.shared_resolver().clone()
     }
 
