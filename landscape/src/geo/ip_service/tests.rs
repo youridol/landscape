@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use landscape_common::domain::flow::{ip_mark::IpConfig, mark::FlowMark, runtime::IpMarkInfo};
 
-use super::finalize_runtime_rules;
 use super::snapshot_pipeline::stream_snapshot_cache_events;
+use super::{finalize_runtime_rules, invert_ipv4_cidrs};
 
 #[tokio::test]
 async fn snapshot_events_stream_into_ip_cache() {
@@ -73,4 +73,46 @@ fn runtime_dedup_keeps_lowest_priority_number() {
     assert_eq!(rules.len(), 2);
     let ipv4 = rules.iter().find(|rule| rule.cidr == cidr).unwrap();
     assert_eq!(ipv4.priority, 5);
+}
+
+fn covers(cidrs: &[IpConfig], ip: &str) -> bool {
+    let needle = u32::from(ip.parse::<std::net::Ipv4Addr>().unwrap()) as u64;
+    cidrs.iter().any(|cidr| {
+        let IpAddr::V4(net) = cidr.ip else { return false };
+        let start = u32::from(net) as u64;
+        let size = 1u64 << (32 - cidr.prefix);
+        needle >= start && needle < start + size
+    })
+}
+
+#[test]
+fn inverse_ipv4_cidrs_complements_the_set() {
+    let input = vec![IpConfig { ip: "10.0.0.0".parse().unwrap(), prefix: 8 }];
+    let out = invert_ipv4_cidrs(&input).expect("non-empty input");
+    let total: u64 = out.iter().map(|cidr| 1u64 << (32 - cidr.prefix)).sum();
+    assert_eq!(total, (1u64 << 32) - (1u64 << 24));
+    assert!(covers(&out, "8.8.8.8"));
+    assert!(covers(&out, "223.5.5.5"));
+    assert!(!covers(&out, "10.0.0.1"));
+    assert!(!covers(&out, "10.255.255.255"));
+}
+
+#[test]
+fn inverse_ipv4_cidrs_of_empty_or_ipv6_only_is_none() {
+    assert!(invert_ipv4_cidrs(&[]).is_none());
+    let v6 = vec![IpConfig { ip: "2001:db8::".parse().unwrap(), prefix: 32 }];
+    assert!(invert_ipv4_cidrs(&v6).is_none());
+}
+
+#[test]
+fn ipv4_range_to_cidrs_is_minimal_and_correct() {
+    let one = super::ipv4_range_to_cidrs(0, 0);
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].ip, "0.0.0.0".parse::<IpAddr>().unwrap());
+    assert_eq!(one[0].prefix, 32);
+
+    let whole = super::ipv4_range_to_cidrs(0, u32::MAX as u64);
+    assert_eq!(whole.len(), 1);
+    assert_eq!(whole[0].ip, "0.0.0.0".parse::<IpAddr>().unwrap());
+    assert_eq!(whole[0].prefix, 0);
 }

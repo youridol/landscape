@@ -3,7 +3,7 @@ use landscape_common::{
     database::controller::ConfigStoreController,
     database::store::{Change, ConfigStore},
     domain::flow::QOS_UNSET,
-    domain::flow::ip_mark::{IpMarkInfo, WanIPRuleSource, WanIpRuleConfig},
+    domain::flow::ip_mark::{IpConfig, IpMarkInfo, WanIPRuleSource, WanIpRuleConfig},
     domain::geo::{
         GeoConfigError, GeoError, GeoFileCacheKey, GeoIpConfig, GeoIpLookupResult, GeoIpSource,
         GeoIpSourceConfig, GeoServiceError, GeoSourceKind, GeoTaskPhase, GeoTaskProgress,
@@ -15,7 +15,12 @@ use landscape_common::{
 use uuid::Uuid;
 
 use std::{
-    collections::HashMap, collections::HashSet, fs, future::Future, net::IpAddr, time::Duration,
+    collections::HashMap,
+    collections::HashSet,
+    fs,
+    future::Future,
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
 };
 
 use landscape_common::{cli::web::LAND_HOME_PATH, event::dns::DstIpEvent};
@@ -177,7 +182,46 @@ impl GeoIpService {
             for each in config.source.into_iter() {
                 match each {
                     WanIPRuleSource::GeoKey(config_key) => {
-                        if let Err(e) = self
+                        if config_key.inverse {
+                            // FORK-ONLY (youridol/landscape): dst-ip geo_key inverse.
+                            // Upstream currently has no dst-ip inverse support. If a later
+                            // upstream merge brings its own fix and conflicts with this block,
+                            // remove this block and keep upstream.
+                            //
+                            // Semantics match the DNS rule matcher: an inverse key means
+                            // "not in this set". We expand it to explicit IPv4 CIDRs because
+                            // the IP mark map only accepts positive prefixes. An empty or
+                            // missing key is skipped (never expanded to 0.0.0.0/0).
+                            let mut values = Vec::new();
+                            match self
+                                .cache
+                                .extend_cidrs(
+                                    &config_key.name,
+                                    &config_key.key,
+                                    &mut values,
+                                    |cidr| cidr,
+                                )
+                                .await
+                            {
+                                Ok(true) => {
+                                    if let Some(cidrs) = invert_ipv4_cidrs(&values) {
+                                        result.extend(cidrs.into_iter().map(|cidr| IpMarkInfo {
+                                            mark,
+                                            cidr,
+                                            priority,
+                                            qos,
+                                        }));
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(e) => tracing::error!(
+                                    "load geo ip cache {}/{} failed: {}",
+                                    config_key.name,
+                                    config_key.key,
+                                    e
+                                ),
+                            }
+                        } else if let Err(e) = self
                             .cache
                             .extend_cidrs(&config_key.name, &config_key.key, &mut result, |cidr| {
                                 IpMarkInfo { mark, cidr, priority, qos }
@@ -432,6 +476,76 @@ fn finalize_runtime_rules(mut result: Vec<IpMarkInfo>) -> Vec<IpMarkInfo> {
     result.sort_unstable_by_key(|info| (info.cidr.ip, info.cidr.prefix, info.priority));
     result.dedup_by(|left, right| left.cidr == right.cidr);
     result
+}
+
+/// Expand a positive IPv4 CIDR set to its complement inside `0.0.0.0/0`.
+///
+/// Returns `None` when the input has no IPv4 CIDRs. This keeps an empty or
+/// missing inverse geo key from turning into a match-all rule, matching the
+/// DNS matcher's documented "skip empty inverse key" behavior.
+fn invert_ipv4_cidrs(values: &[IpConfig]) -> Option<Vec<IpConfig>> {
+    let mut ranges: Vec<(u64, u64)> = values
+        .iter()
+        .filter_map(|cidr| match cidr.ip {
+            IpAddr::V4(ip) if cidr.prefix <= 32 => {
+                let start = u32::from(ip) as u64;
+                let size = 1u64 << (32 - cidr.prefix);
+                Some((start, start + size - 1))
+            }
+            _ => None,
+        })
+        .collect();
+    if ranges.is_empty() {
+        return None;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 + 1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+
+    let max_ipv4 = u32::MAX as u64;
+    let mut out = Vec::new();
+    let mut cursor = 0u64;
+    for (start, end) in merged {
+        if start > cursor {
+            out.extend(ipv4_range_to_cidrs(cursor, start - 1));
+        }
+        cursor = end.saturating_add(1);
+        if cursor > max_ipv4 {
+            break;
+        }
+    }
+    if cursor <= max_ipv4 {
+        out.extend(ipv4_range_to_cidrs(cursor, max_ipv4));
+    }
+    Some(out)
+}
+
+/// Convert one inclusive IPv4 range to the minimum list of CIDR blocks.
+fn ipv4_range_to_cidrs(mut start: u64, end: u64) -> Vec<IpConfig> {
+    let mut out = Vec::new();
+    while start <= end {
+        let max_size = if start == 0 { 1u64 << 32 } else { 1u64 << start.trailing_zeros().min(32) };
+        let remaining = end - start + 1;
+        let mut size = max_size;
+        while size > remaining {
+            size >>= 1;
+        }
+        let prefix = 32 - size.trailing_zeros();
+        out.push(IpConfig {
+            ip: IpAddr::V4(Ipv4Addr::from(start as u32)),
+            prefix,
+        });
+        start += size;
+    }
+    out
 }
 
 impl GeoIpService {
